@@ -1504,8 +1504,9 @@ impl App {
                             let selected = self.selected == Some(i);
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(112.0, 72.0),
-                                egui::Sense::click(),
+                                egui::Sense::click_and_drag(),
                             );
+                            resp.dnd_set_drag_payload(i);
                             let painter = ui.painter_at(rect);
                             painter.rect_filled(rect, 2.0, PANEL2);
                             if let Some(tex) = self.thumbs.get(&clip.id) {
@@ -2941,6 +2942,39 @@ impl App {
                     _ => {}
                 }
             }
+            // soltar mídia da biblioteca na timeline
+            if let Some(payload) = response.dnd_release_payload::<usize>() {
+                let src_idx = *payload;
+                if let Some(src) = self.project.clips.get(src_idx).cloned() {
+                    self.snapshot();
+                    let mut clip = src.clone();
+                    clip.id = self.next_id;
+                    self.next_id += 1;
+                    if let Some(pos) = pointer {
+                        let rel_y = pos.y - origin.y;
+                        clip.track = if rel_y < 53.0 {
+                            2
+                        } else if rel_y < 79.0 {
+                            1
+                        } else if rel_y < 143.0 {
+                            0
+                        } else {
+                            3
+                        };
+                        if clip.track > 0 {
+                            clip.start_time = t_of(pos.x).max(0.0);
+                        }
+                    }
+                    let track = clip.track;
+                    self.spawn_thumb(&clip);
+                    self.project.clips.push(clip);
+                    self.selected = Some(self.project.clips.len() - 1);
+                    self.status = format!(
+                        "mídia adicionada na trilha {}",
+                        ["V1", "V2", "V3", "A2"][track as usize]
+                    );
+                }
+            }
             if response.hovered() {
                 if let Some(pos) = pointer {
                     let on_edge = clip_rects.iter().any(|r| {
@@ -3484,6 +3518,29 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             self.add_files(dropped);
         }
+        // arquivo pairando sobre a janela: mostra que pode soltar
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            let rect = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop-overlay"),
+            ));
+            painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(140));
+            painter.rect_stroke(
+                rect.shrink(18.0),
+                6.0,
+                egui::Stroke::new(2.5_f32, accent()),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "solta pra adicionar na timeline",
+                egui::FontId::proportional(26.0),
+                egui::Color32::WHITE,
+            );
+        }
 
         self.poll_update();
         self.poll_channels(ctx);
@@ -3699,7 +3756,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1080.0, 680.0])
-            .with_title(format!("cybergrunge video v{}", update::fmt_version(update::APP_VERSION))),
+            .with_title(format!("cybergrunge video v{}", update::fmt_version(update::APP_VERSION)))
+            .with_drag_and_drop(true),
         ..Default::default()
     };
     eframe::run_native(
