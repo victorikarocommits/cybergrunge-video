@@ -5,6 +5,7 @@
 use crate::effects::{blend_frames, process_clip_frame, Frame, FxState};
 use crate::media::{atempo_chain, decode_command, hide_console, tool_path, DecodeSpec};
 use crate::model::{MediaKind, Project};
+use rayon::prelude::*;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -51,6 +52,35 @@ pub struct ExportOpts {
 pub enum ExportMsg {
     Progress { done: u64, total: u64 },
     Done(Result<PathBuf, String>),
+}
+
+/// Encoder H.264 de GPU disponível neste FFmpeg, se houver.
+fn gpu_encoder() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static ENC: OnceLock<Option<&'static str>> = OnceLock::new();
+    *ENC.get_or_init(|| {
+        let out = Command::new(tool_path("ffmpeg"))
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for enc in ["h264_nvenc", "h264_amf", "h264_qsv"] {
+            if !text.contains(enc) {
+                continue;
+            }
+            // testa de verdade: encoder listado sem GPU/driver falha
+            let test = Command::new(tool_path("ffmpeg"))
+                .args([
+                    "-v", "error", "-f", "lavfi", "-i", "color=black:s=256x256:r=1",
+                    "-frames:v", "1", "-c:v", enc, "-f", "null", "-",
+                ])
+                .output();
+            if test.map(|o| o.status.success()).unwrap_or(false) {
+                return Some(enc);
+            }
+        }
+        None
+    })
 }
 
 pub fn spawn_export(
@@ -191,13 +221,33 @@ pub fn export(
             cmd.args(["-filter_complex", &audio_filter(project, 1)])
                 .args(["-map", "0:v", "-map", "[aout]"]);
             if opts.format == ExportFormat::Mp4 {
-                cmd.args([
-                    "-c:v", "libx264", "-preset", "fast",
-                    "-crf", &opts.crf.to_string(),
-                    "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "160k",
-                    "-movflags", "+faststart",
-                ]);
+                // GPU quando tiver (NVENC/AMF/QSV), senão x264 rápido
+                match gpu_encoder() {
+                    Some(enc) => {
+                        cmd.args(["-c:v", enc]);
+                        if enc == "h264_nvenc" {
+                            cmd.args(["-preset", "p4", "-cq", &opts.crf.to_string()]);
+                        } else if enc == "h264_amf" {
+                            cmd.args(["-quality", "balanced", "-qp_i", &opts.crf.to_string(), "-qp_p", &opts.crf.to_string()]);
+                        } else {
+                            cmd.args(["-global_quality", &opts.crf.to_string()]);
+                        }
+                        cmd.args([
+                            "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "160k",
+                            "-movflags", "+faststart",
+                        ]);
+                    }
+                    None => {
+                        cmd.args([
+                            "-c:v", "libx264", "-preset", "veryfast",
+                            "-crf", &opts.crf.to_string(),
+                            "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "160k",
+                            "-movflags", "+faststart",
+                        ]);
+                    }
+                }
             } else {
                 cmd.args([
                     "-c:v", "libvpx-vp9", "-b:v", "0",
@@ -226,6 +276,7 @@ pub fn export(
         s
     });
 
+    let mut overlays = OverlayStreams::new(w, h, fps);
     // ---- frames clipe a clipe
     let frame_bytes = (w * h * 4) as usize;
     let mut done: u64 = 0;
@@ -254,39 +305,59 @@ pub fn export(
         let mut dec_out = decoder.stdout.take().unwrap();
         let mut last: Option<Vec<u8>> = None;
         let mut state = FxState::default();
-        for k in 0..expected {
+        // CPU em todos os núcleos: lote de frames processado em
+        // paralelo (efeitos temporais seguem sequenciais, pois
+        // dependem do frame anterior)
+        let stateful = clip.effects.iter().any(|e| e.enabled && e.kind.is_stateful());
+        let batch_size = if stateful { 1 } else { 16 };
+        let mut k: u64 = 0;
+        while k < expected {
             if cancel.load(Ordering::Relaxed) {
                 let _ = decoder.kill();
                 failure = Some("exportação cancelada".into());
                 break 'clips;
             }
-            let mut buf = vec![0u8; frame_bytes];
-            match dec_out.read_exact(&mut buf) {
-                Ok(()) => last = Some(buf.clone()),
-                Err(_) => match &last {
-                    Some(prev) => buf = prev.clone(),
-                    None => {
-                        failure = Some(format!(
-                            "não consegui ler frames de {} (arquivo existe?)",
-                            clip.name
-                        ));
-                        break 'clips;
-                    }
-                },
+            let n = batch_size.min((expected - k) as usize);
+            let mut frames: Vec<Frame> = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut buf = vec![0u8; frame_bytes];
+                match dec_out.read_exact(&mut buf) {
+                    Ok(()) => last = Some(buf.clone()),
+                    Err(_) => match &last {
+                        Some(prev) => buf = prev.clone(),
+                        None => {
+                            failure = Some(format!(
+                                "não consegui ler frames de {} (arquivo existe?)",
+                                clip.name
+                            ));
+                            break 'clips;
+                        }
+                    },
+                }
+                frames.push(Frame { w, h, data: buf });
             }
-            let local_t = k as f64 / fps as f64;
-            let mut frame = Frame { w, h, data: buf };
-            process_clip_frame(&mut frame, clip, local_t, timeline_start + local_t, &mut state);
-            composite_overlays(project, &mut frame, timeline_start + local_t, w, h);
-            if enc_stdin.write_all(&frame.data).is_err() {
-                failure = Some("encoder fechou no meio da exportação".into());
-                let _ = decoder.kill();
-                break 'clips;
+            if stateful {
+                let local_t = k as f64 / fps as f64;
+                process_clip_frame(&mut frames[0], clip, local_t, timeline_start + local_t, &mut state);
+            } else {
+                frames.par_iter_mut().enumerate().for_each(|(j, frame)| {
+                    let local_t = (k + j as u64) as f64 / fps as f64;
+                    let mut st = FxState::default();
+                    process_clip_frame(frame, clip, local_t, timeline_start + local_t, &mut st);
+                });
             }
-            done += 1;
-            if done % 5 == 0 || done == total_frames {
-                let _ = tx.send(ExportMsg::Progress { done, total: total_frames });
+            for (j, frame) in frames.iter_mut().enumerate() {
+                let local_t = (k + j as u64) as f64 / fps as f64;
+                overlays.composite(project, frame, timeline_start + local_t);
+                if enc_stdin.write_all(&frame.data).is_err() {
+                    failure = Some("encoder fechou no meio da exportação".into());
+                    let _ = decoder.kill();
+                    break 'clips;
+                }
+                done += 1;
             }
+            k += n as u64;
+            let _ = tx.send(ExportMsg::Progress { done, total: total_frames });
         }
         let _ = decoder.kill();
         let _ = decoder.wait();
@@ -303,7 +374,7 @@ pub fn export(
             for i in (3..frame_bytes).step_by(4) {
                 frame.data[i] = 255;
             }
-            composite_overlays(project, &mut frame, t, w, h);
+            overlays.composite(project, &mut frame, t);
             if enc_stdin.write_all(&frame.data).is_err() {
                 break;
             }
@@ -327,15 +398,86 @@ pub fn export(
     Ok(opts.output.clone())
 }
 
-/// Compõe as camadas V2/V3 ativas no tempo t sobre o frame base.
-fn composite_overlays(project: &Project, frame: &mut Frame, t: f64, w: u32, h: u32) {
-    for idx in project.overlays_at(t) {
-        let clip = &project.clips[idx];
-        let local = t - clip.start_time;
-        if let Some(mut over) = crate::media::extract_frame(clip, local, w, h) {
-            let mut st = FxState::default();
-            process_clip_frame(&mut over, clip, local, t, &mut st);
-            blend_frames(frame, &over, clip.blend, clip.opacity, (t * 24.0) as i64);
+/// Stream de decodificação de uma camada V2/V3 durante a exportação.
+/// Antes era um FFmpeg novo por frame (6s levava minutos); agora o
+/// decoder abre uma vez e entrega os frames em sequência.
+struct OverlayStream {
+    child: std::process::Child,
+    stdout: std::process::ChildStdout,
+    state: FxState,
+    next_local: f64,
+    last: Option<Frame>,
+}
+
+struct OverlayStreams {
+    streams: std::collections::HashMap<u64, OverlayStream>,
+    w: u32,
+    h: u32,
+    fps: u32,
+}
+
+impl OverlayStreams {
+    fn new(w: u32, h: u32, fps: u32) -> Self {
+        Self { streams: std::collections::HashMap::new(), w, h, fps }
+    }
+
+    fn composite(&mut self, project: &Project, frame: &mut Frame, t: f64) {
+        for idx in project.overlays_at(t) {
+            let clip = &project.clips[idx];
+            let local = t - clip.start_time;
+            if !self.streams.contains_key(&clip.id) {
+                let spec = DecodeSpec {
+                    clip,
+                    source_start: clip.in_sec,
+                    source_len: Some(clip.out_sec - clip.in_sec),
+                    w: self.w,
+                    h: self.h,
+                    fps_src: self.fps as f64 / clip.speed.max(0.05),
+                    frames: None,
+                    reverse: clip.reverse && clip.kind != MediaKind::Image,
+                };
+                if let Ok(mut child) = decode_command(&spec).spawn() {
+                    if let Some(stdout) = child.stdout.take() {
+                        self.streams.insert(
+                            clip.id,
+                            OverlayStream {
+                                child,
+                                stdout,
+                                state: FxState::default(),
+                                next_local: 0.0,
+                                last: None,
+                            },
+                        );
+                    }
+                }
+            }
+            let Some(stream) = self.streams.get_mut(&clip.id) else { continue };
+            // avança o stream até o tempo pedido (sem abrir FFmpeg novo)
+            let frame_bytes = (self.w * self.h * 4) as usize;
+            while stream.next_local <= local + 0.001 {
+                let mut buf = vec![0u8; frame_bytes];
+                match stream.stdout.read_exact(&mut buf) {
+                    Ok(()) => {
+                        stream.last = Some(Frame { w: self.w, h: self.h, data: buf });
+                        stream.next_local += 1.0 / self.fps as f64;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Some(last) = &stream.last {
+                let mut over = last.clone();
+                process_clip_frame(&mut over, clip, local, t, &mut stream.state);
+                blend_frames(frame, &over, clip.blend, clip.opacity, (t * 24.0) as i64);
+            }
+        }
+    }
+}
+
+impl Drop for OverlayStreams {
+    fn drop(&mut self) {
+        for (_, mut s) in self.streams.drain() {
+            let _ = s.child.kill();
+            let _ = s.child.wait();
         }
     }
 }
