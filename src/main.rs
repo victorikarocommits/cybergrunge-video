@@ -1179,7 +1179,7 @@ impl App {
         egui::TopBottomPanel::top("menu")
             .frame(panel_frame(BG))
             .show(ctx, |ui| {
-                egui::menu::bar(ui, |ui| {
+                egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("Arquivo", |ui| {
                         if ui.button("Novo projeto").clicked() {
                             self.snapshot();
@@ -1187,10 +1187,10 @@ impl App {
                             self.selected = None;
                             self.playhead = 0.0;
                             self.texture = None;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Abrir projeto (.cgv)...").clicked() {
-                            ui.close_menu();
+                            ui.close();
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
                                 .pick_file()
@@ -1210,7 +1210,7 @@ impl App {
                             }
                         }
                         if ui.button("Salvar projeto (.cgv)...").clicked() {
-                            ui.close_menu();
+                            ui.close();
                             if let Some(path) = rfd::FileDialog::new()
                                 .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
                                 .set_file_name("projeto.cgv")
@@ -1224,17 +1224,17 @@ impl App {
                         }
                         ui.separator();
                         if ui.button("Importar mídia...").clicked() {
-                            ui.close_menu();
+                            ui.close();
                             self.pick_media();
                         }
                         if ui.button("Capa 3D (frente e verso)...").clicked() {
                             self.cover_open = true;
-                            ui.close_menu();
+                            ui.close();
                         }
                         ui.separator();
                         if ui.button("Exportar...").clicked() {
                             self.export_open = true;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Sair").clicked() {
                             std::process::exit(0);
@@ -1242,7 +1242,7 @@ impl App {
                     });
                     ui.menu_button("Editar", |ui| {
                         if ui.button("Desfazer (Ctrl+Z)").clicked() {
-                            ui.close_menu();
+                            ui.close();
                             if let Some(prev) = self.undo.pop() {
                                 self.project = prev;
                                 self.status = "desfeito".into();
@@ -1250,73 +1250,73 @@ impl App {
                         }
                         if ui.button("Cortar no playhead (S)").clicked() {
                             self.split_at_playhead();
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Duplicar clipe").clicked() {
                             self.duplicate_selected();
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Apagar clipe (Delete)").clicked() {
                             self.delete_selected();
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Congelar frame").clicked() {
                             self.freeze_frame();
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Transformar mídia (Ctrl+T)").clicked() {
                             self.enter_transform();
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.menu_button("Exibir", |ui| {
-                        if ui.button("Mídia").clicked() { self.left_mode = 0; ui.close_menu(); }
-                        if ui.button("Presets").clicked() { self.left_mode = 1; ui.close_menu(); }
-                        if ui.button("Ferramentas").clicked() { self.left_mode = 2; ui.close_menu(); }
+                        if ui.button("Mídia").clicked() { self.left_mode = 0; ui.close(); }
+                        if ui.button("Presets").clicked() { self.left_mode = 1; ui.close(); }
+                        if ui.button("Ferramentas").clicked() { self.left_mode = 2; ui.close(); }
                         ui.separator();
-                        if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close_menu(); }
-                        if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close_menu(); }
-                        if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close_menu(); }
+                        if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close(); }
+                        if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close(); }
+                        if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close(); }
                         ui.separator();
                         if ui.button("Zoom da interface +").clicked() {
                             ctx.set_zoom_factor((ctx.zoom_factor() * 1.1).clamp(0.6, 1.8));
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Zoom da interface -").clicked() {
                             ctx.set_zoom_factor((ctx.zoom_factor() / 1.1).clamp(0.6, 1.8));
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Zoom da interface 100%").clicked() {
                             ctx.set_zoom_factor(1.0);
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.menu_button("Janela", |ui| {
-                        if ui.button("Mídia").clicked() { self.left_mode = 0; ui.close_menu(); }
-                        if ui.button("Presets").clicked() { self.left_mode = 1; ui.close_menu(); }
-                        if ui.button("Ferramentas").clicked() { self.left_mode = 2; ui.close_menu(); }
+                        if ui.button("Mídia").clicked() { self.left_mode = 0; ui.close(); }
+                        if ui.button("Presets").clicked() { self.left_mode = 1; ui.close(); }
+                        if ui.button("Ferramentas").clicked() { self.left_mode = 2; ui.close(); }
                         ui.separator();
-                        if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close_menu(); }
-                        if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close_menu(); }
-                        if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close_menu(); }
+                        if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close(); }
+                        if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close(); }
+                        if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close(); }
                         ui.separator();
                         if ui.button("Configurações").clicked() {
                             self.settings_open = true;
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.menu_button("Vídeo", |ui| {
                         if ui.button("Transformar mídia (Ctrl+T)").clicked() {
                             self.enter_transform();
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Congelar frame").clicked() {
                             self.freeze_frame();
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Cortar no playhead (S)").clicked() {
                             self.split_at_playhead();
-                            ui.close_menu();
+                            ui.close();
                         }
                         ui.separator();
                         for (track, label) in [(0u8, "Mover clipe pra V1 base"), (1, "Mover clipe pra V2"), (2, "Mover clipe pra V3"), (3, "Mover clipe pra A2 áudio")] {
@@ -1330,30 +1330,30 @@ impl App {
                                     }
                                     clip.track = track;
                                 }
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                         ui.separator();
                         if ui.button("Loop ligado/desligado").clicked() {
                             self.loop_playback = !self.loop_playback;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Capa 3D (frente e verso)...").clicked() {
                             self.cover_open = true;
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.menu_button("Efeitos", |ui| {
                         if ui.button("Aleatório").clicked() {
                             self.random_effects();
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Limpar efeitos do clipe").clicked() {
                             if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
                                 self.snapshot();
                                 self.project.clips[sel].effects.clear();
                             }
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Aplicar pilha em todos").clicked() {
                             if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
@@ -1361,25 +1361,25 @@ impl App {
                                 self.snapshot();
                                 for c in &mut self.project.clips { c.effects = stack.clone(); }
                             }
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.menu_button("Ajustes", |ui| {
                         if ui.button("Cor e exposição (inspector)").clicked() {
                             self.right_tab = 0;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Áudio: EQ, compressor, ruído").clicked() {
                             self.right_tab = 2;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Crop — recorte livre").clicked() {
                             self.right_tab = 0;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Keyframes").clicked() {
                             self.right_tab = 0;
-                            ui.close_menu();
+                            ui.close();
                         }
                         ui.separator();
                         if ui.button("Zerar ajustes de cor do clipe").clicked() {
@@ -1387,17 +1387,17 @@ impl App {
                                 self.snapshot();
                                 self.project.clips[sel].reset_adjustments();
                             }
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     ui.menu_button("Ajuda", |ui| {
                         if ui.button("Verificar atualizações").clicked() {
                             self.check_updates_manual();
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui.button("Configurações").clicked() {
                             self.settings_open = true;
-                            ui.close_menu();
+                            ui.close();
                         }
                         ui.label(format!("cybergrunge video v{}", update::fmt_version(update::APP_VERSION)));
                         ui.label("Espaço play/pause · S corta · Ctrl+T transforma");
@@ -3007,19 +3007,19 @@ impl App {
                         && ui.button("Desvincular áudio").clicked()
                     {
                         context_action = Some("unlink");
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Cortar no playhead").clicked() {
                         context_action = Some("split");
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Duplicar clipe").clicked() {
                         context_action = Some("dup");
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui.button("Congelar frame").clicked() {
                         context_action = Some("freeze");
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     for (track, label) in [(0u8, "Mover pra V1"), (1, "Mover pra V2"), (2, "Mover pra V3"), (3, "Mover pra A2")] {
@@ -3031,13 +3031,13 @@ impl App {
                                 clip.start_time = start;
                             }
                             clip.track = track;
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                     ui.separator();
                     if ui.button("Apagar clipe").clicked() {
                         context_action = Some("del");
-                        ui.close_menu();
+                        ui.close();
                     }
                 } else {
                     ui.label("botão direito em cima de um clipe");
