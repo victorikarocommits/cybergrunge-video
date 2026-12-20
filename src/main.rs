@@ -48,8 +48,9 @@ const BORDER: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x2A, 0x38);
 enum DragKind {
     Playhead,
     Move(usize),
-    TrimL(usize),
-    TrimR(usize),
+    // índice, x de origem, in/out originais
+    TrimL(usize, f32, f64),
+    TrimR(usize, f32, f64),
 }
 
 struct App {
@@ -129,6 +130,9 @@ struct App {
     track_rx: Option<Receiver<media::TrackMsg>>,
     freeze_secs: f64,
     overlay_cache: std::collections::HashMap<u64, (i64, Frame)>,
+    overlay_rx: Option<Receiver<(u64, i64, Option<Frame>)>>,
+    overlay_pending: Option<(u64, i64)>,
+    snap_guide: Option<f32>,
 }
 
 impl App {
@@ -220,6 +224,9 @@ impl App {
             track_rx: None,
             freeze_secs: 3.0,
             overlay_cache: std::collections::HashMap::new(),
+            overlay_rx: None,
+            overlay_pending: None,
+            snap_guide: None,
         }
     }
 
@@ -633,10 +640,27 @@ impl App {
         let Some(clip) = self.project.clips.iter().find(|c| c.id == *clip_id).cloned() else {
             return;
         };
-        let sig = format!(
-            "{clip_id}|{timeline_t:.3}|{}",
-            serde_json::to_string(&clip).unwrap_or_default()
-        );
+        let sig = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            clip_id.hash(&mut hasher);
+            ((*timeline_t * 1000.0) as i64).hash(&mut hasher);
+            clip.effects.len().hash(&mut hasher);
+            for e in &clip.effects {
+                (e.intensity as i32).hash(&mut hasher);
+                e.enabled.hash(&mut hasher);
+                for p in e.params {
+                    (p as i32).hash(&mut hasher);
+                }
+            }
+            (clip.opacity * 100.0) as i32;
+            ((clip.opacity * 100.0) as i32).hash(&mut hasher);
+            ((clip.transform_scale * 100.0) as i32).hash(&mut hasher);
+            clip.text.hash(&mut hasher);
+            self.project.overlays_at(*timeline_t).len().hash(&mut hasher);
+            format!("{:x}", hasher.finish())
+        };
         if sig == self.last_sig {
             return;
         }
@@ -665,11 +689,20 @@ impl App {
             let over = match cached {
                 Some(f) => Some(f),
                 None => {
-                    let f = media::extract_frame(&oclip, local, frame.w, frame.h);
-                    if let Some(f) = &f {
-                        self.overlay_cache.insert(oclip.id, (bucket, f.clone()));
+                    // extrai em thread separada; enquanto isso usa o
+                    // último frame da camada (sem travar a prévia)
+                    if self.overlay_pending != Some((oclip.id, bucket)) {
+                        self.overlay_pending = Some((oclip.id, bucket));
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.overlay_rx = Some(rx);
+                        let c = oclip.clone();
+                        let (fw, fh) = (frame.w, frame.h);
+                        std::thread::spawn(move || {
+                            let f = media::extract_frame(&c, local, fw, fh);
+                            let _ = tx.send((c.id, bucket, f));
+                        });
                     }
-                    f
+                    self.overlay_cache.get(&oclip.id).map(|(_, f)| f.clone())
                 }
             };
             if let Some(mut over) = over {
@@ -2734,6 +2767,13 @@ impl App {
                 );
             }
 
+            // guia inteligente do ímã (corte grudado)
+            if let Some(gx) = self.snap_guide {
+                painter.line_segment(
+                    [egui::pos2(gx, origin.y), egui::pos2(gx, origin.y + height)],
+                    egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0x22, 0xD3, 0xEE)),
+                );
+            }
             // playhead
             let px = x_of(self.playhead);
             painter.line_segment(
@@ -2754,17 +2794,17 @@ impl App {
                     for (i, crect) in clip_rects.iter().enumerate() {
                         if crect.contains(pos) {
                             self.selected = Some(i);
-                            kind = if pos.x - crect.min.x < 10.0 {
-                                DragKind::TrimL(i)
-                            } else if crect.max.x - pos.x < 10.0 {
-                                DragKind::TrimR(i)
+                            kind = if pos.x - crect.min.x < 14.0 {
+                                DragKind::TrimL(i, pos.x, self.project.clips[i].in_sec)
+                            } else if crect.max.x - pos.x < 14.0 {
+                                DragKind::TrimR(i, pos.x, self.project.clips[i].out_sec)
                             } else {
                                 DragKind::Move(i)
                             };
                             break;
                         }
                     }
-                    if matches!(kind, DragKind::Move(_) | DragKind::TrimL(_) | DragKind::TrimR(_)) {
+                    if matches!(kind, DragKind::Move(_) | DragKind::TrimL(..) | DragKind::TrimR(..)) {
                         self.snapshot();
                     }
                     self.drag = Some(kind);
@@ -2781,21 +2821,62 @@ impl App {
                             self.playhead = t_of(pos.x).clamp(0.0, total);
                             self.pending_seek = Some(self.playhead);
                         }
-                        DragKind::TrimL(i) => {
-                            let d = response.drag_delta().x / zoom;
-                            if let Some(clip) = self.project.clips.get_mut(i) {
-                                let delta_src = d as f64 * clip.speed;
-                                clip.in_sec =
-                                    (clip.in_sec + delta_src).clamp(0.0, clip.out_sec - 0.2);
+                        DragKind::TrimL(i, origin_x, orig_in) => {
+                            // posição absoluta desde o início do arrasto
+                            // (consistente) + ímã: gruda no playhead e
+                            // nas bordas dos outros clipes
+                            let d = (pos.x - origin_x) / zoom;
+                            let speed = self.project.clips[i].speed;
+                            let clip_start = self.project.clip_start(i);
+                            let mut new_in = orig_in + d as f64 * speed;
+                            let edge_t = clip_start + (new_in - orig_in) / speed;
+                            let mut snapped = None;
+                            let mut targets = vec![self.playhead, 0.0];
+                            for (j, c) in self.project.clips.iter().enumerate() {
+                                if j != i {
+                                    let st = self.project.clip_start(j);
+                                    targets.push(st);
+                                    targets.push(st + c.duration());
+                                }
                             }
+                            for t in targets {
+                                if (edge_t - t).abs() * zoom as f64 <= 9.0 {
+                                    new_in = orig_in + (t - clip_start) * speed;
+                                    snapped = Some(x_of(t));
+                                    break;
+                                }
+                            }
+                            self.snap_guide = snapped;
+                            let clip = &mut self.project.clips[i];
+                            clip.in_sec = new_in.clamp(0.0, clip.out_sec - 0.2);
                         }
-                        DragKind::TrimR(i) => {
-                            let d = response.drag_delta().x / zoom;
-                            if let Some(clip) = self.project.clips.get_mut(i) {
-                                let delta_src = d as f64 * clip.speed;
-                                clip.out_sec = (clip.out_sec + delta_src)
-                                    .clamp(clip.in_sec + 0.2, clip.source_duration);
+                        DragKind::TrimR(i, origin_x, orig_out) => {
+                            let d = (pos.x - origin_x) / zoom;
+                            let speed = self.project.clips[i].speed;
+                            let clip_start = self.project.clip_start(i);
+                            let orig_dur = (orig_out - self.project.clips[i].in_sec) / speed;
+                            let mut new_out = orig_out + d as f64 * speed;
+                            let edge_t = clip_start + orig_dur + d as f64;
+                            let mut snapped = None;
+                            let mut targets = vec![self.playhead];
+                            for (j, c) in self.project.clips.iter().enumerate() {
+                                if j != i {
+                                    let st = self.project.clip_start(j);
+                                    targets.push(st);
+                                    targets.push(st + c.duration());
+                                }
                             }
+                            for t in targets {
+                                if (edge_t - t).abs() * zoom as f64 <= 9.0 {
+                                    new_out = orig_out + (t - (clip_start + orig_dur)) * speed;
+                                    snapped = Some(x_of(t));
+                                    break;
+                                }
+                            }
+                            self.snap_guide = snapped;
+                            let clip = &mut self.project.clips[i];
+                            clip.out_sec = new_out
+                                .clamp(clip.in_sec + 0.2, clip.source_duration.max(clip.in_sec + 0.2));
                         }
                         DragKind::Move(i) => {
                             // arrastar pra cima/baixo troca de trilha
@@ -2851,6 +2932,7 @@ impl App {
                 }
             }
             if response.drag_stopped() {
+                self.snap_guide = None;
                 let was = self.drag.take();
                 if was == Some(DragKind::Playhead) {
                     self.pending_seek = None;
@@ -2978,7 +3060,7 @@ impl App {
             if response.hovered() {
                 if let Some(pos) = pointer {
                     let on_edge = clip_rects.iter().any(|r| {
-                        r.contains(pos) && (pos.x - r.min.x < 10.0 || r.max.x - pos.x < 10.0)
+                        r.contains(pos) && (pos.x - r.min.x < 14.0 || r.max.x - pos.x < 14.0)
                     });
                     ui.ctx().set_cursor_icon(if on_edge {
                         egui::CursorIcon::ResizeHorizontal
@@ -3554,6 +3636,15 @@ impl eframe::App for App {
         self.timeline(ctx);
         self.center(ctx);
         self.poll_cover();
+        if let Some(rx) = &self.overlay_rx {
+            if let Ok((id, bucket, frame)) = rx.try_recv() {
+                if let Some(f) = frame {
+                    self.overlay_cache.insert(id, (bucket, f));
+                }
+                self.overlay_pending = None;
+                self.last_sig.clear();
+            }
+        }
         if let Some(rx) = &self.track_rx {
             if let Ok(media::TrackMsg::Done(result)) = rx.try_recv() {
                 self.track_rx = None;
@@ -3753,6 +3844,9 @@ fn main() -> eframe::Result<()> {
     let initial_files: Vec<PathBuf> =
         args.iter().filter(|a| !a.starts_with('-')).map(PathBuf::from).collect();
     let options = eframe::NativeOptions {
+        // GPU compõe interface e prévia (wgpu), sem pesar: os
+        // efeitos continuam leves na prévia em resolução menor
+        renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1080.0, 680.0])

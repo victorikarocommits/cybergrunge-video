@@ -6,7 +6,7 @@ description = "cybergrunge video — editor de vídeo simplificado estilo CapCut
 license = "MIT"
 
 [dependencies]
-eframe = { version = "0.32", features = ["default"] }
+eframe = { version = "0.32", features = ["default", "wgpu"] }
 egui = "0.32"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }

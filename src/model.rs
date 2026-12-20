@@ -50,11 +50,11 @@ impl CanvasFormat {
     }
     pub fn preview_size(self) -> (u32, u32) {
         match self {
-            Self::Wide => (640, 360),
-            Self::Vertical => (360, 640),
-            Self::SpotifyCanvas => (360, 640),
-            Self::Square => (520, 520),
-            Self::Portrait => (432, 540),
+            Self::Wide => (480, 270),
+            Self::Vertical => (270, 480),
+            Self::SpotifyCanvas => (270, 480),
+            Self::Square => (400, 400),
+            Self::Portrait => (324, 405),
         }
     }
 }
