@@ -62,6 +62,8 @@ fn detail() -> f32 {
 pub struct FxState {
     pub prev: Option<Frame>,
     pub history: VecDeque<Frame>,
+    /// Frames limpos (antes da pilha) — fonte do corte seco do Gross Beat.
+    pub raw_history: VecDeque<Frame>,
     pub count: u64,
     pub held: Option<Frame>,
 }
@@ -70,6 +72,7 @@ impl FxState {
     pub fn reset(&mut self) {
         self.prev = None;
         self.history.clear();
+        self.raw_history.clear();
         self.count = 0;
         self.held = None;
     }
@@ -77,6 +80,12 @@ impl FxState {
 
 /// Aplica uma lista de efeitos na ordem da pilha (usado no clipe e na demo).
 pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, state: &mut FxState) {
+    if effects.iter().any(|e| e.enabled && e.kind == EffectKind::GrossBeatFx) {
+        state.raw_history.push_back(frame.clone());
+        while state.raw_history.len() > 90 {
+            state.raw_history.pop_front();
+        }
+    }
     for e in effects {
         if e.enabled && e.intensity > 0.5 {
             // ajustes próprios: velocidade (tempo), detalhe (fator
@@ -86,7 +95,7 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
             let mix_amt = (e.params[2] / 100.0).clamp(0.0, 1.0);
             DETAIL.with(|d| d.set(detail));
             PARAMS.with(|p| p.set(e.params));
-            if mix_amt < 0.999 {
+            if mix_amt < 0.999 && e.kind != EffectKind::GrossBeatFx {
                 let before = frame.clone();
                 apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
                 for i in 0..frame.data.len() {
@@ -1508,15 +1517,15 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
                 Some(src) => {
                     let back_secs = (phase - src + 1.0) * cycle;
                     let back = (back_secs * 30.0).round() as usize;
-                    if back > 0 && !state.history.is_empty() {
-                        let idx = state.history.len().saturating_sub(back);
-                        if let Some(old) = state.history.get(idx) {
+                    // CORTE SECO: substitui o frame inteiro pelo frame
+                    // limpo da fonte, sem misturar com o atual (nada de
+                    // fantasma/overlapping, igual ao Gross Beat de verdade)
+                    let _ = amt;
+                    if back > 0 && !state.raw_history.is_empty() {
+                        let idx = state.raw_history.len().saturating_sub(back);
+                        if let Some(old) = state.raw_history.get(idx) {
                             if old.w == frame.w && old.h == frame.h {
-                                let old = old.clone();
-                                for i in 0..frame.data.len() {
-                                    frame.data[i] =
-                                        mix(frame.data[i] as f32, old.data[i] as f32, amt) as u8;
-                                }
+                                frame.data.copy_from_slice(&old.data);
                             }
                         }
                     }
