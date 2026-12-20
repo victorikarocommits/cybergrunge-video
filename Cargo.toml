@@ -1,6 +1,6 @@
 [package]
 name = "cybergrunge-video"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 description = "cybergrunge video — editor de vídeo simplificado estilo CapCut/Clipchamp, cheio de distorção"
 license = "MIT"

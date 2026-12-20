@@ -120,3 +120,9 @@ só em seleção/ação principal/indicador ativo, lavanda `#E9D5FF` em
 detalhes, componentes retos (raio 2–4px), timeline técnica sem cores
 aleatórias e preview com moldura discreta. 80% minimalismo, 20%
 cybergrunge — DARK. RAW. PRECISE.
+
+## Versionamento
+
+Regra do Victor: **super mega atualização** sobe o primeiro número
+(2.x → 3.0.0), **funcionalidade nova** sobe o meio (2.1.0) e
+**correção de bug** sobe o fim (2.0.01, 2.0.02...).

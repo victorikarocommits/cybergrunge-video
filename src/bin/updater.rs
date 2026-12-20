@@ -42,21 +42,21 @@ enum Msg {
 struct Args {
     exe: PathBuf,
     dir: PathBuf,
-    version: u32,
+    version: String,
     elevated: bool,
 }
 
 fn parse_args() -> Option<Args> {
     let mut exe: Option<PathBuf> = None;
     let mut dir: Option<PathBuf> = None;
-    let mut version = 0u32;
+    let mut version = String::new();
     let mut elevated = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--exe" => exe = it.next().map(PathBuf::from),
             "--dir" => dir = it.next().map(PathBuf::from),
-            "--version" => version = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--version" => version = it.next().unwrap_or_default(),
             "--elevated" => elevated = true,
             _ => {}
         }
@@ -454,7 +454,7 @@ impl eframe::App for UpdaterApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(format!(
                 "Atualizando o cybergrunge video{}",
-                if self.args.version > 0 {
+                if !self.args.version.is_empty() {
                     format!(" para a v{}", self.args.version)
                 } else {
                     String::new()

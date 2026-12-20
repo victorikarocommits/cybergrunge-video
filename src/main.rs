@@ -98,8 +98,8 @@ struct App {
     transform_backup: Option<(f32, f32, f32)>,
     // (é alça?, ponteiro inicial, escala inicial, x inicial, y inicial, centro)
     transform_drag: Option<(bool, egui::Pos2, f32, f32, f32, egui::Pos2)>,
-    update_rx: Option<Receiver<Result<u32, String>>>,
-    update_available: Option<u32>,
+    update_rx: Option<Receiver<Result<update::Version, String>>>,
+    update_available: Option<update::Version>,
     update_dialog: bool,
     update_manual: bool,
 }
@@ -253,7 +253,7 @@ impl App {
                 } else if self.update_manual {
                     self.status = format!(
                         "você já está na versão mais nova (v{})",
-                        update::APP_VERSION
+                        update::fmt_version(update::APP_VERSION)
                     );
                 }
                 self.update_manual = false;
@@ -290,8 +290,8 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(format!(
                     "Tem uma versão nova do cybergrunge video: v{} (você está na v{}).",
-                    remote,
-                    update::APP_VERSION
+                    update::fmt_version(remote),
+                    update::fmt_version(update::APP_VERSION)
                 ));
                 ui.label(
                     "Atualizar agora fecha o app, baixa o código novo do GitHub,                      recompila e reabre já atualizado. O .exe antigo fica de backup.",
@@ -923,7 +923,7 @@ impl App {
                     match self.update_available {
                         Some(remote) => {
                             let btn = egui::Button::new(
-                                egui::RichText::new(format!("⬆ v{remote} disponível"))
+                                egui::RichText::new(format!("⬆ v{} disponível", update::fmt_version(remote)))
                                     .strong()
                                     .color(egui::Color32::WHITE),
                             )
@@ -936,7 +936,7 @@ impl App {
                             let label = if self.update_rx.is_some() {
                                 "🔄 verificando...".to_string()
                             } else {
-                                format!("🔄 v{}", update::APP_VERSION)
+                                format!("🔄 v{}", update::fmt_version(update::APP_VERSION))
                             };
                             if ui
                                 .button(label)
@@ -2359,7 +2359,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1080.0, 680.0])
-            .with_title(format!("cybergrunge video v{}", update::APP_VERSION)),
+            .with_title(format!("cybergrunge video v{}", update::fmt_version(update::APP_VERSION))),
         ..Default::default()
     };
     eframe::run_native(

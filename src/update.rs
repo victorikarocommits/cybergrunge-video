@@ -11,28 +11,41 @@
 // cada versão nova (o teste no fim deste arquivo quebra se
 // divergirem).
 
-/// Versão deste build. Subir junto com o arquivo VERSION.
-pub(crate) const APP_VERSION: u32 = 2;
+/// Versão deste build: (maior, funcionalidade, correção).
+/// Regra do Victor: super mega atualização sobe o primeiro (3.0.0), funcionalidade
+/// nova sobe o meio (2.1.0), correção de bug sobe o fim (2.0.01...).
+/// Subir junto com o arquivo VERSION.
+pub(crate) type Version = (u32, u32, u32);
+pub(crate) const APP_VERSION: Version = (2, 0, 1);
+
+/// "2.0.01" — correção sempre com dois dígitos.
+pub(crate) fn fmt_version(v: Version) -> String {
+    format!("{}.{}.{:02}", v.0, v.1, v.2)
+}
 
 pub(crate) const UPDATE_VERSION_URL: &str =
     "https://raw.githubusercontent.com/victorikarocommits/cybergrunge-video/main/VERSION";
 pub(crate) const UPDATE_REPO_URL: &str =
     "https://github.com/victorikarocommits/cybergrunge-video";
 
-/// "1", "v1" ou "1 # comentário" -> Some(1). Qualquer outra coisa -> None.
-pub(crate) fn parse_remote_version(text: &str) -> Option<u32> {
+/// "2", "v2.1.0", "2.0.01 # comentário" -> Some((2,0,1)).
+/// Formato antigo (só o maior) continua valendo: "2" -> (2,0,0).
+pub(crate) fn parse_remote_version(text: &str) -> Option<Version> {
     let t = text.trim().trim_start_matches('v').trim_start_matches('V');
-    let num: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if num.is_empty() {
-        None
-    } else {
-        num.parse().ok()
-    }
+    let token: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = token.split('.').filter(|p| !p.is_empty());
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next().map(|p| p.parse().ok()).unwrap_or(Some(0))?;
+    let patch: u32 = parts.next().map(|p| p.parse().ok()).unwrap_or(Some(0))?;
+    Some((major, minor, patch))
 }
 
 /// Baixa o VERSION do GitHub e devolve a versão remota.
 /// Chamada numa thread de fundo, para não travar a abertura do app.
-pub(crate) fn check_update() -> Result<u32, String> {
+pub(crate) fn check_update() -> Result<Version, String> {
     let text = download_text(UPDATE_VERSION_URL)?;
     parse_remote_version(&text)
         .ok_or_else(|| "VERSION do GitHub não tem número válido".to_string())
@@ -98,7 +111,7 @@ pub(crate) fn swap_pending_updater() {
 /// Lança o atualizador e fecha o app principal (o .exe fica
 /// travado enquanto roda no Windows; o atualizador espera fechar,
 /// baixa, recompila e relança o app novo).
-pub(crate) fn launch_updater(remote_version: u32) -> Result<(), String> {
+pub(crate) fn launch_updater(remote_version: Version) -> Result<(), String> {
     let updater = updater_path().ok_or_else(|| {
         "não achei o cybergrunge-video-updater ao lado do app — reinstale pelo Setup.".to_string()
     })?;
@@ -113,7 +126,7 @@ pub(crate) fn launch_updater(remote_version: u32) -> Result<(), String> {
         .arg("--dir")
         .arg(&dir)
         .arg("--version")
-        .arg(remote_version.to_string())
+        .arg(fmt_version(remote_version))
         .spawn()
         .map_err(|e| format!("não consegui abrir o atualizador: {}", e))?;
     Ok(())
@@ -125,9 +138,13 @@ mod tests {
 
     #[test]
     fn parse_version_formats() {
-        assert_eq!(parse_remote_version("1"), Some(1));
-        assert_eq!(parse_remote_version("v2\n"), Some(2));
-        assert_eq!(parse_remote_version("3 # comentário"), Some(3));
+        assert_eq!(parse_remote_version("2"), Some((2, 0, 0)));
+        assert_eq!(parse_remote_version("v2.1.0\n"), Some((2, 1, 0)));
+        assert_eq!(parse_remote_version("2.0.01 # correção"), Some((2, 0, 1)));
+        assert!(parse_remote_version("2.0.03").unwrap() > parse_remote_version("2.0.01").unwrap());
+        assert!(parse_remote_version("2.1.0").unwrap() > parse_remote_version("2.0.99").unwrap());
+        assert_eq!(fmt_version((2, 0, 1)), "2.0.01");
+        assert_eq!(fmt_version((2, 1, 0)), "2.1.00");
         assert_eq!(parse_remote_version(""), None);
         assert_eq!(parse_remote_version("abc"), None);
     }
