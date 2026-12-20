@@ -106,13 +106,14 @@ fn sample_bilinear(frame: &Frame, u: f32, v: f32) -> [f32; 3] {
     out
 }
 
-/// Capa de álbum girando em 3D (referência do Victor): plano quadrado
-/// girando no eixo vertical, frente de um lado e verso do outro,
-/// com perspectiva leve e sombreamento conforme o ângulo.
-/// `angle` em radianos (0 = frente reta pra câmera).
+/// Capa de álbum girando em 3D COM PROFUNDIDADE: é uma caixa de
+/// verdade — frente, verso, lombada e laterais com espessura —
+/// girando no eixo vertical, perspectiva leve e sombreamento por
+/// face. `angle` em radianos (0 = frente reta pra câmera).
 pub fn render_cover3d(
     front: &Frame,
     back: &Frame,
+    spine_tex: Option<&Frame>,
     angle: f32,
     size: u32,
     cover_frac: f32,
@@ -125,46 +126,140 @@ pub fn render_cover3d(
         out.data[i * 4 + 2] = bg[2];
         out.data[i * 4 + 3] = 255;
     }
-    let half = size as f32 * cover_frac / 2.0; // meia-largura da capa
+    let half = size as f32 * cover_frac / 2.0;
+    let depth = half * 0.09; // espessura da capa (profundidade)
     let cx = size as f32 / 2.0;
     let cy = size as f32 / 2.0;
-    let focal = size as f32 * 2.2; // perspectiva leve, igual à referência
+    let focal = size as f32 * 2.2;
     let (sin, cos) = angle.sin_cos();
-    let face_front = cos >= 0.0;
-    let tex = if face_front { front } else { back };
-    // sombreamento: de frente claro, de perfil escurece
-    let shade = 0.45 + 0.55 * cos.abs();
-    for y in 0..size {
-        let v = (y as f32 + 0.5 - cy) / focal;
-        for x in 0..size {
-            let u = (x as f32 + 0.5 - cx) / focal;
-            // inverso da projeção: u = X*cos/(focal + X*sin) * focal...
-            // X = u*focal / (cos - u*sin)
-            let denom = cos - u * sin;
-            if denom.abs() < 0.0001 {
+
+    // projeta ponto 3D -> (x, y, z na câmera; menor = mais perto)
+    let project = |x: f32, y: f32, z: f32| -> (f32, f32, f32) {
+        let xr = x * cos - z * sin;
+        let zr = x * sin + z * cos;
+        let s = focal / (focal + zr);
+        (cx + xr * s, cy + y * s, zr)
+    };
+
+    let mut zbuf = vec![f32::INFINITY; (size * size) as usize];
+
+    // face: 4 cantos 3D (u,v), textura opcional, cor sólida, brilho
+    struct Face<'a> {
+        corners: [(f32, f32, f32); 4], // (0,0) (1,0) (1,1) (0,1)
+        tex: Option<&'a Frame>,
+        solid: [f32; 3],
+        shade: f32,
+    }
+    let d = depth / 2.0;
+    let spine = [38.0, 30.0, 52.0]; // lombada grafite violeta
+    let pages = [205.0, 200.0, 190.0]; // lateral clara (páginas/encarte)
+    let faces = [
+        // frente (z=-d, virada pra câmera no ângulo 0)
+        Face {
+            corners: [(-half, -half, -d), (half, -half, -d), (half, half, -d), (-half, half, -d)],
+            tex: Some(front),
+            solid: [0.0; 3],
+            shade: 0.5 + 0.5 * cos.abs(),
+        },
+        // verso (z=+d, textura espelhada pra ler certo)
+        Face {
+            corners: [(half, -half, d), (-half, -half, d), (-half, half, d), (half, half, d)],
+            tex: Some(back),
+            solid: [0.0; 3],
+            shade: 0.5 + 0.5 * cos.abs(),
+        },
+        // lombada (x=-half), imagem definida pelo usuário
+        Face {
+            corners: [(-half, -half, d), (-half, -half, -d), (-half, half, -d), (-half, half, d)],
+            tex: spine_tex,
+            solid: spine,
+            shade: 0.45 + 0.55 * sin.abs(),
+        },
+        // lateral direita (x=+half, páginas)
+        Face {
+            corners: [(half, -half, -d), (half, -half, d), (half, half, d), (half, half, -d)],
+            tex: None,
+            solid: pages,
+            shade: 0.4 + 0.6 * sin.abs(),
+        },
+        // topo (y=-half)
+        Face {
+            corners: [(-half, -half, d), (half, -half, d), (half, -half, -d), (-half, -half, -d)],
+            tex: None,
+            solid: pages,
+            shade: 0.55,
+        },
+        // base (y=+half)
+        Face {
+            corners: [(-half, half, -d), (half, half, -d), (half, half, d), (-half, half, d)],
+            tex: None,
+            solid: spine,
+            shade: 0.4,
+        },
+    ];
+
+    for face in &faces {
+        let pts: Vec<(f32, f32, f32)> = face
+            .corners
+            .iter()
+            .map(|&(x, y, z)| project(x, y, z))
+            .collect();
+        let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32;
+        let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max).ceil().min(size as f32 - 1.0) as i32;
+        let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32;
+        let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max).ceil().min(size as f32 - 1.0) as i32;
+        if max_x < min_x || max_y < min_y {
+            continue;
+        }
+        // dois triângulos, interpolação com correção de perspectiva
+        let uvs = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        for tri in [[0usize, 1, 2], [0, 2, 3]] {
+            let (ax, ay, az) = pts[tri[0]];
+            let (bx, by, bz) = pts[tri[1]];
+            let (cx2, cy2, cz) = pts[tri[2]];
+            let area = (bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax);
+            if area.abs() < 0.001 {
                 continue;
             }
-            let plane_x = u * focal / denom;
-            if plane_x.abs() > half {
-                continue;
+            for y in min_y..=max_y {
+                for x in min_x..=max_x {
+                    let px = x as f32 + 0.5;
+                    let py = y as f32 + 0.5;
+                    let w0 = ((bx - px) * (cy2 - py) - (by - py) * (cx2 - px)) / area;
+                    let w1 = ((cx2 - px) * (ay - py) - (cy2 - py) * (ax - px)) / area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
+                        continue;
+                    }
+                    // perspectiva: interpola 1/(focal+z)
+                    let iw = w0 / (focal + az) + w1 / (focal + bz) + w2 / (focal + cz);
+                    if iw <= 0.0 {
+                        continue;
+                    }
+                    let z = 1.0 / iw - focal;
+                    let idx = (y as u32 * size + x as u32) as usize;
+                    if z >= zbuf[idx] {
+                        continue;
+                    }
+                    let u = (w0 * uvs[tri[0]].0 / (focal + az)
+                        + w1 * uvs[tri[1]].0 / (focal + bz)
+                        + w2 * uvs[tri[2]].0 / (focal + cz))
+                        / iw;
+                    let v = (w0 * uvs[tri[0]].1 / (focal + az)
+                        + w1 * uvs[tri[1]].1 / (focal + bz)
+                        + w2 * uvs[tri[2]].1 / (focal + cz))
+                        / iw;
+                    let rgb = match face.tex {
+                        Some(tex) => sample_bilinear(tex, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)),
+                        None => face.solid,
+                    };
+                    zbuf[idx] = z;
+                    let i = idx * 4;
+                    out.data[i] = clamp255(rgb[0] * face.shade);
+                    out.data[i + 1] = clamp255(rgb[1] * face.shade);
+                    out.data[i + 2] = clamp255(rgb[2] * face.shade);
+                }
             }
-            let z = plane_x * sin;
-            let plane_y = v * (focal + z);
-            if plane_y.abs() > half {
-                continue;
-            }
-            // verso espelhado na textura pra ler certo quando vira
-            let tu = if face_front {
-                plane_x / (2.0 * half) + 0.5
-            } else {
-                0.5 - plane_x / (2.0 * half)
-            };
-            let tv = plane_y / (2.0 * half) + 0.5;
-            let rgb = sample_bilinear(tex, tu, tv);
-            let i = ((y * size + x) * 4) as usize;
-            out.data[i] = clamp255(rgb[0] * shade);
-            out.data[i + 1] = clamp255(rgb[1] * shade);
-            out.data[i + 2] = clamp255(rgb[2] * shade);
         }
     }
     out

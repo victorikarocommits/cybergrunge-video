@@ -144,3 +144,14 @@ e a do verso, duração, número de voltas e tamanho da capa — o app
 gera na hora o clipe da capa de álbum girando em 3D no eixo
 vertical (fundo preto, perspectiva leve, sombreamento por ângulo)
 e coloca na timeline como clipe normal, pronto pra receber efeitos.
+
+## v0.2.0 (numeração recomeçada, decisão do Victor)
+
+- Capa 3D com profundidade de verdade: caixa com frente, verso,
+  lombada e laterais com espessura, e loop perfeito (voltas
+  inteiras, o fim emenda no início em qualquer duração).
+- Sem cena padrão vaporwave: preview vazio mostra só
+  "cybergrunge video" centralizado; sem NOISE no topo.
+- Ícones do rail com nome, efeitos em lista organizada por
+  categoria com busca, botão de apagar efeito dentro da linha.
+- Ctrl+scroll (e Ctrl +/-/0) dá zoom na interface.

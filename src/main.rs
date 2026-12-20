@@ -117,11 +117,13 @@ struct App {
     cover_open: bool,
     cover_front: Option<PathBuf>,
     cover_back: Option<PathBuf>,
+    cover_spine: Option<PathBuf>,
     cover_duration: f64,
     cover_spins: f64,
     cover_frac: f32,
     cover_rx: Option<Receiver<CoverMsg>>,
     cover_progress: (u64, u64),
+    effect_search: String,
 }
 
 impl App {
@@ -201,11 +203,13 @@ impl App {
             cover_open: false,
             cover_front: None,
             cover_back: None,
+            cover_spine: None,
             cover_duration: 10.0,
             cover_spins: 5.0,
             cover_frac: 0.72,
             cover_rx: None,
             cover_progress: (0, 0),
+            effect_search: String::new(),
         }
     }
 
@@ -597,13 +601,12 @@ impl App {
         }
     }
 
-    /// Atualiza a textura do preview (demo animada ou frame do clipe).
+    /// Atualiza a textura do preview. Sem clipe: nada de cena
+    /// padrão — fundo preto e o nome do app centralizado (desenho
+    /// feito na tela do preview).
     fn refresh_texture(&mut self, ctx: &egui::Context) {
         if self.project.clips.is_empty() {
-            let (w, h) = self.project.format.preview_size();
-            let mut frame = effects::demo_frame(w, h, self.demo_t);
-            effects::apply_effects(&mut frame, &self.demo_effects, self.demo_t, &mut self.fx_state);
-            self.set_texture(ctx, frame);
+            self.texture = None;
             return;
         }
         let Some((clip_id, timeline_t, local_t, raw)) = &self.raw_frame else {
@@ -862,18 +865,13 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top").frame(panel_frame(PANEL)).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                // logo NOISE com glitch (referência) + nome do app
                 ui.label(
-                    egui::RichText::new("NOISE")
+                    egui::RichText::new("cybergrunge")
                         .size(20.0)
                         .strong()
-                        .color(accent()),
+                        .color(TEXT),
                 );
-                ui.label(
-                    egui::RichText::new("cybergrunge video")
-                        .size(11.0)
-                        .color(MUTED),
-                );
+                ui.label(egui::RichText::new("video").size(20.0).strong().color(accent()));
                 ui.separator();
                 ui.label(egui::RichText::new("PROJECT_001").monospace().color(MUTED));
                 ui.label(egui::RichText::new("/").color(MUTED));
@@ -904,8 +902,8 @@ impl App {
                 }
                 if ui.button("💾 Salvar projeto").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Projeto cybergrunge", &["json"])
-                        .set_file_name("projeto.cybergrunge.json")
+                        .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
+                        .set_file_name("projeto.cgv")
                         .save_file()
                     {
                         match serde_json::to_string_pretty(&self.project) {
@@ -919,7 +917,7 @@ impl App {
                 }
                 if ui.button("📂 Abrir projeto").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Projeto cybergrunge", &["json"])
+                        .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
                         .pick_file()
                     {
                         match std::fs::read_to_string(&path)
@@ -1043,16 +1041,16 @@ impl App {
     fn icon_rail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("rail")
             .resizable(false)
-            .exact_width(52.0)
+            .exact_width(58.0)
             .frame(panel_frame(BG))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     let items: [(&str, &str); 5] = [
-                        ("▶", "mídia"),
-                        ("🗂", "presets"),
+                        ("🎞", "mídia"),
+                        ("✨", "presets"),
                         ("T", "texto"),
                         ("✦", "efeitos"),
-                        ("⚙", "configurações"),
+                        ("⚙", "config"),
                     ];
                     for (i, (icon, tip)) in items.iter().enumerate() {
                         let active = match i {
@@ -1063,14 +1061,12 @@ impl App {
                             _ => self.settings_open,
                         };
                         let btn = egui::Button::new(
-                            egui::RichText::new(*icon).size(17.0).color(if active {
-                                egui::Color32::WHITE
-                            } else {
-                                MUTED
-                            }),
+                            egui::RichText::new(format!("{icon}\n{tip}"))
+                                .size(10.0)
+                                .color(if active { egui::Color32::WHITE } else { MUTED }),
                         )
                         .fill(if active { accent() } else { BG })
-                        .min_size(egui::vec2(38.0, 38.0));
+                        .min_size(egui::vec2(44.0, 44.0));
                         if ui.add(btn).on_hover_text(*tip).clicked() {
                             match i {
                                 0 => self.left_mode = 0,
@@ -1265,12 +1261,11 @@ impl App {
                     let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
                         ui.label(egui::RichText::new("SEM CLIPE AINDA").strong().color(MUTED));
                         ui.label(
-                            "Isso aí no meio é uma cena de teste animada: clica nos presets \
-                             da esquerda pra ver a distorção rolando. Quando importar uma \
-                             mídia, o preset escolhido já entra nela.",
+                            "Importa uma mídia pra começar. Se escolher um preset \
+                             antes, ele já entra no primeiro clipe.",
                         );
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("EFEITOS NA DEMO").strong().color(MUTED));
+                        ui.label(egui::RichText::new("PRESET ESCOLHIDO").strong().color(MUTED));
                         for e in &self.demo_effects {
                             ui.label(format!("• {} — {:.0}%", e.kind.name(), e.intensity));
                         }
@@ -1709,14 +1704,21 @@ impl App {
                                             self.effect_drag = None;
                                         }
                                         ui.checkbox(&mut clip.effects[i].enabled, "");
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "{}. {}",
-                                                i + 1,
-                                                clip.effects[i].kind.name()
-                                            ))
-                                            .strong(),
-                                        );
+                                        let name = clip.effects[i].kind.name();
+                                        let short: String = if name.chars().count() > 18 {
+                                            format!("{}…", name.chars().take(17).collect::<String>())
+                                        } else {
+                                            name.to_string()
+                                        };
+                                        ui.add_sized(
+                                            [118.0, 18.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(format!("{}. {}", i + 1, short))
+                                                    .strong(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(name);
                                         if ui.small_button("↑").clicked() {
                                             action = Some((i, -1));
                                         }
@@ -1766,33 +1768,54 @@ impl App {
                         self.status = "pilha de efeitos aplicada em todos os clipes".into();
                     }
 
-                    // ---------- adicionar efeito
+                    // ---------- adicionar efeito (lista organizada)
                     ui.separator();
                     ui.label(egui::RichText::new("ADICIONAR EFEITO").strong().color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.effect_search)
+                            .hint_text("🔎 buscar efeito (ex.: aberração, cor, vhs)…")
+                            .desired_width(f32::INFINITY),
+                    );
                     ui.label("clica pra colocar no fim da pilha (pode repetir)");
+                    let query = self.effect_search.trim().to_lowercase();
                     for category in ["Distorção", "Só vídeo", "Cor e ajustes", "Textura grunge"] {
-                        egui::CollapsingHeader::new(category)
-                            .default_open(category == "Distorção")
+                        let kinds: Vec<EffectKind> = EffectKind::all()
+                            .iter()
+                            .copied()
+                            .filter(|k| k.category() == category)
+                            .filter(|k| {
+                                query.is_empty()
+                                    || k.name().to_lowercase().contains(&query)
+                                    || category.to_lowercase().contains(&query)
+                            })
+                            .collect();
+                        if kinds.is_empty() {
+                            continue;
+                        }
+                        egui::CollapsingHeader::new(format!("{category} ({})", kinds.len()))
+                            .default_open(!query.is_empty() || category == "Cor e ajustes")
                             .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    for kind in EffectKind::all()
-                                        .iter()
-                                        .filter(|k| k.category() == category)
-                                    {
-                                        let active = self.project.clips[sel].has_effect(*kind);
-                                        let btn = egui::Button::new(format!("+ {}", kind.name()))
-                                            .fill(if active { accent() } else { PANEL2 })
-                                            .small();
-                                        if ui.add(btn).clicked() {
-                                            self.project.clips[sel].add_effect(*kind);
-                                            self.status = format!(
-                                                "{} colocado na pilha ({} no total)",
-                                                kind.name(),
-                                                self.project.clips[sel].effects.len()
-                                            );
-                                        }
+                                for kind in kinds {
+                                    let active = self.project.clips[sel].has_effect(kind);
+                                    let btn = egui::Button::new(
+                                        egui::RichText::new(format!(
+                                            "{} {}",
+                                            if active { "●" } else { "+" },
+                                            kind.name()
+                                        ))
+                                        .color(if active { egui::Color32::WHITE } else { TEXT }),
+                                    )
+                                    .fill(if active { accent() } else { PANEL2 })
+                                    .min_size(egui::vec2(ui.available_width(), 26.0));
+                                    if ui.add(btn).clicked() {
+                                        self.project.clips[sel].add_effect(kind);
+                                        self.status = format!(
+                                            "{} colocado na pilha ({} no total)",
+                                            kind.name(),
+                                            self.project.clips[sel].effects.len()
+                                        );
                                     }
-                                });
+                                }
                             });
                     }
                 });
@@ -1919,11 +1942,18 @@ impl App {
                 }
                 if self.project.clips.is_empty() {
                     painter.text(
-                        rect.center_bottom() - egui::vec2(0.0, 14.0),
-                        egui::Align2::CENTER_BOTTOM,
-                        "cena de teste — arrasta uma mídia pra começar",
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "cybergrunge video",
+                        egui::FontId::proportional(34.0),
+                        TEXT,
+                    );
+                    painter.text(
+                        rect.center() + egui::vec2(0.0, 34.0),
+                        egui::Align2::CENTER_CENTER,
+                        "arrasta vídeo, imagem, GIF ou música pra começar",
                         egui::FontId::proportional(14.0),
-                        egui::Color32::WHITE,
+                        MUTED,
                     );
                 }
             });
@@ -2461,6 +2491,7 @@ impl App {
                 for (label, slot) in [
                     ("Frente", &mut self.cover_front),
                     ("Verso", &mut self.cover_back),
+                    ("Lombada (opcional)", &mut self.cover_spine),
                 ] {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(label).strong());
@@ -2487,8 +2518,17 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     ui.label("Voltas");
-                    ui.add(egui::Slider::new(&mut self.cover_spins, 0.5..=20.0));
+                    ui.add(
+                        egui::Slider::new(&mut self.cover_spins, 1.0..=20.0)
+                            .step_by(1.0)
+                            .fixed_decimals(0),
+                    );
                 });
+                ui.label(
+                    egui::RichText::new("loop perfeito: voltas inteiras, o fim emenda no início")
+                        .small()
+                        .color(MUTED),
+                );
                 ui.horizontal(|ui| {
                     ui.label("Tamanho da capa");
                     let mut pct = self.cover_frac * 100.0;
@@ -2521,6 +2561,7 @@ impl App {
                             Cover3dOpts {
                                 front: self.cover_front.clone().unwrap(),
                                 back: self.cover_back.clone().unwrap(),
+                                spine: self.cover_spine.clone(),
                                 duration: self.cover_duration,
                                 spins: self.cover_spins,
                                 cover_frac: self.cover_frac,
@@ -2622,21 +2663,17 @@ impl App {
             self.show_start = false;
             return;
         }
-        egui::Window::new("NOISE")
+        egui::Window::new("cybergrunge video")
             .resizable(false)
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_min_width(300.0);
                 ui.label(
-                    egui::RichText::new("NOISE")
-                        .size(44.0)
+                    egui::RichText::new("cybergrunge video")
+                        .size(34.0)
                         .strong()
                         .color(TEXT),
-                );
-                ui.label(
-                    egui::RichText::new("cybergrunge video")
-                        .color(accent()),
                 );
                 ui.add_space(14.0);
                 let btn = egui::Button::new(
@@ -2652,7 +2689,7 @@ impl App {
                     .clicked()
                 {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Projeto cybergrunge", &["json"])
+                        .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
                         .pick_file()
                     {
                         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -2695,6 +2732,29 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
+        // Ctrl+scroll (mouse sobre a UI) e Ctrl +/-/0: zoom da interface
+        let (ctrl, scroll, plus, minus, zero) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl,
+                i.smooth_scroll_delta.y,
+                i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                i.key_pressed(egui::Key::Minus),
+                i.key_pressed(egui::Key::Num0),
+            )
+        });
+        if ctrl && scroll.abs() > 0.5 {
+            let z = (ctx.zoom_factor() * (1.0 + scroll.signum() * 0.1)).clamp(0.6, 1.8);
+            ctx.set_zoom_factor(z);
+            self.status = format!("zoom da interface: {:.0}%", z * 100.0);
+        } else if ctrl && plus {
+            let z = (ctx.zoom_factor() * 1.1).clamp(0.6, 1.8);
+            ctx.set_zoom_factor(z);
+        } else if ctrl && minus {
+            let z = (ctx.zoom_factor() / 1.1).clamp(0.6, 1.8);
+            ctx.set_zoom_factor(z);
+        } else if ctrl && zero {
+            ctx.set_zoom_factor(1.0);
+        }
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -2935,6 +2995,7 @@ fn main() -> eframe::Result<()> {
         let opts = Cover3dOpts {
             front: PathBuf::from(&args[pos + 1]),
             back: PathBuf::from(&args[pos + 2]),
+            spine: None,
             duration: args.get(pos + 4).and_then(|v| v.parse().ok()).unwrap_or(10.0),
             spins: args.get(pos + 5).and_then(|v| v.parse().ok()).unwrap_or(5.0),
             cover_frac: 0.72,

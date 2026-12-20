@@ -642,6 +642,7 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
 pub struct Cover3dOpts {
     pub front: PathBuf,
     pub back: PathBuf,
+    pub spine: Option<PathBuf>,
     pub duration: f64,
     pub spins: f64, // voltas completas no clipe
     pub cover_frac: f32,
@@ -697,6 +698,10 @@ fn generate_cover3d(opts: &Cover3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf
     use std::io::Write;
     let front = decode_image_square(&opts.front, 1024)?;
     let back = decode_image_square(&opts.back, 1024)?;
+    let spine = match &opts.spine {
+        Some(path) => Some(decode_image_square(path, 1024)?),
+        None => None,
+    };
     let size = 1080u32;
     let fps = 30.0f64;
     let total = (opts.duration * fps).round().max(1.0) as u64;
@@ -736,6 +741,7 @@ fn generate_cover3d(opts: &Cover3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf
         let frame = crate::effects::render_cover3d(
             &front,
             &back,
+            spine.as_ref(),
             angle,
             size,
             opts.cover_frac,
