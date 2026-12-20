@@ -174,11 +174,19 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cargo_build(project_dir: &Path) -> Result<(), String> {
-    let out = std::process::Command::new("cargo")
+/// Compila mostrando a saída do cargo ao vivo na janela (sem isso a
+/// barra fica parada em 60% por minutos e parece travada — a 1ª
+/// compilação baixa e compila todas as dependências). Se o cargo
+/// estiver esperando o lock de outra compilação, avisa em português.
+fn cargo_build(project_dir: &Path, tx: &Sender<Msg>) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    let mut child = std::process::Command::new("cargo")
         .args(["build", "--release"])
+        .env("CARGO_TERM_COLOR", "never")
         .current_dir(project_dir)
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 "o cargo (Rust) não está instalado neste computador. Instale o Rust em https://rustup.rs e tente de novo.".to_string()
@@ -186,15 +194,56 @@ fn cargo_build(project_dir: &Path) -> Result<(), String> {
                 format!("não consegui rodar o cargo: {}", e)
             }
         })?;
-    if out.status.success() {
+    let started = std::time::Instant::now();
+    let mut tail: Vec<String> = Vec::new();
+    let mut compiled = 0usize;
+    if let Some(stderr) = child.stderr.take() {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let l = line.trim().to_string();
+            if l.is_empty() {
+                continue;
+            }
+            tail.push(l.clone());
+            if tail.len() > 8 {
+                tail.remove(0);
+            }
+            let secs = started.elapsed().as_secs();
+            if l.contains("Blocking waiting for file lock") {
+                let _ = tx.send(Msg::Status(
+                    "Outra compilação do cargo está rodando e travou a pasta — esperando ela terminar (fecha qualquer outro atualizador/cargo aberto)...".to_string(),
+                    0.6,
+                ));
+            } else if let Some(rest) = l.strip_prefix("Compiling ") {
+                compiled += 1;
+                let crate_name = rest.split_whitespace().next().unwrap_or(rest);
+                // progresso anda de 60% a 84% conforme compila
+                let p = 0.6 + (compiled as f32).min(120.0) / 120.0 * 0.24;
+                let _ = tx.send(Msg::Status(
+                    format!("Compilando {} ({} pacotes, {}s)...", crate_name, compiled, secs),
+                    p,
+                ));
+            } else if l.starts_with("Downloading") || l.starts_with("Updating") || l.starts_with("Downloaded") {
+                let _ = tx.send(Msg::Status(
+                    format!("Baixando dependências do Rust ({}s)...", secs),
+                    0.6,
+                ));
+                let _ = tx.send(Msg::Log(l));
+            } else {
+                let _ = tx.send(Msg::Log(l));
+            }
+        }
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("não consegui esperar o cargo: {}", e))?;
+    if status.success() {
+        let _ = tx.send(Msg::Log(format!(
+            "compilação pronta em {}s",
+            started.elapsed().as_secs()
+        )));
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
-    Err(format!(
-        "a compilação falhou:\n{}",
-        tail.iter().rev().cloned().collect::<Vec<_>>().join("\n")
-    ))
+    Err(format!("a compilação falhou:\n{}", tail.join("\n")))
 }
 
 /// Instala o .exe novo: backup do antigo, cópia do novo, atualizador
@@ -348,7 +397,7 @@ fn run_update(args: Args, tx: Sender<Msg>) {
         "Compilando a nova versão (isso pode levar alguns minutos)...".to_string(),
         0.6,
     ));
-    if let Err(e) = cargo_build(&project_dir) {
+    if let Err(e) = cargo_build(&project_dir, &tx) {
         fail(&tx, e);
         return;
     }
