@@ -178,11 +178,26 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
 /// barra fica parada em 60% por minutos e parece travada — a 1ª
 /// compilação baixa e compila todas as dependências). Se o cargo
 /// estiver esperando o lock de outra compilação, avisa em português.
-fn cargo_build(project_dir: &Path, tx: &Sender<Msg>) -> Result<(), String> {
+fn cargo_build(project_dir: &Path, target_dir: &Path, tx: &Sender<Msg>) -> Result<(), String> {
+    // --offline primeiro: dependências já estão no cache do cargo,
+    // sem esperar o índice da internet. Se faltar algo, tenta online.
+    match cargo_build_once(project_dir, target_dir, true, tx) {
+        Ok(()) => Ok(()),
+        Err(_) => cargo_build_once(project_dir, target_dir, false, tx),
+    }
+}
+
+fn cargo_build_once(project_dir: &Path, target_dir: &Path, offline: bool, tx: &Sender<Msg>) -> Result<(), String> {
     use std::io::{BufRead, BufReader};
-    let mut child = std::process::Command::new("cargo")
-        .args(["build", "--release"])
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.args(["build", "--release"]);
+    if offline {
+        cmd.arg("--offline");
+    }
+    let mut child = cmd
         .env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_INCREMENTAL", "1")
         .current_dir(project_dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -250,13 +265,13 @@ fn cargo_build(project_dir: &Path, tx: &Sender<Msg>) -> Result<(), String> {
 /// novo como `.new` (o app principal troca na próxima abertura) e,
 /// se a pasta for de desenvolvimento (tem Cargo.toml + src/), copia
 /// o fonte novo junto.
-fn install(exe: &Path, dir: &Path, project_dir: &Path) -> Result<(), String> {
+fn install(exe: &Path, dir: &Path, project_dir: &Path, target_dir: &Path) -> Result<(), String> {
     let new_exe = {
-        let cand = project_dir.join("target/release/cybergrunge-video.exe");
+        let cand = target_dir.join("release/cybergrunge-video.exe");
         if cand.is_file() {
             cand
         } else {
-            project_dir.join("target/release/cybergrunge-video")
+            target_dir.join("release/cybergrunge-video")
         }
     };
     if !new_exe.is_file() {
@@ -277,11 +292,11 @@ fn install(exe: &Path, dir: &Path, project_dir: &Path) -> Result<(), String> {
     // Atualizador novo: não dá p/ substituir o que está rodando, então
     // fica como `.new` e o app principal troca na próxima abertura.
     let new_updater = {
-        let cand = project_dir.join("target/release/cybergrunge-video-updater.exe");
+        let cand = target_dir.join("release/cybergrunge-video-updater.exe");
         if cand.is_file() {
             Some(cand)
         } else {
-            let cand2 = project_dir.join("target/release/cybergrunge-video-updater");
+            let cand2 = target_dir.join("release/cybergrunge-video-updater");
             if cand2.is_file() {
                 Some(cand2)
             } else {
@@ -341,8 +356,18 @@ fn run_update(args: Args, tx: Sender<Msg>) {
     let fail = |tx: &Sender<Msg>, e: String| {
         let _ = tx.send(Msg::Failed(e));
     };
-    let work = std::env::temp_dir().join(format!("cybergrunge-video-update-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&work);
+    // Cache persistente: reaproveita a compilação anterior (target/)
+    // em vez de recompilar todas as dependências do zero a cada
+    // atualização — era isso que deixava o updater lento demais.
+    let cache = args.dir.join(".cgv-update-cache");
+    let work = if std::fs::create_dir_all(&cache).is_ok() && dir_writable(&cache) {
+        cache
+    } else {
+        let w = std::env::temp_dir().join("cybergrunge-video-update-cache");
+        let _ = std::fs::create_dir_all(&w);
+        w
+    };
+    let target_dir = work.join("target");
 
     if cfg!(windows) && !args.elevated && !dir_writable(&args.dir) {
         send(Msg::Status(
@@ -397,16 +422,16 @@ fn run_update(args: Args, tx: Sender<Msg>) {
         "Compilando a nova versão (isso pode levar alguns minutos)...".to_string(),
         0.6,
     ));
-    if let Err(e) = cargo_build(&project_dir, &tx) {
+    if let Err(e) = cargo_build(&project_dir, &target_dir, &tx) {
         fail(&tx, e);
         return;
     }
     send(Msg::Status("Instalando a nova versão...".to_string(), 0.85));
-    if let Err(e) = install(&args.exe, &args.dir, &project_dir) {
+    if let Err(e) = install(&args.exe, &args.dir, &project_dir, &target_dir) {
         fail(&tx, e);
         return;
     }
-    let _ = std::fs::remove_dir_all(&work);
+    // cache fica: próxima atualização compila só o que mudou
     send(Msg::Status("Abrindo o app atualizado...".to_string(), 1.0));
     match std::process::Command::new(&args.exe).spawn() {
         Ok(_) => {

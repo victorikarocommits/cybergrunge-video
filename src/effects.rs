@@ -49,6 +49,7 @@ fn lum(r: f32, g: f32, b: f32) -> f32 {
 thread_local! {
     /// Fator de tamanho/detalhe do efeito sendo aplicado (param 2).
     static DETAIL: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    static PARAMS: std::cell::Cell<[f32; 3]> = const { std::cell::Cell::new([50.0, 50.0, 100.0]) };
 }
 fn detail() -> f32 {
     DETAIL.with(|d| d.get())
@@ -84,6 +85,7 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
             let detail = 0.3 + (e.params[1] / 100.0) * 1.7;
             let mix_amt = (e.params[2] / 100.0).clamp(0.0, 1.0);
             DETAIL.with(|d| d.set(detail));
+            PARAMS.with(|p| p.set(e.params));
             if mix_amt < 0.999 {
                 let before = frame.clone();
                 apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
@@ -1580,10 +1582,13 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
             ]
         }),
         RecolorFx => {
-            let hue = (tf * 36.0 * amt + 280.0) % 360.0;
+            // matiz e saturação vêm do círculo de cores (params)
+            let params = PARAMS.with(|p| p.get());
+            let hue = params[0] / 100.0 * 360.0;
+            let sat = (params[1] / 100.0).clamp(0.0, 1.0);
             color(frame, |_x, _y, rgb| {
                 let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
-                let c = hsl(hue, 0.88, l.clamp(0.03, 0.97));
+                let c = hsl(hue, sat, l.clamp(0.03, 0.97));
                 [
                     mix(rgb[0], c[0] * 255.0, amt),
                     mix(rgb[1], c[1] * 255.0, amt),

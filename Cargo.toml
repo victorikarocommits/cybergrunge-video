@@ -1,6 +1,6 @@
 [package]
 name = "cybergrunge-video"
-version = "0.33.1"
+version = "0.34.0"
 edition = "2021"
 description = "cybergrunge video — editor de vídeo simplificado estilo CapCut/Clipchamp, cheio de distorção"
 license = "MIT"
@@ -27,3 +27,5 @@ path = "src/bin/updater.rs"
 
 [profile.release]
 opt-level = 3
+incremental = true
+codegen-units = 16

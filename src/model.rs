@@ -444,7 +444,8 @@ impl EffectKind {
                 ["Velocidade", "Comprimento do rastro", "Mistura"]
             }
             HueRotate | HueByLine | Acid => ["Velocidade", "Giro de matiz", "Mistura"],
-            ExposureFx | LevelsFx | CurvesFx | ColorBalanceFx | RecolorFx | TemperatureFx
+            RecolorFx => ["Matiz", "Saturação", "Mistura"],
+            ExposureFx | LevelsFx | CurvesFx | ColorBalanceFx | TemperatureFx
             | VibranceFx | ShadowsHighlightsFx | HdrFx => ["Variação", "Força da cor", "Mistura"],
             BlurFx | SharpenFx => ["Variação", "Raio", "Mistura"],
             Halftone | Ascii | DitherBayer | DitherFloyd => ["Variação", "Tamanho da célula", "Mistura"],
