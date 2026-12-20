@@ -15,8 +15,8 @@ mod update;
 use effects::Frame;
 use media::{AudioPreview, Preview, PreviewCmd, SetupMsg};
 use model::{
-    fmt_time, presets, AudioVisual, CanvasFormat, Clip, EffectInstance, EffectKind, FitMode,
-    MediaKind, Project, TextAnim, TextPos, Transition, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
+    fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
+    FitMode, MediaKind, Project, TextAnim, TextPos, Transition, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
 };
 use render::{ExportFormat, ExportMsg, ExportOpts};
 use std::collections::HashMap;
@@ -29,7 +29,12 @@ use std::time::{Duration, Instant};
 // Paleta do manual de identidade (Purple Cybergrunge): 80%
 // minimalismo, 20% cybergrunge — preto violeta de base, roxo
 // elétrico só em seleção/ação principal/indicador ativo.
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xA8, 0x55, 0xF7); // roxo elétrico
+/// Cor de destaque (configurações): padrão roxo elétrico #A855F7.
+static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xA855F7);
+fn accent() -> egui::Color32 {
+    let v = ACCENT_RGB.load(Ordering::Relaxed);
+    egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
+}
 const ACCENT_LIGHT: egui::Color32 = egui::Color32::from_rgb(0xC0, 0x84, 0xFC); // roxo claro
 const LAVENDER: egui::Color32 = egui::Color32::from_rgb(0xE9, 0xD5, 0xFF); // lavanda
 const TEXT: egui::Color32 = egui::Color32::from_rgb(0xF2, 0xF0, 0xF5); // branco suave
@@ -102,6 +107,12 @@ struct App {
     update_available: Option<update::Version>,
     update_dialog: bool,
     update_manual: bool,
+    // UI estilo NOISE (referência do Victor)
+    left_mode: u8,   // 0 mídia, 1 presets
+    right_tab: u8,   // 0 inspector, 1 efeitos, 2 áudio
+    settings_open: bool,
+    show_start: bool,
+    export_started: Option<Instant>,
 }
 
 impl App {
@@ -173,6 +184,11 @@ impl App {
             update_available: None,
             update_dialog: false,
             update_manual: false,
+            left_mode: 0,
+            right_tab: 0,
+            settings_open: false,
+            show_start: true,
+            export_started: None,
         }
     }
 
@@ -302,7 +318,7 @@ impl App {
                     let btn = egui::Button::new(
                         egui::RichText::new("Atualizar agora").strong().color(egui::Color32::WHITE),
                     )
-                    .fill(ACCENT);
+                    .fill(accent());
                     if ui.add(btn).clicked() {
                         match update::launch_updater(remote) {
                             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -829,13 +845,22 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top").frame(panel_frame(PANEL)).show(ctx, |ui| {
             ui.horizontal(|ui| {
+                // logo NOISE com glitch (referência) + nome do app
                 ui.label(
-                    egui::RichText::new("cybergrunge")
+                    egui::RichText::new("NOISE")
                         .size(20.0)
                         .strong()
-                        .color(TEXT),
+                        .color(accent()),
                 );
-                ui.label(egui::RichText::new("VIDEO").size(20.0).strong().color(ACCENT));
+                ui.label(
+                    egui::RichText::new("cybergrunge video")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                ui.separator();
+                ui.label(egui::RichText::new("PROJECT_001").monospace().color(MUTED));
+                ui.label(egui::RichText::new("/").color(MUTED));
+                ui.label(egui::RichText::new("EDIT").monospace().color(TEXT));
                 ui.separator();
                 if ui.button("➕ Mídia").on_hover_text("vídeo, imagem, GIF ou música — tudo que o FFmpeg lê").clicked() {
                     let mut all: Vec<&str> = Vec::new();
@@ -920,6 +945,18 @@ impl App {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (ew, eh) = self.project.format.export_size(self.export_hd);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} × {}   {} FPS",
+                            ew,
+                            eh,
+                            if self.export_fps60 { 60 } else { 30 }
+                        ))
+                        .monospace()
+                        .color(MUTED),
+                    );
+                    ui.separator();
                     match self.update_available {
                         Some(remote) => {
                             let btn = egui::Button::new(
@@ -927,7 +964,7 @@ impl App {
                                     .strong()
                                     .color(egui::Color32::WHITE),
                             )
-                            .fill(ACCENT);
+                            .fill(accent());
                             if ui.add(btn).clicked() {
                                 self.update_dialog = true;
                             }
@@ -950,7 +987,7 @@ impl App {
                     let btn = egui::Button::new(
                         egui::RichText::new("⬆ Exportar").strong().color(egui::Color32::WHITE),
                     )
-                    .fill(ACCENT);
+                    .fill(accent());
                     if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
                         self.export_open = true;
                     }
@@ -978,13 +1015,154 @@ impl App {
         }
     }
 
+    /// Rail de ícones da esquerda (referência NOISE).
+    fn icon_rail(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("rail")
+            .resizable(false)
+            .exact_width(52.0)
+            .frame(panel_frame(BG))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    let items: [(&str, &str); 5] = [
+                        ("▶", "mídia"),
+                        ("🗂", "presets"),
+                        ("T", "texto"),
+                        ("✦", "efeitos"),
+                        ("⚙", "configurações"),
+                    ];
+                    for (i, (icon, tip)) in items.iter().enumerate() {
+                        let active = match i {
+                            0 => self.left_mode == 0,
+                            1 => self.left_mode == 1,
+                            2 => self.right_tab == 0,
+                            3 => self.right_tab == 1,
+                            _ => self.settings_open,
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(*icon).size(17.0).color(if active {
+                                egui::Color32::WHITE
+                            } else {
+                                MUTED
+                            }),
+                        )
+                        .fill(if active { accent() } else { BG })
+                        .min_size(egui::vec2(38.0, 38.0));
+                        if ui.add(btn).on_hover_text(*tip).clicked() {
+                            match i {
+                                0 => self.left_mode = 0,
+                                1 => self.left_mode = 1,
+                                2 => self.right_tab = 0,
+                                3 => self.right_tab = 1,
+                                _ => self.settings_open = true,
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+    }
+
     fn left_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("left")
             .resizable(false)
-            .exact_width(232.0)
+            .exact_width(252.0)
             .frame(panel_frame(PANEL))
             .show(ctx, |ui| {
               egui::ScrollArea::vertical().id_salt("left-scroll").show(ui, |ui| {
+                if self.left_mode == 0 {
+                    // MEDIA LIBRARY (referência): categorias + grade
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("MEDIA LIBRARY").strong().color(accent()));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("+").on_hover_text("importar mídia").clicked() {
+                                let mut all: Vec<&str> = Vec::new();
+                                all.extend(VIDEO_EXTS);
+                                all.extend(IMAGE_EXTS);
+                                all.extend(AUDIO_EXTS);
+                                all.push("gif");
+                                if let Some(paths) = rfd::FileDialog::new()
+                                    .add_filter("Tudo (vídeo/imagem/GIF/áudio)", &all)
+                                    .pick_files()
+                                {
+                                    self.add_files(paths);
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let n = self.project.clips.len();
+                    let nv = self.project.clips.iter().filter(|c| c.kind == MediaKind::Video).count();
+                    let na = self.project.clips.iter().filter(|c| c.kind == MediaKind::Audio).count();
+                    let ni = self.project.clips.iter().filter(|c| matches!(c.kind, MediaKind::Image | MediaKind::Gif)).count();
+                    for (label, count) in [
+                        ("All Media", n),
+                        ("Footage", nv),
+                        ("Audio", na),
+                        ("Graphics", ni),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(label).color(TEXT));
+                            ui.label(egui::RichText::new(format!("({count})")).color(MUTED));
+                        });
+                    }
+                    ui.add_space(8.0);
+                    if self.project.clips.is_empty() {
+                        ui.label(egui::RichText::new("nenhuma mídia ainda —\narrasta pra janela ou clica no +").color(MUTED));
+                    }
+                    let mut goto: Option<usize> = None;
+                    egui::Grid::new("media-grid").num_columns(2).spacing([6.0, 6.0]).show(ui, |ui| {
+                        for (i, clip) in self.project.clips.iter().enumerate() {
+                            let selected = self.selected == Some(i);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(112.0, 72.0),
+                                egui::Sense::click(),
+                            );
+                            let painter = ui.painter_at(rect);
+                            painter.rect_filled(rect, 2.0, PANEL2);
+                            if let Some(tex) = self.thumbs.get(&clip.id) {
+                                painter.image(
+                                    tex.id(),
+                                    rect,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
+                            } else {
+                                painter.text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    clip.kind.badge(),
+                                    egui::FontId::proportional(20.0),
+                                    MUTED,
+                                );
+                            }
+                            painter.rect_stroke(
+                                rect,
+                                2.0,
+                                egui::Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, if selected { accent() } else { BORDER }),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.with_clip_rect(rect).text(
+                                egui::pos2(rect.min.x + 4.0, rect.max.y - 15.0),
+                                egui::Align2::LEFT_TOP,
+                                &clip.name,
+                                egui::FontId::proportional(10.5),
+                                egui::Color32::WHITE,
+                            );
+                            if resp.clicked() {
+                                goto = Some(i);
+                            }
+                            if i % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                    if let Some(i) = goto {
+                        self.selected = Some(i);
+                        let start = self.project.clip_start(i);
+                        self.seek(start);
+                    }
+                    return;
+                }
                 ui.label(egui::RichText::new("PRESETS · 1 CLIQUE").strong().color(MUTED));
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().id_salt("presets").max_height(430.0).show(ui, |ui| {
@@ -1046,6 +1224,19 @@ impl App {
             .exact_width(320.0)
             .frame(panel_frame(PANEL))
             .show(ctx, |ui| {
+                // abas INSPECTOR / EFFECTS / AUDIO (referência NOISE)
+                ui.horizontal(|ui| {
+                    for (i, label) in ["INSPECTOR", "EFFECTS", "AUDIO"].iter().enumerate() {
+                        let active = self.right_tab == i as u8;
+                        let text = egui::RichText::new(*label)
+                            .strong()
+                            .color(if active { accent() } else { MUTED });
+                        if ui.selectable_label(active, text).clicked() {
+                            self.right_tab = i as u8;
+                        }
+                    }
+                });
+                ui.separator();
                 egui::ScrollArea::vertical().id_salt("right-scroll").show(ui, |ui| {
                     let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
                         ui.label(egui::RichText::new("SEM CLIPE AINDA").strong().color(MUTED));
@@ -1093,7 +1284,94 @@ impl App {
                         return;
                     };
 
+                    if self.right_tab == 2 {
+                        // ---------- aba AUDIO
+                        ui.label(egui::RichText::new("AUDIO").strong().color(MUTED));
+                        let clip = &mut self.project.clips[sel];
+                        if clip.has_audio {
+                            ui.label("Volume");
+                            let mut vol = clip.volume * 100.0;
+                            if ui.add(egui::Slider::new(&mut vol, 0.0..=150.0).suffix("%")).changed() {
+                                clip.volume = vol / 100.0;
+                            }
+                        } else {
+                            ui.label("este clipe não tem áudio");
+                        }
+                        let audio_label = if self.audio_on { "🔊 áudio da preview ligado" } else { "🔇 áudio da preview desligado" };
+                        if ui.button(audio_label).clicked() {
+                            self.audio_on = !self.audio_on;
+                            if self.audio_on {
+                                self.start_audio();
+                            } else {
+                                self.audio.stop();
+                            }
+                        }
+                        return;
+                    }
+                    if self.right_tab == 0 {
+                        // ---------- TRANSFORM (referência)
+                        ui.label(egui::RichText::new("TRANSFORM").strong().color(MUTED));
+                        {
+                            let (ew, eh) = self.project.format.export_size(true);
+                            let clip = &mut self.project.clips[sel];
+                            let mut px = ew as f32 / 2.0 + clip.transform_x * ew as f32;
+                            let mut py = eh as f32 / 2.0 + clip.transform_y * eh as f32;
+                            ui.horizontal(|ui| {
+                                ui.label("Position");
+                                if ui.add(egui::DragValue::new(&mut px).speed(2.0)).changed() {
+                                    clip.transform_x = ((px - ew as f32 / 2.0) / ew as f32).clamp(-1.0, 1.0);
+                                }
+                                if ui.add(egui::DragValue::new(&mut py).speed(2.0)).changed() {
+                                    clip.transform_y = ((py - eh as f32 / 2.0) / eh as f32).clamp(-1.0, 1.0);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Scale");
+                                let mut pct = clip.transform_scale * 100.0;
+                                if ui.add(egui::DragValue::new(&mut pct).speed(1.0).suffix(" %")).changed() {
+                                    clip.transform_scale = (pct / 100.0).clamp(0.1, 4.0);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Rotation");
+                                ui.label(format!("{:.1} °", clip.rotation as f32));
+                                if ui.small_button("↻ 90°").clicked() {
+                                    clip.rotation = (clip.rotation + 90) % 360;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Opacity");
+                                let mut pct = clip.opacity * 100.0;
+                                if ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%")).changed() {
+                                    clip.opacity = pct / 100.0;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("BLEND MODE");
+                                egui::ComboBox::from_id_salt("blend")
+                                    .selected_text(clip.blend.label())
+                                    .show_ui(ui, |ui| {
+                                        for b in BlendMode::all() {
+                                            ui.selectable_value(&mut clip.blend, b, b.label());
+                                        }
+                                    });
+                            });
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("COLOR").strong().color(MUTED));
+                            ui.horizontal(|ui| {
+                                ui.label("Exposure");
+                                ui.add(egui::Slider::new(&mut clip.exposure, -3.0..=3.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Contrast");
+                                ui.add(egui::Slider::new(&mut clip.contrast, -100.0..=100.0));
+                            });
+                        }
+                        ui.separator();
+                    }
+
                     // ---------- clipe
+                    if self.right_tab == 0 {
                     egui::CollapsingHeader::new("Clipe").default_open(true).show(ui, |ui| {
                         let mut restart = false;
                         let mut want_transform = false;
@@ -1359,9 +1637,13 @@ impl App {
                         });
                     });
 
+                    } // fim aba INSPECTOR
+                    if self.right_tab != 1 {
+                        return;
+                    }
                     // ---------- pilha de efeitos
                     ui.separator();
-                    ui.label(egui::RichText::new("EFEITOS ATIVOS").strong().color(ACCENT));
+                    ui.label(egui::RichText::new("EFEITOS ATIVOS").strong().color(accent()));
                     ui.label("arrasta pelo ⠿ pra reordenar — a ordem importa");
                     let mut action: Option<(usize, i32)> = None;
                     let mut new_rects: Vec<egui::Rect> = Vec::new();
@@ -1475,7 +1757,7 @@ impl App {
                                     {
                                         let active = self.project.clips[sel].has_effect(*kind);
                                         let btn = egui::Button::new(format!("+ {}", kind.name()))
-                                            .fill(if active { ACCENT } else { PANEL2 })
+                                            .fill(if active { accent() } else { PANEL2 })
                                             .small();
                                         if ui.add(btn).clicked() {
                                             self.project.clips[sel].add_effect(*kind);
@@ -1584,7 +1866,7 @@ impl App {
                         painter.rect_stroke(
                             media,
                             0.0,
-                            egui::Stroke::new(1.5_f32, ACCENT),
+                            egui::Stroke::new(1.5_f32, accent()),
                             egui::StrokeKind::Middle,
                         );
                         for h in handles {
@@ -1593,7 +1875,7 @@ impl App {
                             painter.rect_stroke(
                                 hr,
                                 1.0,
-                                egui::Stroke::new(1.0_f32, ACCENT),
+                                egui::Stroke::new(1.0_f32, accent()),
                                 egui::StrokeKind::Middle,
                             );
                         }
@@ -1607,7 +1889,7 @@ impl App {
                             egui::Align2::CENTER_BOTTOM,
                             format!("{:.0}%", scale * 100.0),
                             egui::FontId::proportional(14.0),
-                            ACCENT,
+                            accent(),
                         );
                     }
                 }
@@ -1633,7 +1915,7 @@ impl App {
                     "▶"
                 };
                 let btn = egui::Button::new(egui::RichText::new(play_label).size(18.0))
-                    .fill(ACCENT)
+                    .fill(accent())
                     .min_size(egui::vec2(52.0, 34.0));
                 if ui.add(btn).clicked() {
                     self.toggle_play();
@@ -1671,11 +1953,11 @@ impl App {
 
     fn timeline(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("timeline")
-            .exact_height(218.0)
+            .exact_height(256.0)
             .frame(panel_frame(PANEL))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("TIMELINE").strong().color(MUTED));
+                    ui.label(egui::RichText::new("TIMELINE").strong().color(accent()));
                     ui.separator();
                     if ui.button("✂ Cortar (S)").clicked() {
                         self.split_at_playhead();
@@ -1694,12 +1976,17 @@ impl App {
                         self.zoom = ((ui.available_width() - 40.0) / total as f32).clamp(8.0, 240.0);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            egui::RichText::new("⬆ EXPORT").strong().color(egui::Color32::WHITE),
+                        )
+                        .fill(accent());
+                        if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
+                            self.export_open = true;
+                        }
                         ui.label(
-                            egui::RichText::new(
-                                "arrasta clipe pra reordenar · bordas pra cortar · régua pra navegar",
-                            )
-                            .small()
-                            .weak(),
+                            egui::RichText::new("arrasta pra reordenar · bordas cortam")
+                                .small()
+                                .weak(),
                         );
                     });
                 });
@@ -1709,9 +1996,9 @@ impl App {
 
     fn timeline_canvas(&mut self, ui: &mut egui::Ui) {
         let total = self.project.total_duration();
-        let pad = 12.0f32;
+        let pad = 68.0f32; // coluna dos cabeçalhos de trilha
         let content_w = (total as f32 * self.zoom + pad * 2.0 + 60.0).max(ui.available_width());
-        let height = 158.0f32;
+        let height = 196.0f32;
         egui::ScrollArea::horizontal().id_salt("tl-scroll").show(ui, |ui| {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(content_w, height), egui::Sense::click_and_drag());
@@ -1746,9 +2033,39 @@ impl App {
                 tt += step;
             }
 
-            // clipes
-            let lane_y = origin.y + 34.0;
-            let lane_h = 104.0f32;
+            // trilhas V3/V2/V1/A1/A2 (referência NOISE)
+            let tracks: [(&str, f32, f32); 5] = [
+                ("V3", 28.0, 24.0),
+                ("V2", 54.0, 24.0),
+                ("V1", 80.0, 62.0),
+                ("A1", 144.0, 30.0),
+                ("A2", 176.0, 18.0),
+            ];
+            for (label, ty, th) in tracks {
+                let row = egui::Rect::from_min_size(
+                    egui::pos2(origin.x, origin.y + ty),
+                    egui::vec2(content_w, th),
+                );
+                painter.rect_filled(row, 0.0, if label == "V1" { PANEL } else { BG });
+                painter.line_segment(
+                    [egui::pos2(origin.x, origin.y + ty + th), egui::pos2(origin.x + content_w, origin.y + ty + th)],
+                    egui::Stroke::new(1.0_f32, BORDER),
+                );
+                // cabeçalho: olho, cadeado, nome
+                painter.text(egui::pos2(origin.x + 8.0, origin.y + ty + th / 2.0), egui::Align2::LEFT_CENTER, "👁", egui::FontId::proportional(11.0), MUTED);
+                painter.text(egui::pos2(origin.x + 28.0, origin.y + ty + th / 2.0), egui::Align2::LEFT_CENTER, "🔒", egui::FontId::proportional(10.0), MUTED);
+                painter.text(
+                    egui::pos2(origin.x + 48.0, origin.y + ty + th / 2.0),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::monospace(12.0),
+                    if label == "V1" { accent() } else { MUTED },
+                );
+            }
+
+            // clipes (trilha V1)
+            let lane_y = origin.y + 80.0;
+            let lane_h = 62.0f32;
             let mut clip_rects: Vec<egui::Rect> = Vec::new();
             let mut start = 0.0f64;
             for (i, clip) in self.project.clips.iter().enumerate() {
@@ -1760,7 +2077,7 @@ impl App {
                 );
                 clip_rects.push(crect);
                 let selected = self.selected == Some(i);
-                painter.rect_filled(crect, 3.0, PANEL2);
+                painter.rect_filled(crect, 2.0, egui::Color32::from_rgb(0x3B, 0x1D, 0x5E));
                 // filmstrip
                 if let Some(tex) = self.thumbs.get(&clip.id) {
                     let clip_painter = painter.with_clip_rect(crect);
@@ -1775,7 +2092,7 @@ impl App {
                             tex.id(),
                             tile,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::from_white_alpha(190),
+                            egui::Color32::from_white_alpha(150),
                         );
                         tx += tile_w;
                     }
@@ -1813,7 +2130,7 @@ impl App {
                     3.0,
                     egui::Stroke::new(
                         if selected { 2.0_f32 } else { 1.0_f32 },
-                        if selected { ACCENT } else { BORDER },
+                        if selected { accent() } else { BORDER },
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -1830,6 +2147,29 @@ impl App {
                 }
                 start += clip.duration();
             }
+            // forma de onda na trilha A1
+            {
+                let mut start = 0.0f64;
+                for clip in self.project.clips.iter() {
+                    if clip.has_audio {
+                        let x0 = x_of(start);
+                        let x1 = x_of(start + clip.duration());
+                        let cy = origin.y + 144.0 + 15.0;
+                        let mut x = x0 + 2.0;
+                        let mut k = clip.id as f32 * 7.0;
+                        while x < x1 - 2.0 {
+                            k += 1.0;
+                            let amp = 3.0 + 11.0 * (k * 0.37).sin().abs() * (k * 0.11).cos().abs();
+                            painter.line_segment(
+                                [egui::pos2(x, cy - amp), egui::pos2(x, cy + amp)],
+                                egui::Stroke::new(1.5_f32, MUTED),
+                            );
+                            x += 3.0;
+                        }
+                    }
+                    start += clip.duration();
+                }
+            }
             if self.project.clips.is_empty() {
                 painter.text(
                     rect.center(),
@@ -1844,12 +2184,12 @@ impl App {
             let px = x_of(self.playhead);
             painter.line_segment(
                 [egui::pos2(px, origin.y), egui::pos2(px, origin.y + height)],
-                egui::Stroke::new(1.5_f32, ACCENT),
+                egui::Stroke::new(1.5_f32, accent()),
             );
             painter.rect_filled(
                 egui::Rect::from_center_size(egui::pos2(px, origin.y + 8.0), egui::vec2(9.0, 12.0)),
                 1.0,
-                ACCENT,
+                accent(),
             );
 
             // interação
@@ -1967,7 +2307,7 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("Exportar")
+        egui::Window::new("EXPORT VIDEO")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -1982,19 +2322,19 @@ impl App {
                     self.project.clips.len(),
                     fmt_time(self.project.total_duration())
                 ));
+                ui.label(egui::RichText::new("FORMAT").strong().color(MUTED));
                 ui.horizontal(|ui| {
-                    ui.label("Formato");
                     for f in [ExportFormat::Mp4, ExportFormat::WebM, ExportFormat::Gif, ExportFormat::Mp3] {
                         ui.selectable_value(&mut self.export_format, f, f.label());
                     }
                 });
+                ui.label(egui::RichText::new("RESOLUTION").strong().color(MUTED));
                 ui.horizontal(|ui| {
-                    ui.label("Resolução");
                     ui.selectable_value(&mut self.export_hd, false, "720p");
                     ui.selectable_value(&mut self.export_hd, true, "1080p");
                 });
+                ui.label(egui::RichText::new("FRAME RATE").strong().color(MUTED));
                 ui.horizontal(|ui| {
-                    ui.label("FPS");
                     ui.selectable_value(&mut self.export_fps60, false, "30");
                     ui.selectable_value(&mut self.export_fps60, true, "60");
                 });
@@ -2008,12 +2348,26 @@ impl App {
                 if self.exporting {
                     let (done, total) = self.export_progress;
                     let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .show_percentage()
-                            .text(format!("renderizando frame {done}/{total}")),
+                    ui.label(
+                        egui::RichText::new(format!("RENDERING...  {:.0}%", frac * 100.0))
+                            .strong()
+                            .color(TEXT),
                     );
-                    if ui.button("Cancelar").clicked() {
+                    ui.add(egui::ProgressBar::new(frac).fill(accent()));
+                    let elapsed = self.export_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    let remaining = if frac > 0.02 {
+                        ((elapsed as f32 / frac) - elapsed as f32).max(0.0) as u64
+                    } else {
+                        0
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Time Elapsed").color(MUTED));
+                        ui.label(egui::RichText::new(fmt_time(elapsed as f64)).monospace());
+                        ui.label(egui::RichText::new("Time Remaining").color(MUTED));
+                        ui.label(egui::RichText::new(fmt_time(remaining as f64)).monospace());
+                    });
+                    ui.label(egui::RichText::new(format!("frame {done}/{total}")).small().color(MUTED));
+                    if ui.button("CANCEL").clicked() {
                         self.export_cancel.store(true, Ordering::Relaxed);
                     }
                     ctx.request_repaint_after(Duration::from_millis(120));
@@ -2025,9 +2379,9 @@ impl App {
                         }
                     }
                     let btn = egui::Button::new(
-                        egui::RichText::new("Exportar agora").strong().color(egui::Color32::WHITE),
+                        egui::RichText::new("EXPORT").strong().color(egui::Color32::WHITE),
                     )
-                    .fill(ACCENT)
+                    .fill(accent())
                     .min_size(egui::vec2(ui.available_width(), 36.0));
                     if ui.add(btn).clicked() {
                         let ext = self.export_format.ext();
@@ -2055,6 +2409,7 @@ impl App {
                             );
                             self.export_rx = Some(rx);
                             self.exporting = true;
+                            self.export_started = Some(Instant::now());
                             self.export_progress = (0, 0);
                             self.playing = false;
                             self.audio.stop();
@@ -2063,6 +2418,136 @@ impl App {
                 }
             });
         self.export_open = open;
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("GENERAL")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("UI THEME").strong().color(MUTED));
+                ui.label("dark cybergrunge (manual Purple Cybergrunge)");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("ACCENT COLOR").strong().color(MUTED));
+                ui.horizontal(|ui| {
+                    for (name, rgb) in [
+                        ("#A855F7", 0xA855F7u32),
+                        ("#FF2EA6", 0xFF2EA6),
+                        ("#22D3EE", 0x22D3EE),
+                        ("#4AFF8C", 0x4AFF8C),
+                        ("#FACC15", 0xFACC15),
+                    ] {
+                        let c = egui::Color32::from_rgb(
+                            (rgb >> 16) as u8,
+                            (rgb >> 8) as u8,
+                            rgb as u8,
+                        );
+                        let btn = egui::Button::new("■").fill(c).min_size(egui::vec2(34.0, 26.0));
+                        if ui.add(btn).on_hover_text(name).clicked() {
+                            ACCENT_RGB.store(rgb, Ordering::Relaxed);
+                            style(ctx);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("LANGUAGE").strong().color(MUTED));
+                ui.label("Português (BR)");
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "A minimal and cybergrunge design for a focused editing experience.",
+                    )
+                    .color(MUTED),
+                );
+                if ui.button("APPLY").clicked() {
+                    self.settings_open = false;
+                }
+            });
+        self.settings_open = open;
+    }
+
+    /// Tela inicial NOISE (referência): New Project / Open / Settings / Quit.
+    fn start_screen(&mut self, ctx: &egui::Context) {
+        if !self.show_start || !self.project.clips.is_empty() {
+            self.show_start = false;
+            return;
+        }
+        egui::Window::new("NOISE")
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(300.0);
+                ui.label(
+                    egui::RichText::new("NOISE")
+                        .size(44.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(
+                    egui::RichText::new("cybergrunge video")
+                        .color(accent()),
+                );
+                ui.add_space(14.0);
+                let btn = egui::Button::new(
+                    egui::RichText::new("New Project  →").strong().color(egui::Color32::WHITE),
+                )
+                .fill(accent())
+                .min_size(egui::vec2(ui.available_width(), 36.0));
+                if ui.add(btn).clicked() {
+                    self.show_start = false;
+                }
+                if ui
+                    .add(egui::Button::new("Open Project").min_size(egui::vec2(ui.available_width(), 32.0)))
+                    .clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Projeto cybergrunge", &["json"])
+                        .pick_file()
+                    {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            if let Ok(project) = serde_json::from_str::<Project>(&text) {
+                                self.project = project;
+                                self.next_id =
+                                    self.project.clips.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                                self.selected =
+                                    if self.project.clips.is_empty() { None } else { Some(0) };
+                                let clips = self.project.clips.clone();
+                                for c in &clips {
+                                    self.spawn_thumb(c);
+                                }
+                                self.seek(0.0);
+                                self.show_start = false;
+                                self.status = "projeto aberto".into();
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .add(egui::Button::new("Settings").min_size(egui::vec2(ui.available_width(), 32.0)))
+                    .clicked()
+                {
+                    self.settings_open = true;
+                }
+                if ui
+                    .add(egui::Button::new("Quit").min_size(egui::vec2(ui.available_width(), 32.0)))
+                    .clicked()
+                {
+                    std::process::exit(0);
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(format!("v{}", update::fmt_version(update::APP_VERSION)))
+                        .small()
+                        .color(MUTED),
+                );
+            });
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
@@ -2201,11 +2686,14 @@ impl eframe::App for App {
         self.tick(ctx);
         self.keyboard(ctx);
         self.top_bar(ctx);
+        self.icon_rail(ctx);
         self.left_panel(ctx);
         self.right_panel(ctx);
         self.timeline(ctx);
         self.center(ctx);
         self.export_window(ctx);
+        self.settings_window(ctx);
+        self.start_screen(ctx);
         self.update_window(ctx);
         self.refresh_texture(ctx);
     }
@@ -2223,7 +2711,7 @@ fn style(ctx: &egui::Context) {
     visuals.override_text_color = Some(TEXT);
     visuals.weak_text_color = Some(MUTED);
     visuals.hyperlink_color = ACCENT_LIGHT;
-    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.bg_fill = accent();
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, LAVENDER);
     visuals.window_corner_radius = egui::CornerRadius::same(4);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
@@ -2241,8 +2729,8 @@ fn style(ctx: &egui::Context) {
     visuals.widgets.hovered.weak_bg_fill = BORDER;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_LIGHT);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
-    visuals.widgets.active.bg_fill = ACCENT;
-    visuals.widgets.active.weak_bg_fill = ACCENT;
+    visuals.widgets.active.bg_fill = accent();
+    visuals.widgets.active.weak_bg_fill = accent();
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_LIGHT);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.widgets.open.bg_fill = PANEL2;

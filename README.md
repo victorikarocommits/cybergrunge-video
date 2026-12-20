@@ -126,3 +126,13 @@ cybergrunge — DARK. RAW. PRECISE.
 Regra do Victor: **super mega atualização** sobe o primeiro número
 (2.x → 3.0.0), **funcionalidade nova** sobe o meio (2.1.0) e
 **correção de bug** sobe o fim (2.0.01, 2.0.02...).
+
+## Interface (v2.1.0)
+
+Layout estilo NOISE (referência do Victor): rail de ícones,
+MEDIA LIBRARY com categorias e grade de miniaturas, preview central
+com transporte, inspector com abas INSPECTOR/EFFECTS/AUDIO
+(TRANSFORM com Position/Scale/Rotation/Opacity, BLEND MODE,
+COLOR Exposure/Contrast), timeline com trilhas V3/V2/V1/A1/A2 e
+forma de onda, tela inicial NOISE, configurações com cor de
+destaque e exportação com RENDERING.../tempo decorrido/restante.

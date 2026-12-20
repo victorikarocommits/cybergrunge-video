@@ -2,7 +2,7 @@
 //! pelo tempo. Servem igual pra prévia e pra exportação.
 
 use crate::font;
-use crate::model::{Clip, EffectInstance, EffectKind, TextAnim, TextPos, Transition};
+use crate::model::{BlendMode, Clip, EffectInstance, EffectKind, TextAnim, TextPos, Transition};
 use std::collections::VecDeque;
 use rayon::prelude::*;
 
@@ -188,6 +188,16 @@ pub fn process_clip_frame(
     }
     if f < 0.999 {
         fade_to_black(frame, f as f32);
+    }
+
+    // opacidade + modo de mesclagem (inspector), sobre o fundo preto
+    let op = clip.opacity.clamp(0.0, 1.0);
+    if op < 0.999 || clip.blend != BlendMode::Normal {
+        color(frame, |_x, _y, rgb| match clip.blend {
+            BlendMode::Normal | BlendMode::Multiply => rgb.map(|v| v * op),
+            BlendMode::Screen => rgb.map(|v| 255.0 - (255.0 - v) * op),
+            BlendMode::Difference => rgb.map(|v| (v - 255.0 * (1.0 - op)).abs()),
+        });
     }
 
     if !clip.text.trim().is_empty() {

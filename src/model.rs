@@ -440,6 +440,30 @@ fn default_white() -> [u8; 3] {
     [255, 255, 255]
 }
 
+/// Modo de mesclagem do clipe sobre o fundo preto (inspector).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Difference,
+}
+
+impl BlendMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            BlendMode::Normal => "Normal",
+            BlendMode::Multiply => "Multiply",
+            BlendMode::Screen => "Screen",
+            BlendMode::Difference => "Difference",
+        }
+    }
+    pub fn all() -> [BlendMode; 4] {
+        [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen, BlendMode::Difference]
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Clip {
     pub id: u64,
@@ -523,6 +547,10 @@ pub struct Clip {
     pub transform_y: f32, // deslocamento em fração da altura (-1..1)
     #[serde(default)]
     pub reverse: bool,
+    #[serde(default = "default_volume")]
+    pub opacity: f32, // 0..1 (inspector)
+    #[serde(default)]
+    pub blend: BlendMode,
     #[serde(default)]
     pub audio_visual: AudioVisual,
 }
@@ -592,6 +620,8 @@ impl Clip {
             transform_x: 0.0,
             transform_y: 0.0,
             reverse: false,
+            opacity: 1.0,
+            blend: BlendMode::Normal,
             audio_visual: AudioVisual::Wave,
         }
     }
