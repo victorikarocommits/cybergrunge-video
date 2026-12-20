@@ -130,8 +130,7 @@ struct App {
     track_rx: Option<Receiver<media::TrackMsg>>,
     freeze_secs: f64,
     overlay_cache: std::collections::HashMap<u64, (i64, Frame)>,
-    overlay_rx: Option<Receiver<(u64, i64, Option<Frame>)>>,
-    overlay_pending: Option<(u64, i64)>,
+    overlay_previews: std::collections::HashMap<u64, media::Preview>,
     snap_guide: Option<f32>,
 }
 
@@ -224,8 +223,7 @@ impl App {
             track_rx: None,
             freeze_secs: 3.0,
             overlay_cache: std::collections::HashMap::new(),
-            overlay_rx: None,
-            overlay_pending: None,
+            overlay_previews: std::collections::HashMap::new(),
             snap_guide: None,
         }
     }
@@ -468,6 +466,29 @@ impl App {
             h,
             playing: self.playing,
         });
+        // camadas V2/V3: stream próprio pra não congelar
+        for idx in self.project.overlays_at(self.playhead) {
+            let oclip = self.project.clips[idx].clone();
+            let olocal = (self.playhead - oclip.start_time).max(0.0);
+            let osource = if oclip.reverse {
+                (oclip.out_sec - olocal * oclip.speed).max(oclip.in_sec)
+            } else {
+                oclip.in_sec + olocal * oclip.speed
+            };
+            let preview = self
+                .overlay_previews
+                .entry(oclip.id)
+                .or_insert_with(media::spawn_preview);
+            let _ = preview.cmd_tx.send(PreviewCmd::Start {
+                clip: oclip.clone(),
+                source_start: osource,
+                local_start: olocal,
+                timeline_start: oclip.start_time,
+                w,
+                h,
+                playing: self.playing,
+            });
+        }
     }
 
     fn start_audio(&mut self) {
@@ -553,6 +574,29 @@ impl App {
                 if self.preview_clip != Some(idx) {
                     self.start_preview();
                     self.start_audio();
+                }
+                // camada que entra no meio: liga o stream dela;
+                // camada que saiu: desliga pra poder religar depois
+                let active: Vec<u64> = self
+                    .project
+                    .overlays_at(self.playhead)
+                    .iter()
+                    .map(|&i| self.project.clips[i].id)
+                    .collect();
+                let stale: Vec<u64> = self
+                    .overlay_previews
+                    .keys()
+                    .filter(|id| !active.contains(id))
+                    .cloned()
+                    .collect();
+                for id in stale {
+                    if let Some(p) = self.overlay_previews.remove(&id) {
+                        let _ = p.cmd_tx.send(PreviewCmd::Stop);
+                    }
+                    self.overlay_cache.remove(&id);
+                }
+                if active.iter().any(|id| !self.overlay_previews.contains_key(id)) {
+                    self.start_preview();
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -680,29 +724,15 @@ impl App {
         for idx in self.project.overlays_at(t) {
             let oclip = self.project.clips[idx].clone();
             let local = t - oclip.start_time;
-            let bucket = (local * 12.0) as i64;
-            let cached = self
-                .overlay_cache
-                .get(&oclip.id)
-                .filter(|(b, _)| *b == bucket)
-                .map(|(_, f)| f.clone());
-            let over = match cached {
-                Some(f) => Some(f),
+            let over = match self.overlay_cache.get(&oclip.id) {
+                Some((_, f)) => Some(f.clone()),
                 None => {
-                    // extrai em thread separada; enquanto isso usa o
-                    // último frame da camada (sem travar a prévia)
-                    if self.overlay_pending != Some((oclip.id, bucket)) {
-                        self.overlay_pending = Some((oclip.id, bucket));
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.overlay_rx = Some(rx);
-                        let c = oclip.clone();
-                        let (fw, fh) = (frame.w, frame.h);
-                        std::thread::spawn(move || {
-                            let f = media::extract_frame(&c, local, fw, fh);
-                            let _ = tx.send((c.id, bucket, f));
-                        });
+                    let f = media::extract_frame(&oclip, local, frame.w, frame.h);
+                    if let Some(f) = &f {
+                        self.overlay_cache
+                            .insert(oclip.id, ((local * 30.0) as i64, f.clone()));
                     }
-                    self.overlay_cache.get(&oclip.id).map(|(_, f)| f.clone())
+                    f
                 }
             };
             if let Some(mut over) = over {
@@ -3636,12 +3666,14 @@ impl eframe::App for App {
         self.timeline(ctx);
         self.center(ctx);
         self.poll_cover();
-        if let Some(rx) = &self.overlay_rx {
-            if let Ok((id, bucket, frame)) = rx.try_recv() {
-                if let Some(f) = frame {
-                    self.overlay_cache.insert(id, (bucket, f));
-                }
-                self.overlay_pending = None;
+        for (id, preview) in &self.overlay_previews {
+            let mut latest = None;
+            while let Ok(f) = preview.frame_rx.try_recv() {
+                latest = Some(f);
+            }
+            if let Some(f) = latest {
+                self.overlay_cache
+                    .insert(*id, ((f.local_t * 30.0) as i64, f.frame));
                 self.last_sig.clear();
             }
         }
