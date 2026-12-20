@@ -746,6 +746,34 @@ impl App {
         self.status = format!("🎲 saiu: {}", names.join(" + "));
     }
 
+    /// Desvincula o áudio do vídeo: vira clipe de áudio separado na
+    /// A2 (dá pra arrastar/mexer sozinho) e o vídeo fica mudo.
+    fn unlink_audio(&mut self, idx: usize) {
+        let Some(clip) = self.project.clips.get(idx).cloned() else { return };
+        if !clip.has_audio {
+            self.status = "esse clipe não tem áudio pra desvincular".into();
+            return;
+        }
+        self.snapshot();
+        let start = self.project.clip_start(idx);
+        let mut audio = clip.clone();
+        audio.id = self.next_id;
+        self.next_id += 1;
+        audio.kind = MediaKind::Audio;
+        audio.name = format!("{} (áudio)", clip.name);
+        audio.track = 3;
+        audio.start_time = start;
+        audio.effects.clear();
+        audio.text.clear();
+        audio.keyframes.clear();
+        self.spawn_thumb(&audio);
+        self.project.clips[idx].has_audio = false;
+        self.project.clips[idx].volume = 0.0;
+        self.project.clips.push(audio);
+        self.selected = Some(self.project.clips.len() - 1);
+        self.status = "áudio desvinculado — tá na trilha A2, arrasta ele pra onde quiser".into();
+    }
+
     fn split_at_playhead(&mut self) {
         self.snapshot();
         let id = self.next_id;
@@ -2769,17 +2797,53 @@ impl App {
                             }
                         }
                         DragKind::Move(i) => {
-                            // troca com o vizinho quando passa do centro dele
-                            let centers: Vec<f32> =
-                                clip_rects.iter().map(|r| r.center().x).collect();
-                            if i + 1 < centers.len() && pos.x > centers[i + 1] {
-                                self.project.clips.swap(i, i + 1);
-                                self.selected = Some(i + 1);
-                                self.drag = Some(DragKind::Move(i + 1));
-                            } else if i > 0 && pos.x < centers[i - 1] {
-                                self.project.clips.swap(i, i - 1);
-                                self.selected = Some(i - 1);
-                                self.drag = Some(DragKind::Move(i - 1));
+                            // arrastar pra cima/baixo troca de trilha
+                            let rel_y = pos.y - origin.y;
+                            let target_track: u8 = if rel_y < 53.0 {
+                                2 // V3
+                            } else if rel_y < 79.0 {
+                                1 // V2
+                            } else if rel_y < 143.0 {
+                                0 // V1
+                            } else {
+                                3 // A1/A2
+                            };
+                            if self.project.clips[i].track != target_track {
+                                let start = self.project.clip_start(i);
+                                let clip = &mut self.project.clips[i];
+                                if target_track > 0 && clip.track == 0 {
+                                    clip.start_time = start;
+                                }
+                                clip.track = target_track;
+                                self.status = format!(
+                                    "clipe na trilha {}",
+                                    ["V1", "V2", "V3", "A2"][target_track as usize]
+                                );
+                            }
+                            if self.project.clips[i].track > 0 {
+                                // sobreposto: arrastar na horizontal move o início
+                                let d = response.drag_delta().x / zoom;
+                                let clip = &mut self.project.clips[i];
+                                clip.start_time = (clip.start_time + d as f64).max(0.0);
+                            } else {
+                                // base: troca com o vizinho da V1
+                                let centers: Vec<f32> =
+                                    clip_rects.iter().map(|r| r.center().x).collect();
+                                if i + 1 < centers.len()
+                                    && self.project.clips[i + 1].track == 0
+                                    && pos.x > centers[i + 1]
+                                {
+                                    self.project.clips.swap(i, i + 1);
+                                    self.selected = Some(i + 1);
+                                    self.drag = Some(DragKind::Move(i + 1));
+                                } else if i > 0
+                                    && self.project.clips[i - 1].track == 0
+                                    && pos.x < centers[i - 1]
+                                {
+                                    self.project.clips.swap(i, i - 1);
+                                    self.selected = Some(i - 1);
+                                    self.drag = Some(DragKind::Move(i - 1));
+                                }
                             }
                         }
                     }
@@ -2810,6 +2874,71 @@ impl App {
                         }
                         None => self.seek(t_of(pos.x).clamp(0.0, total)),
                     }
+                }
+            }
+            // botão direito no clipe: menu de contexto
+            let mut context_action: Option<&str> = None;
+            let mut context_idx: Option<usize> = None;
+            response.context_menu(|ui| {
+                if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                    for (i, crect) in clip_rects.iter().enumerate() {
+                        if crect.contains(pos) {
+                            context_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if let Some(i) = context_idx {
+                    ui.label(egui::RichText::new(&self.project.clips[i].name).strong());
+                    if self.project.clips[i].has_audio
+                        && ui.button("Desvincular áudio").clicked()
+                    {
+                        context_action = Some("unlink");
+                        ui.close_menu();
+                    }
+                    if ui.button("Cortar no playhead").clicked() {
+                        context_action = Some("split");
+                        ui.close_menu();
+                    }
+                    if ui.button("Duplicar clipe").clicked() {
+                        context_action = Some("dup");
+                        ui.close_menu();
+                    }
+                    if ui.button("Congelar frame").clicked() {
+                        context_action = Some("freeze");
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    for (track, label) in [(0u8, "Mover pra V1"), (1, "Mover pra V2"), (2, "Mover pra V3"), (3, "Mover pra A2")] {
+                        if ui.button(label).clicked() {
+                            self.snapshot();
+                            let start = self.project.clip_start(i);
+                            let clip = &mut self.project.clips[i];
+                            if track > 0 && clip.track == 0 {
+                                clip.start_time = start;
+                            }
+                            clip.track = track;
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Apagar clipe").clicked() {
+                        context_action = Some("del");
+                        ui.close_menu();
+                    }
+                } else {
+                    ui.label("botão direito em cima de um clipe");
+                }
+            });
+            if let (Some(action), Some(i)) = (context_action, context_idx) {
+                self.selected = Some(i);
+                match action {
+                    "unlink" => self.unlink_audio(i),
+                    "split" => self.split_at_playhead(),
+                    "dup" => self.duplicate_selected(),
+                    "freeze" => self.freeze_frame(),
+                    "del" => self.delete_selected(),
+                    _ => {}
                 }
             }
             if response.hovered() {
