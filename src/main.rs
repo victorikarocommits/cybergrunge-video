@@ -1096,8 +1096,9 @@ impl App {
 
     fn left_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("left")
-            .resizable(false)
-            .exact_width(252.0)
+            .resizable(true)
+            .default_width(252.0)
+            .width_range(180.0..=520.0)
             .frame(panel_frame(PANEL))
             .show(ctx, |ui| {
               egui::ScrollArea::vertical().id_salt("left-scroll").show(ui, |ui| {
@@ -1252,8 +1253,9 @@ impl App {
 
     fn right_panel(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("right")
-            .resizable(false)
-            .exact_width(320.0)
+            .resizable(true)
+            .default_width(320.0)
+            .width_range(260.0..=600.0)
             .frame(panel_frame(PANEL))
             .show(ctx, |ui| {
                 // abas INSPECTOR / EFFECTS / AUDIO (referência NOISE)
