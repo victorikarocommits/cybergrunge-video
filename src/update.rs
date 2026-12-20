@@ -12,7 +12,7 @@
 // divergirem).
 
 /// Versão deste build. Subir junto com o arquivo VERSION.
-pub(crate) const APP_VERSION: u32 = 1;
+pub(crate) const APP_VERSION: u32 = 2;
 
 pub(crate) const UPDATE_VERSION_URL: &str =
     "https://raw.githubusercontent.com/victorikarocommits/cybergrunge-video/main/VERSION";

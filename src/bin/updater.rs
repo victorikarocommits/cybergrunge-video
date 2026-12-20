@@ -43,24 +43,69 @@ struct Args {
     exe: PathBuf,
     dir: PathBuf,
     version: u32,
+    elevated: bool,
 }
 
 fn parse_args() -> Option<Args> {
     let mut exe: Option<PathBuf> = None;
     let mut dir: Option<PathBuf> = None;
     let mut version = 0u32;
+    let mut elevated = false;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
             "--exe" => exe = it.next().map(PathBuf::from),
             "--dir" => dir = it.next().map(PathBuf::from),
             "--version" => version = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--elevated" => elevated = true,
             _ => {}
         }
     }
     let exe = exe?;
     let dir = dir.or_else(|| exe.parent().map(|p| p.to_path_buf()))?;
-    Some(Args { exe, dir, version })
+    Some(Args { exe, dir, version, elevated })
+}
+
+/// A pasta do .exe é gravável sem admin? Instalado em
+/// "Program Files" não é — e aí abrir o .exe pra escrita falha
+/// pra sempre, o que parecia "app principal não fechou" (travava
+/// em 5%). Nesse caso o atualizador se relança elevado (UAC).
+fn dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".update-write-test-{}", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Relança este atualizador como administrador (UAC) com os
+/// mesmos argumentos + --elevated. Ok = o elevado assumiu.
+fn relaunch_elevated(args: &Args) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let arg_list = format!(
+        "'--exe','{}','--dir','{}','--version','{}','--elevated'",
+        q(&args.exe),
+        q(&args.dir),
+        args.version
+    );
+    let cmd = format!(
+        "Start-Process -FilePath '{}' -ArgumentList {} -Verb RunAs",
+        q(&me),
+        arg_list
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+        .output()
+        .map_err(|e| format!("não consegui pedir permissão de administrador: {}", e))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err("a permissão de administrador foi recusada — a pasta do app (Program Files) precisa dela pra trocar o .exe. Rode o Setup da nova versão ou aceite o UAC.".to_string())
+    }
 }
 
 /// Espera o app principal fechar (no Windows o .exe fica travado
@@ -250,6 +295,19 @@ fn run_update(args: Args, tx: Sender<Msg>) {
     let work = std::env::temp_dir().join(format!("cybergrunge-video-update-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&work);
 
+    if cfg!(windows) && !args.elevated && !dir_writable(&args.dir) {
+        send(Msg::Status(
+            "A pasta do app precisa de permissão de administrador — pedindo no UAC...".to_string(),
+            0.03,
+        ));
+        match relaunch_elevated(&args) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                fail(&tx, e);
+                return;
+            }
+        }
+    }
     send(Msg::Status("Esperando o app principal fechar...".to_string(), 0.05));
     if let Err(e) = wait_for_app_exit(&args.exe) {
         fail(&tx, e);

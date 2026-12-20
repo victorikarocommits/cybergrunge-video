@@ -1,6 +1,6 @@
-; cybergrunge video — instalador Windows (NSIS, v1)
+; cybergrunge video — instalador Windows (NSIS, v2)
 ; ======================================================
-; Gera o CybergrungeVideo-Setup-v1.exe: assistente de instalação,
+; Gera o CybergrungeVideo-Setup-v2.exe: assistente de instalação,
 ; pasta padrão %LOCALAPPDATA%\Programs\cybergrunge-video, atalhos no Menu Iniciar
 ; e na Área de Trabalho, e desinstalador (Painel de Controle).
 ;
@@ -12,18 +12,18 @@
 ;   1. Compile o app p/ Windows: cargo build --release --target x86_64-pc-windows-gnu
 ;      (gera target\x86_64-pc-windows-gnu\release\cybergrunge-video.exe e cybergrunge-video-updater.exe)
 ;   2. Rode: makensis cybergrunge-setup.nsi
-;   3. O instalador sai em installer\CybergrungeVideo-Setup-v1.exe
+;   3. O instalador sai em installer\CybergrungeVideo-Setup-v2.exe
 ;
 ; Instala na pasta do usuário (sem pedir admin), igual ao VS Code:
 ; é o que permite a atualização automática trocar o .exe sozinha e
 ; o app baixar o FFmpeg pra própria pasta na primeira vez.
 ;
 ; O instalador é PARA USAR o app (não instala o código-fonte). Para
-; compilar/desenvolver, use o zip cybergrunge-video-v1-windows.zip, que
+; compilar/desenvolver, use o zip cybergrunge-video-v2-windows.zip, que
 ; traz Cargo.toml + todos os src/*.rs.
 
 !define APP_NAME "cybergrunge video"
-!define APP_VERSION "1"
+!define APP_VERSION "2"
 !define APP_PUBLISHER "Victor Ícaro"
 !define APP_URL "https://github.com/victorikarocommits/cybergrunge-video"
 !define APP_EXE "cybergrunge-video.exe"
@@ -31,9 +31,11 @@
 ; --- Interface moderna (assistente) ---
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "StrFunc.nsh"
+${StrStr}
 
 Name "${APP_NAME} v${APP_VERSION}"
-OutFile "installer\CybergrungeVideo-Setup-v1.exe"
+OutFile "installer\CybergrungeVideo-Setup-v2.exe"
 InstallDir "$LOCALAPPDATA\Programs\cybergrunge-video"
 InstallDirRegKey HKCU "Software\cybergrunge-video" "InstallDir"
 RequestExecutionLevel user
@@ -60,6 +62,25 @@ UninstallIcon "assets\icon.ico"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "PortugueseBR"
 !insertmacro MUI_LANGUAGE "English"
+
+; A pasta de instalação precisa ser gravável SEM admin (a
+; atualização automática troca o .exe e o FFmpeg baixa pra pasta do
+; app). Program Files não serve — avisa na página da pasta em vez
+; de dar "erro ao abrir arquivo para gravação" no meio.
+Function .onVerifyInstDir
+  ${StrStr} $0 $INSTDIR "Program Files"
+  StrCmp $0 "" +3
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Não instala em Program Files: sem admin o app não consegue se atualizar sozinho nem baixar o FFmpeg.$\r$\n$\r$\nDeixa a pasta padrão (AppData) ou escolhe uma pasta tua, fora do Program Files."
+    Abort
+  CreateDirectory "$INSTDIR"
+  ClearErrors
+  FileOpen $1 "$INSTDIR\.write-test" w
+  IfErrors 0 +3
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Sem permissão pra gravar em $INSTDIR.$\r$\n$\r$\nEscolhe uma pasta tua (a padrão em AppData funciona e é onde a atualização automática consegue trocar o .exe)."
+    Abort
+  FileClose $1
+  Delete "$INSTDIR\.write-test"
+FunctionEnd
 
 ; --- Seções ---
 Section "${APP_NAME} (obrigatório)" SecMain
