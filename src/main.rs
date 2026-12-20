@@ -34,7 +34,7 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// Novidades mostradas ao abrir depois de atualizar.
 /// Atualizar esta lista a cada versão nova.
 const RELEASE_NOTES: &[&str] = &[
-    "Gross Beat agora é corte seco literal: pula de cena pra cena sem fantasma nem sobreposição, igual ao de verdade.",
+    "Limiar e Xerox fixos, sem pulsar: o nível do limiar vem do slider e a fotocópia fica estável.",
 ];
 
 fn accent() -> egui::Color32 {

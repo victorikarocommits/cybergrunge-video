@@ -1063,7 +1063,9 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
             rgb.map(|v| mix(v, (v / 255.0 * levels).round() / levels * 255.0, amt.max(0.35)))
         }),
         Threshold => {
-            let thr = 128.0 + (tf * 2.0).sin() * amt * 30.0;
+            // fixo, sem pulsar: o nível vem do ajuste "Limiar"
+            let params = PARAMS.with(|p| p.get());
+            let thr = 30.0 + (params[0] / 100.0) * 195.0;
             color(frame, |_x, _y, rgb| {
                 let v = if lum(rgb[0], rgb[1], rgb[2]) > thr { 255.0 } else { 0.0 };
                 rgb.map(|c| mix(c, v, amt))
@@ -2045,8 +2047,9 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
             }
         }),
         XeroxFx => {
-            apply_one(frame, Threshold, amt, t, state);
-            apply_one(frame, Grain, amt * 0.55, t, state);
+            // fixo, sem pulsar: limiar parado e grão congelado (t=0)
+            apply_one(frame, Threshold, amt, 0.0, state);
+            apply_one(frame, Grain, amt * 0.55, 0.0, state);
         }
         PhotocopyFx => color(frame, |x, y, rgb| {
             let uneven = 0.82 + 0.30 * (x / w) * (1.0 - y / h);
