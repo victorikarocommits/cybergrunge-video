@@ -124,6 +124,7 @@ struct App {
     cover_rx: Option<Receiver<CoverMsg>>,
     cover_progress: (u64, u64),
     effect_search: String,
+    loop_playback: bool,
 }
 
 impl App {
@@ -210,6 +211,7 @@ impl App {
             cover_rx: None,
             cover_progress: (0, 0),
             effect_search: String::new(),
+            loop_playback: false,
         }
     }
 
@@ -519,11 +521,19 @@ impl App {
             self.playhead += dt;
             let total = self.project.total_duration();
             if self.playhead >= total {
-                self.playhead = total;
-                self.playing = false;
-                self.audio.stop();
-                self.seek(total - 0.04);
-                self.status = "fim — aperta play pra ver de novo".into();
+                if self.loop_playback {
+                    // loop: volta pro início e continua tocando
+                    self.playhead = 0.0;
+                    self.seek(0.0);
+                    self.start_preview();
+                    self.start_audio();
+                } else {
+                    self.playhead = total;
+                    self.playing = false;
+                    self.audio.stop();
+                    self.seek(total - 0.04);
+                    self.status = "fim — aperta play pra ver de novo".into();
+                }
             } else if let Some((idx, _, _)) = self.project.clip_at(self.playhead) {
                 if self.preview_clip != Some(idx) {
                     self.start_preview();
@@ -877,7 +887,7 @@ impl App {
                 ui.label(egui::RichText::new("/").color(MUTED));
                 ui.label(egui::RichText::new("EDIT").monospace().color(TEXT));
                 ui.separator();
-                if ui.button("➕ Mídia").on_hover_text("vídeo, imagem, GIF ou música — tudo que o FFmpeg lê").clicked() {
+                if ui.button("Mídia").on_hover_text("vídeo, imagem, GIF ou música — tudo que o FFmpeg lê").clicked() {
                     let mut all: Vec<&str> = Vec::new();
                     all.extend(VIDEO_EXTS);
                     all.extend(IMAGE_EXTS);
@@ -894,13 +904,13 @@ impl App {
                     }
                 }
                 if ui
-                    .button("💿 Capa 3D")
+                    .button("Capa 3D")
                     .on_hover_text("gera capa de álbum girando em 3D (frente e verso)")
                     .clicked()
                 {
                     self.cover_open = true;
                 }
-                if ui.button("💾 Salvar projeto").clicked() {
+                if ui.button("Salvar projeto").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
                         .set_file_name("projeto.cgv")
@@ -915,7 +925,7 @@ impl App {
                         }
                     }
                 }
-                if ui.button("📂 Abrir projeto").clicked() {
+                if ui.button("Abrir projeto").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
                         .pick_file()
@@ -957,7 +967,7 @@ impl App {
                     self.last_sig.clear();
                     self.start_preview();
                 }
-                let audio_label = if self.audio_on { "🔊 áudio" } else { "🔇 áudio" };
+                let audio_label = if self.audio_on { "áudio ligado" } else { "áudio desligado" };
                 if ui.button(audio_label).clicked() {
                     self.audio_on = !self.audio_on;
                     if self.audio_on {
@@ -982,7 +992,7 @@ impl App {
                     match self.update_available {
                         Some(remote) => {
                             let btn = egui::Button::new(
-                                egui::RichText::new(format!("⬆ v{} disponível", update::fmt_version(remote)))
+                                egui::RichText::new(format!("v{} disponível", update::fmt_version(remote)))
                                     .strong()
                                     .color(egui::Color32::WHITE),
                             )
@@ -993,9 +1003,9 @@ impl App {
                         }
                         None => {
                             let label = if self.update_rx.is_some() {
-                                "🔄 verificando...".to_string()
+                                "verificando...".to_string()
                             } else {
-                                format!("🔄 v{}", update::fmt_version(update::APP_VERSION))
+                                format!("v{}", update::fmt_version(update::APP_VERSION))
                             };
                             if ui
                                 .button(label)
@@ -1007,7 +1017,7 @@ impl App {
                         }
                     }
                     let btn = egui::Button::new(
-                        egui::RichText::new("⬆ Exportar").strong().color(egui::Color32::WHITE),
+                        egui::RichText::new("Exportar").strong().color(egui::Color32::WHITE),
                     )
                     .fill(accent());
                     if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
@@ -1024,7 +1034,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("⚠ Falta o FFmpeg (é ele que lê e exporta o vídeo).");
                         if self.setup_rx.is_none() {
-                            if ui.button("⬇ Baixar FFmpeg agora").clicked() {
+                            if ui.button("Baixar FFmpeg agora").clicked() {
                                 let (tx, rx) = std::sync::mpsc::channel();
                                 media::spawn_ffmpeg_setup(tx);
                                 self.setup_rx = Some(rx);
@@ -1041,16 +1051,16 @@ impl App {
     fn icon_rail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("rail")
             .resizable(false)
-            .exact_width(58.0)
+            .exact_width(72.0)
             .frame(panel_frame(BG))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     let items: [(&str, &str); 5] = [
-                        ("🎞", "mídia"),
-                        ("✨", "presets"),
-                        ("T", "texto"),
-                        ("✦", "efeitos"),
-                        ("⚙", "config"),
+                        ("", "MÍDIA"),
+                        ("", "PRESETS"),
+                        ("", "TEXTO"),
+                        ("", "EFEITOS"),
+                        ("", "CONFIG"),
                     ];
                     for (i, (icon, tip)) in items.iter().enumerate() {
                         let active = match i {
@@ -1060,13 +1070,15 @@ impl App {
                             3 => self.right_tab == 1,
                             _ => self.settings_open,
                         };
+                        let _ = icon;
                         let btn = egui::Button::new(
-                            egui::RichText::new(format!("{icon}\n{tip}"))
+                            egui::RichText::new(*tip)
                                 .size(10.0)
+                                .strong()
                                 .color(if active { egui::Color32::WHITE } else { MUTED }),
                         )
                         .fill(if active { accent() } else { BG })
-                        .min_size(egui::vec2(44.0, 44.0));
+                        .min_size(egui::vec2(62.0, 40.0));
                         if ui.add(btn).on_hover_text(*tip).clicked() {
                             match i {
                                 0 => self.left_mode = 0,
@@ -1198,10 +1210,10 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("🎲 Aleatório").clicked() {
+                    if ui.button("Aleatório").clicked() {
                         self.random_effects();
                     }
-                    if ui.button("🧹 Limpar efeitos").clicked() {
+                    if ui.button("Limpar efeitos").clicked() {
                         if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
                             self.snapshot();
                             self.project.clips[sel].effects.clear();
@@ -1280,22 +1292,22 @@ impl App {
                             .color(MUTED),
                     );
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("✂ Cortar").on_hover_text("corta no playhead (S)").clicked() {
+                        if ui.button("Cortar").on_hover_text("corta no playhead (S)").clicked() {
                             self.split_at_playhead();
                         }
-                        if ui.button("⧉ Duplicar").clicked() {
+                        if ui.button("Duplicar").clicked() {
                             self.duplicate_selected();
                         }
-                        if ui.button("🗑 Apagar").clicked() {
+                        if ui.button("Apagar").clicked() {
                             self.delete_selected();
                         }
                         if ui.button("◀").on_hover_text("mover pra esquerda").clicked() {
                             self.move_selected(-1);
                         }
-                        if ui.button("▶").on_hover_text("mover pra direita").clicked() {
+                        if ui.button("play").on_hover_text("mover pra direita").clicked() {
                             self.move_selected(1);
                         }
-                        if ui.button("❄ Congelar frame").on_hover_text("cria um clipe de imagem parado neste frame").clicked() {
+                        if ui.button("Congelar frame").on_hover_text("cria um clipe de imagem parado neste frame").clicked() {
                             self.freeze_frame();
                         }
                     });
@@ -1316,7 +1328,7 @@ impl App {
                         } else {
                             ui.label("este clipe não tem áudio");
                         }
-                        let audio_label = if self.audio_on { "🔊 áudio da preview ligado" } else { "🔇 áudio da preview desligado" };
+                        let audio_label = if self.audio_on { "áudio ligado da preview ligado" } else { "áudio desligado da preview desligado" };
                         if ui.button(audio_label).clicked() {
                             self.audio_on = !self.audio_on;
                             if self.audio_on {
@@ -1354,7 +1366,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label("Rotation");
                                 ui.label(format!("{:.1} °", clip.rotation as f32));
-                                if ui.small_button("↻ 90°").clicked() {
+                                if ui.small_button("girar 90°").clicked() {
                                     clip.rotation = (clip.rotation + 90) % 360;
                                 }
                             });
@@ -1468,14 +1480,14 @@ impl App {
                             });
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .button("⤢ Transformar (Ctrl+T)")
+                                    .button("Transformar (Ctrl+T)")
                                     .on_hover_text("redimensionar e mover a mídia no canvas, com alças")
                                     .clicked()
                                 {
                                     want_transform = true;
                                 }
                                 if clip.transform_active()
-                                    && ui.button("↺ Centralizar mídia").clicked()
+                                    && ui.button("Centralizar mídia").clicked()
                                 {
                                     clip.reset_transform();
                                 }
@@ -1516,20 +1528,20 @@ impl App {
                                 restart |= r.drag_stopped() || r.lost_focus();
                             });
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("↻ Girar 90°").clicked() {
+                                if ui.button("Girar 90°").clicked() {
                                     clip.rotation = (clip.rotation + 90) % 360;
                                     restart = true;
                                 }
-                                if ui.selectable_label(clip.flip_h, "⇋ Espelhar H").clicked() {
+                                if ui.selectable_label(clip.flip_h, "Espelhar H").clicked() {
                                     clip.flip_h = !clip.flip_h;
                                     restart = true;
                                 }
-                                if ui.selectable_label(clip.flip_v, "⇵ Espelhar V").clicked() {
+                                if ui.selectable_label(clip.flip_v, "Espelhar V").clicked() {
                                     clip.flip_v = !clip.flip_v;
                                     restart = true;
                                 }
                                 if clip.kind != MediaKind::Image
-                                    && ui.selectable_label(clip.reverse, "⏪ Reverso").clicked()
+                                    && ui.selectable_label(clip.reverse, "Reverso").clicked()
                                 {
                                     clip.reverse = !clip.reverse;
                                     restart = true;
@@ -1585,7 +1597,7 @@ impl App {
                                 ui.add(egui::Slider::new(val, range));
                             });
                         }
-                        if ui.button("↺ Zerar ajustes").clicked() {
+                        if ui.button("Zerar ajustes").clicked() {
                             self.project.clips[sel].reset_adjustments();
                         }
                     });
@@ -1663,7 +1675,7 @@ impl App {
                     // ---------- pilha de efeitos
                     ui.separator();
                     ui.label(egui::RichText::new("EFEITOS ATIVOS").strong().color(accent()));
-                    ui.label("arrasta pelo ⠿ pra reordenar — a ordem importa");
+                    ui.label("arrasta pelo \"arrastar\" ou usa subir/descer — a ordem importa");
                     let mut action: Option<(usize, i32)> = None;
                     let mut new_rects: Vec<egui::Rect> = Vec::new();
                     {
@@ -1679,7 +1691,10 @@ impl App {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let handle = ui.add(
-                                            egui::Label::new("⠿").sense(egui::Sense::drag()),
+                                            egui::Label::new(
+                                                egui::RichText::new("arrastar").small().color(MUTED),
+                                            )
+                                            .sense(egui::Sense::drag()),
                                         );
                                         if handle.drag_started() {
                                             self.effect_drag = Some(i);
@@ -1704,31 +1719,34 @@ impl App {
                                             self.effect_drag = None;
                                         }
                                         ui.checkbox(&mut clip.effects[i].enabled, "");
-                                        let name = clip.effects[i].kind.name();
-                                        let short: String = if name.chars().count() > 18 {
-                                            format!("{}…", name.chars().take(17).collect::<String>())
-                                        } else {
-                                            name.to_string()
-                                        };
-                                        ui.add_sized(
-                                            [118.0, 18.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(format!("{}. {}", i + 1, short))
-                                                    .strong(),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(name);
-                                        if ui.small_button("↑").clicked() {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}. {}",
+                                                i + 1,
+                                                clip.effects[i].kind.name()
+                                            ))
+                                            .strong(),
+                                        );
+                                    });
+                                    // botões em texto, na própria linha:
+                                    // nada de ícone quadradinho nem vazando
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("subir").clicked() {
                                             action = Some((i, -1));
                                         }
-                                        if ui.small_button("↓").clicked() {
+                                        if ui.small_button("descer").clicked() {
                                             action = Some((i, 1));
                                         }
-                                        if ui.small_button("⧉").on_hover_text("duplicar efeito").clicked() {
+                                        if ui.small_button("duplicar").clicked() {
                                             action = Some((i, 2));
                                         }
-                                        if ui.small_button("✕").on_hover_text("tirar efeito").clicked() {
+                                        let del = egui::Button::new(
+                                            egui::RichText::new("apagar")
+                                                .small()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(0x7A, 0x1F, 0x2B));
+                                        if ui.add(del).clicked() {
                                             action = Some((i, 0));
                                         }
                                     });
@@ -1773,7 +1791,7 @@ impl App {
                     ui.label(egui::RichText::new("ADICIONAR EFEITO").strong().color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.effect_search)
-                            .hint_text("🔎 buscar efeito (ex.: aberração, cor, vhs)…")
+                            .hint_text("buscar efeito (ex.: aberração, cor, vhs)…")
                             .desired_width(f32::INFINITY),
                     );
                     ui.label("clica pra colocar no fim da pilha (pode repetir)");
@@ -1960,13 +1978,13 @@ impl App {
 
             // transporte
             ui.horizontal(|ui| {
-                if ui.button("⏮").clicked() {
+                if ui.button("|<<").clicked() {
                     self.seek(0.0);
                 }
                 let play_label = if self.playing || (self.project.clips.is_empty() && self.demo_playing) {
-                    "⏸"
+                    "||"
                 } else {
-                    "▶"
+                    "play"
                 };
                 let btn = egui::Button::new(egui::RichText::new(play_label).size(18.0))
                     .fill(accent())
@@ -1974,7 +1992,7 @@ impl App {
                 if ui.add(btn).clicked() {
                     self.toggle_play();
                 }
-                if ui.button("⏭").clicked() {
+                if ui.button(">>|").clicked() {
                     let total = self.project.total_duration();
                     self.seek((total - 0.05).max(0.0));
                 }
@@ -2013,14 +2031,35 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("TIMELINE").strong().color(accent()));
                     ui.separator();
-                    if ui.button("✂ Cortar (S)").clicked() {
+                    if ui.button("Cortar (S)").clicked() {
                         self.split_at_playhead();
                     }
-                    if ui.button("⧉ Duplicar").clicked() {
+                    if ui.button("Duplicar").clicked() {
                         self.duplicate_selected();
                     }
-                    if ui.button("🗑 Apagar").clicked() {
+                    if ui.button("Apagar").clicked() {
                         self.delete_selected();
+                    }
+                    ui.separator();
+                    let loop_btn = egui::Button::new(
+                        egui::RichText::new("LOOP").strong().color(if self.loop_playback {
+                            egui::Color32::WHITE
+                        } else {
+                            MUTED
+                        }),
+                    )
+                    .fill(if self.loop_playback { accent() } else { PANEL2 });
+                    if ui
+                        .add(loop_btn)
+                        .on_hover_text("loop: quando o vídeo acabar, volta pro início e continua")
+                        .clicked()
+                    {
+                        self.loop_playback = !self.loop_playback;
+                        self.status = if self.loop_playback {
+                            "loop ligado".into()
+                        } else {
+                            "loop desligado".into()
+                        };
                     }
                     ui.separator();
                     ui.label("zoom");
@@ -2031,7 +2070,7 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
-                            egui::RichText::new("⬆ EXPORT").strong().color(egui::Color32::WHITE),
+                            egui::RichText::new("EXPORT").strong().color(egui::Color32::WHITE),
                         )
                         .fill(accent());
                         if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
@@ -2106,8 +2145,8 @@ impl App {
                     egui::Stroke::new(1.0_f32, BORDER),
                 );
                 // cabeçalho: olho, cadeado, nome
-                painter.text(egui::pos2(origin.x + 8.0, origin.y + ty + th / 2.0), egui::Align2::LEFT_CENTER, "👁", egui::FontId::proportional(11.0), MUTED);
-                painter.text(egui::pos2(origin.x + 28.0, origin.y + ty + th / 2.0), egui::Align2::LEFT_CENTER, "🔒", egui::FontId::proportional(10.0), MUTED);
+                painter.text(egui::pos2(origin.x + 8.0, origin.y + ty + th / 2.0), egui::Align2::LEFT_CENTER, "", egui::FontId::proportional(11.0), MUTED);
+                painter.text(egui::pos2(origin.x + 28.0, origin.y + ty + th / 2.0), egui::Align2::LEFT_CENTER, "", egui::FontId::proportional(10.0), MUTED);
                 painter.text(
                     egui::pos2(origin.x + 48.0, origin.y + ty + th / 2.0),
                     egui::Align2::LEFT_CENTER,
@@ -2428,7 +2467,7 @@ impl App {
                 } else {
                     if let Some(path) = &self.last_export {
                         ui.label(format!("último: {}", path.display()));
-                        if ui.button("📂 Abrir pasta").clicked() {
+                        if ui.button("Abrir pasta").clicked() {
                             open_folder(path);
                         }
                     }
@@ -2479,7 +2518,7 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("💿 CAPA 3D — frente e verso girando")
+        egui::Window::new("CAPA 3D — frente e verso girando")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -2592,7 +2631,7 @@ impl App {
                         Ok(path) => {
                             self.cover_open = false;
                             self.add_files(vec![path]);
-                            self.status = "capa 3D gerada e colocada na timeline 💿".into();
+                            self.status = "capa 3D gerada e colocada na timeline ".into();
                         }
                         Err(e) => {
                             self.status = e;
