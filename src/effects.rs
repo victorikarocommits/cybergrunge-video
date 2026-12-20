@@ -1,0 +1,1791 @@
+//! Efeitos de distorção aplicados direto nos pixels (RGBA), animados
+//! pelo tempo. Servem igual pra prévia e pra exportação.
+
+use crate::font;
+use crate::model::{Clip, EffectInstance, EffectKind, TextAnim, TextPos, Transition};
+use std::collections::VecDeque;
+use rayon::prelude::*;
+
+#[derive(Clone)]
+pub struct Frame {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>, // RGBA
+}
+
+impl Frame {
+    pub fn new(w: u32, h: u32) -> Self {
+        Self { w, h, data: vec![0; (w * h * 4) as usize] }
+    }
+    fn px(&self, x: i32, y: i32) -> [u8; 4] {
+        let x = x.clamp(0, self.w as i32 - 1) as u32;
+        let y = y.clamp(0, self.h as i32 - 1) as u32;
+        let i = ((y * self.w + x) * 4) as usize;
+        [self.data[i], self.data[i + 1], self.data[i + 2], 255]
+    }
+}
+
+/// Hash determinístico 0..1 (ruído estável entre prévia e exportação).
+fn hash01(a: i64, b: i64, c: i64) -> f32 {
+    let mut x = (a as u64).wrapping_mul(0x9E3779B97F4A7C15)
+        ^ (b as u64).wrapping_mul(0xC2B2AE3D27D4EB4F)
+        ^ (c as u64).wrapping_mul(0x165667B19E3779F9);
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+    x ^= x >> 32;
+    (x % 100_000) as f32 / 100_000.0
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+fn clamp255(v: f32) -> u8 {
+    v.clamp(0.0, 255.0) as u8
+}
+fn lum(r: f32, g: f32, b: f32) -> f32 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// Estado temporal dos efeitos que dependem de frames anteriores
+/// (eco, feedback, stutter, slitscan temporal). Um por clipe na
+/// exportação; na prévia, reseta ao buscar/trocar de clipe.
+#[derive(Clone, Default)]
+pub struct FxState {
+    pub prev: Option<Frame>,
+    pub history: VecDeque<Frame>,
+    pub count: u64,
+    pub held: Option<Frame>,
+}
+
+impl FxState {
+    pub fn reset(&mut self) {
+        self.prev = None;
+        self.history.clear();
+        self.count = 0;
+        self.held = None;
+    }
+}
+
+/// Aplica uma lista de efeitos na ordem da pilha (usado no clipe e na demo).
+pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, state: &mut FxState) {
+    for e in effects {
+        if e.enabled && e.intensity > 0.5 {
+            apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t, state);
+        }
+    }
+    // guarda o resultado pros efeitos temporais do próximo frame
+    if effects.iter().any(|e| e.enabled && e.kind.is_stateful()) {
+        state.prev = Some(frame.clone());
+        state.history.push_back(frame.clone());
+        while state.history.len() > 16 {
+            state.history.pop_front();
+        }
+    }
+    state.count += 1;
+}
+
+/// Transformação livre (Ctrl+T): escala a mídia em torno do centro
+/// (deslocado por ox/oy, em fração do canvas) com amostragem
+/// bilinear; fora da mídia fica preto. Igual na prévia e na
+/// exportação, porque os dois passam por process_clip_frame.
+pub fn apply_transform(frame: &mut Frame, scale: f32, ox: f32, oy: f32) {
+    let scale = scale.clamp(0.05, 8.0);
+    if (scale - 1.0).abs() < 0.001 && ox.abs() < 0.001 && oy.abs() < 0.001 {
+        return;
+    }
+    let src = frame.clone();
+    let (w, h) = (frame.w as f32, frame.h as f32);
+    let cx = w / 2.0 + ox * w;
+    let cy = h / 2.0 + oy * h;
+    let sample = |sx: f32, sy: f32| -> [u8; 4] {
+        if sx < -0.5 || sy < -0.5 || sx > w - 0.5 || sy > h - 0.5 {
+            return [0, 0, 0, 255];
+        }
+        let x0 = sx.floor();
+        let y0 = sy.floor();
+        let fx = sx - x0;
+        let fy = sy - y0;
+        let (x0, y0) = (x0 as i32, y0 as i32);
+        let c00 = src.px(x0, y0);
+        let c10 = src.px(x0 + 1, y0);
+        let c01 = src.px(x0, y0 + 1);
+        let c11 = src.px(x0 + 1, y0 + 1);
+        let mut out = [0u8; 4];
+        for i in 0..3 {
+            let top = mix(c00[i] as f32, c10[i] as f32, fx);
+            let bot = mix(c01[i] as f32, c11[i] as f32, fx);
+            out[i] = clamp255(mix(top, bot, fy));
+        }
+        out[3] = 255;
+        out
+    };
+    let width = frame.w as usize;
+    frame
+        .data
+        .par_chunks_mut(width * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let sy = (y as f32 + 0.5 - cy) / scale + h / 2.0 - 0.5;
+            for x in 0..width {
+                let sx = (x as f32 + 0.5 - cx) / scale + w / 2.0 - 0.5;
+                let px = sample(sx, sy);
+                row[x * 4..x * 4 + 4].copy_from_slice(&px);
+            }
+        });
+}
+
+/// Processa um frame de clipe: transformação, ajustes, efeitos,
+/// transição, fade e legenda.
+pub fn process_clip_frame(
+    frame: &mut Frame,
+    clip: &Clip,
+    local_t: f64,
+    timeline_t: f64,
+    state: &mut FxState,
+) {
+    if clip.transform_active() {
+        apply_transform(frame, clip.transform_scale, clip.transform_x, clip.transform_y);
+    }
+    if clip.adjustments_active() {
+        adjust(frame, clip);
+    }
+    apply_effects(frame, &clip.effects, timeline_t, state);
+
+    // transição de entrada (primeiros 0,45s do clipe)
+    if clip.transition != Transition::None && local_t < 0.45 {
+        let k = (1.0 - local_t / 0.45) as f32; // 1 -> 0
+        match clip.transition {
+            Transition::Fade => fade_to_black(frame, 1.0 - k),
+            Transition::Flash => {
+                let f = k;
+                color(frame, |_x, _y, rgb| rgb.map(|v| v + (255.0 - v) * f));
+            }
+            Transition::Zoom => {
+                let mut st = FxState::default();
+                apply_one(frame, EffectKind::ZoomPulse, k, 0.25, &mut st);
+            }
+            Transition::Glitch => {
+                let mut st = FxState::default();
+                apply_one(frame, EffectKind::Glitch, k, timeline_t, &mut st);
+                apply_one(frame, EffectKind::RgbSplit, k * 0.8, timeline_t, &mut st);
+            }
+            Transition::Slide => {
+                let w = frame.w as f32;
+                let off = k * w;
+                remap(frame, |x, y| (x + off, y));
+            }
+            Transition::None => {}
+        }
+    }
+
+    let dur = clip.duration();
+    let mut f = 1.0f64;
+    if clip.fade_in > 0.01 && local_t < clip.fade_in {
+        f = f.min(local_t / clip.fade_in);
+    }
+    if clip.fade_out > 0.01 && local_t > dur - clip.fade_out {
+        f = f.min(((dur - local_t) / clip.fade_out).max(0.0));
+    }
+    if f < 0.999 {
+        fade_to_black(frame, f as f32);
+    }
+
+    if !clip.text.trim().is_empty() {
+        let mut size = clip.text_size * (frame.h as f32 / 720.0).max(0.35);
+        let mut text = clip.text.clone();
+        let mut x_off = 0.0f32;
+        let mut y_off = 0.0f32;
+        match clip.text_anim {
+            TextAnim::None => {}
+            TextAnim::Pulse => {
+                size *= 1.0 + 0.12 * (timeline_t as f32 * 6.0).sin();
+            }
+            TextAnim::Glitch => {
+                let step = (timeline_t * 14.0).floor() as i64;
+                x_off = (hash01(step, 1, 3) - 0.5) * size * 0.35;
+                y_off = (hash01(step, 2, 3) - 0.5) * size * 0.12;
+            }
+            TextAnim::SlideUp => {
+                let k = (local_t / 0.5).clamp(0.0, 1.0) as f32;
+                y_off = (1.0 - k) * frame.h as f32 * 0.12;
+            }
+            TextAnim::Typewriter => {
+                let n = (local_t * 14.0) as usize;
+                text = text.chars().take(n.max(1)).collect();
+            }
+        }
+        let th = font::text_height(&text, frame.w, size);
+        let y = match clip.text_pos {
+            TextPos::Top => frame.h as f32 * 0.06,
+            TextPos::Center => (frame.h as f32 - th) / 2.0,
+            TextPos::Bottom => frame.h as f32 * 0.94 - th,
+        } + y_off;
+        font::draw_text_styled(
+            &mut frame.data, frame.w, frame.h, &text, y, size, clip.text_color, clip.text_bg, x_off,
+        );
+    }
+}
+
+fn fade_to_black(frame: &mut Frame, f: f32) {
+    frame.data.par_chunks_mut(4).for_each(|p| {
+        p[0] = (p[0] as f32 * f) as u8;
+        p[1] = (p[1] as f32 * f) as u8;
+        p[2] = (p[2] as f32 * f) as u8;
+    });
+}
+
+fn adjust(frame: &mut Frame, clip: &Clip) {
+    let b = clip.brightness * 1.27;
+    let c = (100.0 + clip.contrast) / (100.0 - clip.contrast).max(1.0);
+    let sat = 1.0 + clip.saturation / 100.0;
+    let exp_gain = 2.0f32.powf(clip.exposure);
+    let gamma = 1.0 - clip.gamma / 160.0; // gamma positivo clareia meios-tons
+    let temp = clip.temperature / 100.0;
+    let tint = clip.tint / 100.0;
+    let vib = clip.vibrance / 100.0;
+    let shadows = clip.shadows / 100.0;
+    let highlights = clip.highlights / 100.0;
+    let black = clip.black_point / 100.0 * 128.0;
+    let white = 255.0 - clip.white_point / 100.0 * 128.0;
+    let hue = clip.hue;
+    if hue != 0.0 {
+        hue_shift(frame, hue.to_radians());
+    }
+    frame.data.par_chunks_mut(4).for_each(|p| {
+        let mut rgb = [p[0] as f32, p[1] as f32, p[2] as f32];
+        for v in &mut rgb {
+            *v = ((*v - black) / (white - black).max(1.0) * 255.0).clamp(0.0, 255.0);
+            *v = (*v / 255.0).clamp(0.0, 1.0).powf(gamma.max(0.2)) * 255.0;
+            *v = ((*v * exp_gain - 128.0) * c + 128.0 + b).clamp(0.0, 255.0);
+        }
+        // temperatura / tint (balanço de branco)
+        rgb[0] *= 1.0 + temp * 0.25;
+        rgb[2] *= 1.0 - temp * 0.25;
+        rgb[1] *= 1.0 - tint * 0.18;
+        rgb[0] *= 1.0 + tint * 0.08;
+        rgb[2] *= 1.0 + tint * 0.08;
+        // sombras / realces
+        let l0 = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+        let lift = shadows * 70.0 * (1.0 - l0).powi(2) + highlights * 70.0 * l0.powi(2);
+        for v in &mut rgb {
+            *v += lift;
+        }
+        // saturação + vibração (vibração protege o que já é saturado)
+        let l = lum(rgb[0], rgb[1], rgb[2]);
+        let maxc = rgb.iter().cloned().fold(0.0f32, f32::max);
+        let minc = rgb.iter().cloned().fold(255.0f32, f32::min);
+        let sat_amount = (maxc - minc) / 255.0;
+        let factor = sat + vib * (1.0 - sat_amount);
+        for i in 0..3 {
+            p[i] = clamp255(l + (rgb[i] - l) * factor);
+        }
+    });
+}
+
+/// Efeito geométrico: para cada pixel de saída, diz de onde amostrar.
+fn remap<F>(frame: &mut Frame, f: F)
+where
+    F: Fn(f32, f32) -> (f32, f32) + Sync + Send,
+{
+    let src = frame.clone();
+    let (w, h) = (frame.w, frame.h);
+    frame
+        .data
+        .par_chunks_mut((w * 4) as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..w {
+                let (sx, sy) = f(x as f32, y as f32);
+                let p = src.px(sx.round() as i32, sy.round() as i32);
+                let i = (x * 4) as usize;
+                row[i..i + 4].copy_from_slice(&p);
+            }
+            let _ = h;
+        });
+}
+
+/// Efeito de cor pixel a pixel.
+fn color<F>(frame: &mut Frame, f: F)
+where
+    F: Fn(f32, f32, [f32; 3]) -> [f32; 3] + Sync + Send,
+{
+    let w = frame.w;
+    frame
+        .data
+        .par_chunks_mut((w * 4) as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..w {
+                let i = (x * 4) as usize;
+                let rgb = [row[i] as f32, row[i + 1] as f32, row[i + 2] as f32];
+                let out = f(x as f32, y as f32, rgb);
+                row[i] = clamp255(out[0]);
+                row[i + 1] = clamp255(out[1]);
+                row[i + 2] = clamp255(out[2]);
+                row[i + 3] = 255;
+            }
+        });
+}
+
+pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &mut FxState) {
+    use EffectKind::*;
+    let (w, h) = (frame.w as f32, frame.h as f32);
+    let tf = t as f32;
+    match kind {
+        Glitch => {
+            let step = (t * 12.0).floor() as i64;
+            remap(frame, |x, y| {
+                let band = (y / 26.0).floor() as i64;
+                let r = hash01(band, step, 7);
+                if r < amt * 0.55 {
+                    let off = (hash01(band, step, 8) - 0.5) * 2.0 * amt * w * 0.14;
+                    (x + off, y)
+                } else {
+                    (x, y)
+                }
+            });
+            // faixa com canais trocados de vez em quando
+            if hash01(step, 3, 9) < amt * 0.5 {
+                let y0 = hash01(step, 4, 9) * h;
+                let bh = 10.0 + hash01(step, 5, 9) * h * 0.12;
+                color(frame, |_x, y, rgb| {
+                    if y >= y0 && y < y0 + bh {
+                        [rgb[2], rgb[0], rgb[1]]
+                    } else {
+                        rgb
+                    }
+                });
+            }
+        }
+        RgbSplit => {
+            let src = frame.clone();
+            let dx = (amt * w * 0.035 * (0.7 + 0.3 * (tf * 7.0).sin())).round() as i32;
+            let dy = (amt * 6.0 * (tf * 5.0).cos()).round() as i32;
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let r = src.px(x - dx, y as i32 - dy)[0];
+                    let g = src.px(x, y as i32)[1];
+                    let b = src.px(x + dx, y as i32 + dy)[2];
+                    let i = (x * 4) as usize;
+                    row[i] = r;
+                    row[i + 1] = g;
+                    row[i + 2] = b;
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        Vhs => {
+            let bar_y = ((t * 0.35) % 1.3 - 0.15) as f32 * h; // faixa de tracking descendo
+            let step = (t * 24.0).floor() as i64;
+            let src = frame.clone();
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                let yf = y as f32;
+                let in_bar = (yf - bar_y).abs() < h * 0.045;
+                for x in 0..frame.w as i32 {
+                    let xf = x as f32;
+                    let mut sx = xf + (yf * 0.04 + tf * 9.0).sin() * amt * 3.0;
+                    if in_bar {
+                        sx += (hash01(y as i64, step, 1) - 0.5) * amt * w * 0.25;
+                    }
+                    let shift = (amt * 4.0).round() as i32;
+                    let r = src.px(sx.round() as i32 - shift, y as i32)[0] as f32;
+                    let g = src.px(sx.round() as i32, y as i32)[1] as f32;
+                    let b = src.px(sx.round() as i32 + shift, y as i32)[2] as f32;
+                    let l = lum(r, g, b);
+                    let desat = amt * 0.35;
+                    let mut rgb = [
+                        mix(r, l, desat),
+                        mix(g, l, desat),
+                        mix(b, l, desat),
+                    ];
+                    if y % 3 == 0 {
+                        for v in &mut rgb {
+                            *v *= 1.0 - amt * 0.35;
+                        }
+                    }
+                    let noise = (hash01(x as i64, y as i64, step) - 0.5) * amt * 70.0;
+                    if in_bar {
+                        for v in &mut rgb {
+                            *v = *v * 0.5 + 90.0 + noise;
+                        }
+                    } else {
+                        for v in &mut rgb {
+                            *v += noise * 0.5;
+                        }
+                    }
+                    let i = (x * 4) as usize;
+                    row[i] = clamp255(rgb[0]);
+                    row[i + 1] = clamp255(rgb[1]);
+                    row[i + 2] = clamp255(rgb[2]);
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        Datamosh => {
+            let step = (t * 6.0).floor() as i64;
+            let block = 18.0 + amt * 30.0;
+            remap(frame, |x, y| {
+                let bx = (x / block).floor() as i64;
+                let by = (y / block).floor() as i64;
+                let r = hash01(bx, by, step);
+                if r < amt * 0.8 {
+                    let ox = (hash01(bx, by, step + 100) - 0.5) * amt * w * 0.22;
+                    let oy = (hash01(bx, by, step + 200) - 0.5) * amt * h * 0.10;
+                    // borrão horizontal: amostra puxando pra esquerda do bloco
+                    (x + ox - (x % block) * amt * 0.7, y + oy)
+                } else {
+                    (x, y)
+                }
+            });
+            color(frame, |_x, _y, rgb| {
+                let levels = mix(24.0, 6.0, amt);
+                rgb.map(|v| (v / 255.0 * levels).round() / levels * 255.0)
+            });
+        }
+        Pixelate => {
+            let block = (2.0 + amt * amt * 42.0).max(2.0);
+            remap(frame, |x, y| {
+                (
+                    (x / block).floor() * block + block / 2.0,
+                    (y / block).floor() * block + block / 2.0,
+                )
+            });
+        }
+        Wave => {
+            remap(frame, |x, y| {
+                (
+                    x + (y * 0.035 + tf * 4.2).sin() * amt * 34.0,
+                    y + (x * 0.022 + tf * 3.1).cos() * amt * 14.0,
+                )
+            });
+        }
+        Shake => {
+            let step = (t * 24.0).floor() as i64;
+            let dx = (hash01(step, 1, 1) - 0.5) * 2.0 * amt * 38.0;
+            let dy = (hash01(step, 2, 1) - 0.5) * 2.0 * amt * 26.0;
+            let zoom = 1.0 + amt * 0.10;
+            remap(frame, |x, y| {
+                (
+                    w / 2.0 + (x - w / 2.0) / zoom + dx,
+                    h / 2.0 + (y - h / 2.0) / zoom + dy,
+                )
+            });
+        }
+        ZoomPulse => {
+            let beat = 0.5 + 0.5 * (tf * std::f32::consts::TAU * 2.0).sin();
+            let scale = 1.0 + amt * 0.38 * beat;
+            remap(frame, |x, y| {
+                (
+                    w / 2.0 + (x - w / 2.0) / scale,
+                    h / 2.0 + (y - h / 2.0) / scale,
+                )
+            });
+        }
+        Mirror => {
+            let src = frame.clone();
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let orig = src.px(x, y as i32);
+                    let mir = src.px(frame.w as i32 - 1 - x, y as i32);
+                    let i = (x * 4) as usize;
+                    for c in 0..3 {
+                        row[i + c] = clamp255(mix(orig[c] as f32, mir[c] as f32, amt));
+                    }
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        Kaleidoscope => {
+            let sectors = mix(4.0, 12.0, amt).round().max(3.0);
+            remap(frame, |x, y| {
+                let dx = x - w / 2.0;
+                let dy = y - h / 2.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                let mut ang = dy.atan2(dx) + tf * 0.15 * amt;
+                let sector = std::f32::consts::TAU / sectors;
+                ang = ang.rem_euclid(sector);
+                if ang > sector / 2.0 {
+                    ang = sector - ang;
+                }
+                (w / 2.0 + r * ang.cos(), h / 2.0 + r * ang.sin())
+            });
+        }
+        Fisheye => {
+            remap(frame, |x, y| {
+                let nx = (x - w / 2.0) / (w / 2.0);
+                let ny = (y - h / 2.0) / (h / 2.0);
+                let r2 = nx * nx + ny * ny;
+                let f = 1.0 - amt * 0.42 * (1.0 - r2.min(1.0));
+                (w / 2.0 + (x - w / 2.0) * f, h / 2.0 + (y - h / 2.0) * f)
+            });
+        }
+        Melt => {
+            let step = (t * 3.0).floor() as i64;
+            remap(frame, |x, y| {
+                let col = (x / 7.0).floor() as i64;
+                let drip = hash01(col, step, 5) * amt * h * 0.30;
+                let wave = ((x * 0.05) + tf * 1.7).sin() * amt * 10.0;
+                (x, y - drip * (y / h) - wave * (y / h))
+            });
+        }
+        Slitscan => {
+            remap(frame, |x, y| {
+                let off = (x * 0.012 + tf * 2.4).sin() * amt * h * 0.16
+                    + (x * 0.045 - tf * 3.7).sin() * amt * h * 0.05;
+                (x, y + off)
+            });
+        }
+        Rotate => {
+            let ang = (tf * 1.4).sin() * amt * 0.38;
+            let (s, c) = ang.sin_cos();
+            let zoom = 1.0 + amt * 0.18;
+            remap(frame, |x, y| {
+                let dx = (x - w / 2.0) / zoom;
+                let dy = (y - h / 2.0) / zoom;
+                (w / 2.0 + dx * c - dy * s, h / 2.0 + dx * s + dy * c)
+            });
+        }
+        Interlace => {
+            let shift = amt * 26.0;
+            remap(frame, |x, y| {
+                if (y as i32) % 2 == 0 {
+                    (x + shift, y)
+                } else {
+                    (x - shift, y)
+                }
+            });
+            color(frame, |_x, y, rgb| {
+                let f = if (y as i32) % 2 == 0 { 1.0 } else { 1.0 - amt * 0.4 };
+                rgb.map(|v| v * f)
+            });
+        }
+        Negative => color(frame, |_x, _y, rgb| rgb.map(|v| mix(v, 255.0 - v, amt))),
+        Posterize => color(frame, |_x, _y, rgb| {
+            let levels = mix(32.0, 3.0, amt).max(2.0);
+            rgb.map(|v| mix(v, (v / 255.0 * levels).round() / levels * 255.0, amt.max(0.35)))
+        }),
+        Threshold => {
+            let thr = 128.0 + (tf * 2.0).sin() * amt * 30.0;
+            color(frame, |_x, _y, rgb| {
+                let v = if lum(rgb[0], rgb[1], rgb[2]) > thr { 255.0 } else { 0.0 };
+                rgb.map(|c| mix(c, v, amt))
+            });
+        }
+        HueRotate => {
+            let ang = (amt * 360.0 + tf * 70.0 * amt).to_radians();
+            hue_shift(frame, ang);
+        }
+        Neon => color(frame, |_x, _y, rgb| {
+            let l = lum(rgb[0], rgb[1], rgb[2]);
+            rgb.map(|v| {
+                let sat = l + (v - l) * (1.0 + amt * 1.6);
+                let curve = ((sat / 255.0).clamp(0.0, 1.0)).powf(1.0 - amt * 0.35) * 255.0;
+                mix(v, curve, amt)
+            })
+        }),
+        Solarize => color(frame, |_x, _y, rgb| {
+            let thr = mix(200.0, 70.0, amt);
+            rgb.map(|v| if v > thr { mix(v, 255.0 - v, amt) } else { v })
+        }),
+        DuotonePurple => color(frame, |_x, _y, rgb| {
+            let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+            // preto -> roxo -> magenta -> branco
+            let duo = if l < 0.5 {
+                let k = l * 2.0;
+                [mix(8.0, 128.0, k), mix(0.0, 20.0, k), mix(24.0, 220.0, k)]
+            } else {
+                let k = (l - 0.5) * 2.0;
+                [mix(128.0, 255.0, k), mix(20.0, 240.0, k), mix(220.0, 255.0, k)]
+            };
+            [
+                mix(rgb[0], duo[0], amt),
+                mix(rgb[1], duo[1], amt),
+                mix(rgb[2], duo[2], amt),
+            ]
+        }),
+        Sepia => color(frame, |_x, _y, rgb| {
+            let s = [
+                rgb[0] * 0.393 + rgb[1] * 0.769 + rgb[2] * 0.189,
+                rgb[0] * 0.349 + rgb[1] * 0.686 + rgb[2] * 0.168,
+                rgb[0] * 0.272 + rgb[1] * 0.534 + rgb[2] * 0.131,
+            ];
+            [
+                mix(rgb[0], s[0], amt),
+                mix(rgb[1], s[1], amt),
+                mix(rgb[2], s[2], amt),
+            ]
+        }),
+        EdgeNeon => {
+            let src = frame.clone();
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let l = |xx: i32, yy: i32| {
+                        let p = src.px(xx, yy);
+                        lum(p[0] as f32, p[1] as f32, p[2] as f32)
+                    };
+                    let gx = l(x + 1, y as i32) - l(x - 1, y as i32);
+                    let gy = l(x, y as i32 + 1) - l(x, y as i32 - 1);
+                    let edge = ((gx * gx + gy * gy).sqrt() * (0.6 + amt * 1.8)).min(255.0);
+                    let orig = src.px(x, y as i32);
+                    let hue = (tf * 40.0 + x as f32 * 0.15) % 360.0;
+                    let neon = hsl(hue, 1.0, 0.6);
+                    let i = (x * 4) as usize;
+                    for c in 0..3 {
+                        let base = orig[c] as f32 * (1.0 - amt * 0.78);
+                        row[i + c] = clamp255(base + neon[c] * edge * amt);
+                    }
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        Grain => {
+            let step = (t * 24.0).floor() as i64;
+            color(frame, |x, y, rgb| {
+                let n = (hash01(x as i64, y as i64, step) - 0.5) * amt * 110.0;
+                rgb.map(|v| v + n)
+            });
+        }
+        Scanlines => color(frame, |x, y, rgb| {
+            let row_f = if (y as i32) % 3 == 2 { 1.0 - amt * 0.55 } else { 1.0 };
+            let col_f = 1.0 - amt * 0.18;
+            let mut out = rgb;
+            out[(x as usize) % 3] *= col_f;
+            out.map(|v| v * row_f)
+        }),
+        Vignette => color(frame, |x, y, rgb| {
+            let nx = (x - w / 2.0) / (w / 2.0);
+            let ny = (y - h / 2.0) / (h / 2.0);
+            let d = (nx * nx + ny * ny) / 2.0;
+            let f = 1.0 - amt * 0.85 * d.powf(1.4);
+            rgb.map(|v| v * f.max(0.0))
+        }),
+        ChromaticRadial => {
+            let src = frame.clone();
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let dx = x as f32 - w / 2.0;
+                    let dy = y as f32 - h / 2.0;
+                    let k = amt * 0.07;
+                    let r = src.px((x as f32 + dx * k) as i32, (y as f32 + dy * k) as i32)[0];
+                    let g = src.px(x, y as i32)[1];
+                    let b = src.px((x as f32 - dx * k) as i32, (y as f32 - dy * k) as i32)[2];
+                    let i = (x * 4) as usize;
+                    row[i] = r; row[i + 1] = g; row[i + 2] = b; row[i + 3] = 255;
+                }
+            });
+        }
+        VhsJitter => {
+            let step = (t * 24.0).floor() as i64;
+            let dy = (hash01(step, 11, 1) - 0.5) * amt * 22.0;
+            let roll = if hash01(step, 12, 1) < amt * 0.25 { amt * h * 0.2 } else { 0.0 };
+            remap(frame, |x, y| {
+                let wobble = (y * 0.08 + tf * 22.0).sin() * amt * 5.0;
+                (x + wobble, y + dy + roll)
+            });
+            // ruído de head-switching na parte de baixo da fita
+            color(frame, |x, y, rgb| {
+                if y > h * (1.0 - 0.06 * amt) {
+                    let n = hash01(x as i64, y as i64, step) * 255.0;
+                    [n, n, n]
+                } else {
+                    rgb
+                }
+            });
+        }
+        Databending => {
+            let step = (t * 4.0).floor() as i64;
+            color(frame, |x, y, rgb| {
+                let bx = (x / 36.0).floor() as i64;
+                let by = (y / 36.0).floor() as i64;
+                let r = hash01(bx, by, step);
+                if r < amt * 0.6 {
+                    match (r * 10.0) as i32 % 3 {
+                        0 => [rgb[1], rgb[2], rgb[0]],
+                        1 => [255.0 - rgb[0], rgb[1], 255.0 - rgb[2]],
+                        _ => [rgb[2], rgb[0], rgb[1]],
+                    }
+                } else {
+                    rgb
+                }
+            });
+        }
+        PixelSort => {
+            let thr = mix(215.0, 55.0, amt) + (tf * 1.7).sin() * 25.0;
+            let width = frame.w as usize;
+            frame.data.par_chunks_mut(width * 4).for_each(|row| {
+                let mut x = 0usize;
+                while x < width {
+                    let lum_at = |xx: usize| {
+                        let i = xx * 4;
+                        lum(row[i] as f32, row[i + 1] as f32, row[i + 2] as f32)
+                    };
+                    if lum_at(x) > thr {
+                        let start = x;
+                        while x < width && lum_at(x) > thr {
+                            x += 1;
+                        }
+                        let mut seg: Vec<[u8; 4]> = (start..x)
+                            .map(|xx| {
+                                let i = xx * 4;
+                                [row[i], row[i + 1], row[i + 2], 255]
+                            })
+                            .collect();
+                        seg.sort_by(|a, b| {
+                            lum(b[0] as f32, b[1] as f32, b[2] as f32)
+                                .partial_cmp(&lum(a[0] as f32, a[1] as f32, a[2] as f32))
+                                .unwrap()
+                        });
+                        for (j, px) in seg.iter().enumerate() {
+                            let i = (start + j) * 4;
+                            row[i..i + 4].copy_from_slice(px);
+                        }
+                    } else {
+                        x += 1;
+                    }
+                }
+            });
+        }
+        Ripple => {
+            remap(frame, |x, y| {
+                let dx = x - w / 2.0;
+                let dy = y - h / 2.0;
+                let r = (dx * dx + dy * dy).sqrt().max(1.0);
+                let off = (r * 0.055 - tf * 6.0).sin() * amt * 16.0;
+                (x + dx / r * off, y + dy / r * off)
+            });
+        }
+        Twirl => {
+            remap(frame, |x, y| {
+                let dx = x - w / 2.0;
+                let dy = y - h / 2.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                let max_r = (w.min(h)) * 0.55;
+                let fall = (1.0 - r / max_r).clamp(0.0, 1.0);
+                let ang = fall * fall * amt * 2.6 + tf * 0.1 * amt;
+                let (s, c) = ang.sin_cos();
+                (w / 2.0 + dx * c - dy * s, h / 2.0 + dx * s + dy * c)
+            });
+        }
+        Warp => {
+            remap(frame, |x, y| {
+                (
+                    x + (y * 0.021 + tf * 1.9).sin() * amt * 30.0
+                        + ((x + y) * 0.011 - tf * 1.3).sin() * amt * 18.0,
+                    y + (x * 0.017 - tf * 1.6).cos() * amt * 24.0
+                        + ((x - y) * 0.009 + tf).sin() * amt * 14.0,
+                )
+            });
+        }
+        Bulge | Pinch => {
+            let sign = if kind == Bulge { -1.0 } else { 1.0 };
+            remap(frame, |x, y| {
+                let dx = x - w / 2.0;
+                let dy = y - h / 2.0;
+                let r2 = (dx * dx + dy * dy) / ((w / 2.0) * (w / 2.0));
+                let f = 1.0 + sign * amt * 0.55 * (-r2 * 2.2).exp();
+                (w / 2.0 + dx * f, h / 2.0 + dy * f)
+            });
+        }
+        Fragment => {
+            let step = (t * 3.0).floor() as i64;
+            let block = 26.0 + amt * 54.0;
+            remap(frame, |x, y| {
+                let bx = (x / block).floor() as i64;
+                let by = (y / block).floor() as i64;
+                let ox = (hash01(bx, by, step) - 0.5) * amt * block * 1.6;
+                let oy = (hash01(bx, by, step + 50) - 0.5) * amt * block * 1.2;
+                (x + ox, y + oy)
+            });
+        }
+        Shatter => {
+            let step = (t * 2.0).floor() as i64;
+            let cell = 34.0 + amt * 60.0;
+            remap(frame, |x, y| {
+                let bx = (x / cell).floor() as i64;
+                let by = (y / cell).floor() as i64;
+                let ox = (hash01(bx, by, step) - 0.5) * amt * 26.0;
+                let oy = (hash01(bx, by, step + 9) - 0.5) * amt * 26.0;
+                (x + ox, y + oy)
+            });
+            color(frame, |x, y, rgb| {
+                let ex = (x % cell).min(cell - x % cell);
+                let ey = (y % cell).min(cell - y % cell);
+                if ex < 1.6 || ey < 1.6 {
+                    rgb.map(|v| v * (1.0 - amt * 0.75))
+                } else {
+                    rgb
+                }
+            });
+        }
+        Stretch => {
+            remap(frame, |x, y| {
+                let band = (-((y - h / 2.0) / (h * 0.24)).powi(2)).exp();
+                let f = 1.0 - amt * 0.62 * band;
+                (w / 2.0 + (x - w / 2.0) * f, y)
+            });
+        }
+        PerspectiveGlitch => {
+            let step = (t * 5.0).floor() as i64;
+            let dir = if hash01(step, 1, 6) < 0.5 { 1.0 } else { -1.0 };
+            remap(frame, |x, y| {
+                (x + (y / h - 0.5) * amt * w * 0.4 * dir, y)
+            });
+        }
+        Displacement => {
+            let step = (t * 8.0).floor() as i64;
+            remap(frame, |x, y| {
+                let bx = (x / 22.0).floor() as i64;
+                let by = (y / 22.0).floor() as i64;
+                (
+                    x + (hash01(bx, by, step) - 0.5) * amt * 74.0,
+                    y + (hash01(bx, by, step + 31) - 0.5) * amt * 54.0,
+                )
+            });
+        }
+        Tear => {
+            let tear_y = h * (0.5 + 0.35 * (tf * 0.9).sin());
+            remap(frame, |x, y| {
+                if y < tear_y {
+                    (x - amt * w * 0.09, y)
+                } else {
+                    (x + amt * w * 0.09, y)
+                }
+            });
+        }
+        SignalCorruption => {
+            let step = (t * 18.0).floor() as i64;
+            remap(frame, |x, y| {
+                let row = y as i64;
+                if hash01(row, step, 4) < amt * 0.4 {
+                    (x + (hash01(row, step, 5) - 0.5) * amt * w * 0.3, y)
+                } else {
+                    (x, y)
+                }
+            });
+            color(frame, |x, y, rgb| {
+                let n = hash01(x as i64, y as i64, step);
+                if n > 1.0 - amt * 0.06 {
+                    [255.0, 46.0, 166.0]
+                } else if n < amt * 0.04 {
+                    [34.0, 211.0, 238.0]
+                } else {
+                    rgb
+                }
+            });
+        }
+        Holographic => {
+            let src = frame.clone();
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let orig = src.px(x, y as i32);
+                    let ghost = src.px(x, y as i32 + (amt * 14.0) as i32);
+                    let flicker = 0.85 + 0.15 * (tf * 31.0).sin();
+                    let scan = if y % 3 == 0 { 1.0 - amt * 0.45 } else { 1.0 };
+                    let i = (x * 4) as usize;
+                    row[i] = clamp255((orig[0] as f32 * (1.0 - amt * 0.55) + ghost[0] as f32 * amt * 0.2) * scan * flicker);
+                    row[i + 1] = clamp255((orig[1] as f32 + ghost[1] as f32 * amt * 0.35) * scan * flicker);
+                    row[i + 2] = clamp255((orig[2] as f32 + 60.0 * amt + ghost[2] as f32 * amt * 0.35) * scan * flicker);
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        CompressionArtifacts => {
+            apply_one(frame, Pixelate, amt * 0.30, t, state);
+            let step = (t * 10.0).floor() as i64;
+            color(frame, |x, y, rgb| {
+                let levels = mix(20.0, 5.0, amt);
+                let bx = (x / 16.0).floor() as i64;
+                let by = (y / 16.0).floor() as i64;
+                let mosquito = (hash01(bx, by, step) - 0.5) * amt * 36.0;
+                rgb.map(|v| (v / 255.0 * levels).round() / levels * 255.0 + mosquito)
+            });
+        }
+        GlitchBars => {
+            let step = (t * 9.0).floor() as i64;
+            color(frame, |_x, y, rgb| {
+                let band = (y / 30.0).floor() as i64;
+                let r = hash01(band, step, 21);
+                if r < amt * 0.35 {
+                    let palette = [[255.0, 46.0, 166.0], [34.0, 211.0, 238.0], [163.0, 230.0, 53.0], [250.0, 204.0, 21.0]];
+                    let c = palette[(r * 40.0) as usize % 4];
+                    [mix(rgb[0], c[0], amt * 0.75), mix(rgb[1], c[1], amt * 0.75), mix(rgb[2], c[2], amt * 0.75)]
+                } else {
+                    rgb
+                }
+            });
+        }
+        ShuffleLines => {
+            let group = 36.0f32;
+            let step = (t * 6.0).floor() as i64;
+            remap(frame, |x, y| {
+                let g = (y / group).floor();
+                let shift = (hash01(g as i64, step, 8) * group * amt).floor();
+                let within = (y - g * group + shift).rem_euclid(group);
+                (x, g * group + within)
+            });
+        }
+        Acid => {
+            apply_one(frame, Wave, amt * 0.55, t, state);
+            hue_shift(frame, (amt * 240.0 + tf * 90.0 * amt).to_radians());
+            apply_one(frame, Posterize, amt * 0.6, t, state);
+            apply_one(frame, Neon, amt * 0.7, t, state);
+        }
+        HueByLine => {
+            // matriz de matiz pré-calculada por linha
+            let mats: Vec<[[f32; 3]; 3]> = (0..frame.h)
+                .map(|y| hue_matrix((y as f32 * amt * 1.6 + tf * 80.0 * amt).to_radians()))
+                .collect();
+            color(frame, |_x, y, rgb| {
+                let m = &mats[(y as usize).min(mats.len() - 1)];
+                [
+                    rgb[0] * m[0][0] + rgb[1] * m[0][1] + rgb[2] * m[0][2],
+                    rgb[0] * m[1][0] + rgb[1] * m[1][1] + rgb[2] * m[1][2],
+                    rgb[0] * m[2][0] + rgb[1] * m[2][1] + rgb[2] * m[2][2],
+                ]
+            });
+        }
+        ChannelSwap => color(frame, |_x, _y, rgb| {
+            [
+                mix(rgb[0], rgb[2], amt),
+                mix(rgb[1], rgb[0], amt),
+                mix(rgb[2], rgb[1], amt),
+            ]
+        }),
+        // ------------------------------------------------ só vídeo
+        Echo => {
+            if let Some(prev) = &state.prev {
+                if prev.w == frame.w && prev.h == frame.h {
+                    let k = amt * 0.78;
+                    frame.data.par_chunks_mut(4).zip(prev.data.par_chunks(4)).for_each(|(p, q)| {
+                        for c in 0..3 {
+                            p[c] = clamp255(mix(p[c] as f32, q[c] as f32, k));
+                        }
+                    });
+                }
+            }
+        }
+        GhostBlend => {
+            if let Some(prev) = &state.prev {
+                if prev.w == frame.w && prev.h == frame.h {
+                    let src = prev.clone();
+                    let off = (amt * 18.0) as i32;
+                    frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                        for x in 0..frame.w as i32 {
+                            let g = src.px(x + off, y as i32);
+                            let i = (x * 4) as usize;
+                            for c in 0..3 {
+                                row[i + c] = clamp255(mix(row[i + c] as f32, g[c] as f32, amt * 0.5));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        FeedbackZoom => {
+            if let Some(prev) = &state.prev {
+                if prev.w == frame.w && prev.h == frame.h {
+                    let src = prev.clone();
+                    let scale = 1.0 + amt * 0.055;
+                    let k = amt * 0.82;
+                    frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                        for x in 0..frame.w as i32 {
+                            let sx = w / 2.0 + (x as f32 - w / 2.0) / scale;
+                            let sy = h / 2.0 + (y as f32 - h / 2.0) / scale;
+                            let g = src.px(sx as i32, sy as i32);
+                            let i = (x * 4) as usize;
+                            for c in 0..3 {
+                                row[i + c] = clamp255(mix(row[i + c] as f32, g[c] as f32, k));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        Stutter => {
+            let period = (2.0 + amt * 11.0).round() as u64;
+            if state.count % period == 0 || state.held.is_none() {
+                state.held = Some(frame.clone());
+            } else if let Some(held) = &state.held {
+                if held.w == frame.w && held.h == frame.h {
+                    frame.data.copy_from_slice(&held.data);
+                }
+            }
+        }
+        TemporalSlitscan => {
+            if !state.history.is_empty() {
+                let hist: Vec<Frame> = state.history.iter().cloned().collect();
+                let n = hist.len();
+                frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                    for x in 0..frame.w as i32 {
+                        let idx = ((x as f32 / w) * n as f32) as usize;
+                        let src = &hist[idx.min(n - 1)];
+                        if src.w != frame.w || src.h != frame.h {
+                            continue;
+                        }
+                        let p = src.px(x, y as i32);
+                        let i = (x * 4) as usize;
+                        for c in 0..3 {
+                            row[i + c] = clamp255(mix(row[i + c] as f32, p[c] as f32, amt));
+                        }
+                    }
+                });
+            }
+        }
+        Strobe => {
+            let freq = 2.0 + amt * 11.0;
+            let on = (tf * freq).fract() < 0.5;
+            let f = if on { 1.0 + amt * 0.9 } else { 1.0 - amt * 0.55 };
+            color(frame, |_x, _y, rgb| rgb.map(|v| v * f));
+        }
+        Flicker => {
+            let step = (t * 24.0).floor() as i64;
+            let f = 1.0 + (hash01(step, 7, 7) - 0.5) * amt * 0.85;
+            color(frame, |_x, _y, rgb| rgb.map(|v| v * f));
+        }
+        RollingShutter => {
+            remap(frame, |x, y| {
+                let skew = (y / h) * amt * w * 0.14 * (tf * 2.6).sin();
+                let wob = (y * 0.05 + tf * 9.0).sin() * amt * 6.0;
+                (x + skew + wob, y)
+            });
+        }
+        ZoomBlur => {
+            let src = frame.clone();
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let mut acc = [0f32; 3];
+                    let steps = 7;
+                    for s in 0..steps {
+                        let k = 1.0 - (s as f32 / steps as f32) * amt * 0.22;
+                        let sx = w / 2.0 + (x as f32 - w / 2.0) * k;
+                        let sy = h / 2.0 + (y as f32 - h / 2.0) * k;
+                        let p = src.px(sx as i32, sy as i32);
+                        for c in 0..3 {
+                            acc[c] += p[c] as f32 / steps as f32;
+                        }
+                    }
+                    let i = (x * 4) as usize;
+                    row[i] = clamp255(acc[0]);
+                    row[i + 1] = clamp255(acc[1]);
+                    row[i + 2] = clamp255(acc[2]);
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        MotionBlur => {
+            let src = frame.clone();
+            let len = (amt * 34.0).max(1.0);
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let mut acc = [0f32; 3];
+                    let steps = 8;
+                    for s in 0..steps {
+                        let p = src.px(x - (len * s as f32 / steps as f32) as i32, y as i32);
+                        for c in 0..3 {
+                            acc[c] += p[c] as f32 / steps as f32;
+                        }
+                    }
+                    let i = (x * 4) as usize;
+                    row[i] = clamp255(acc[0]);
+                    row[i + 1] = clamp255(acc[1]);
+                    row[i + 2] = clamp255(acc[2]);
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        // ------------------------------------------------ cor / ajustes
+        Tritone => color(frame, |_x, _y, rgb| {
+            let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+            let g = gradient(&[[10.0, 0.0, 40.0], [139.0, 92.0, 246.0], [34.0, 211.0, 238.0], [255.0, 255.0, 255.0]], l);
+            [mix(rgb[0], g[0], amt), mix(rgb[1], g[1], amt), mix(rgb[2], g[2], amt)]
+        }),
+        GradientMap => color(frame, |_x, _y, rgb| {
+            let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+            let g = gradient(&[[18.0, 0.0, 47.0], [123.0, 47.0, 247.0], [255.0, 46.0, 166.0], [255.0, 233.0, 94.0]], l);
+            [mix(rgb[0], g[0], amt), mix(rgb[1], g[1], amt), mix(rgb[2], g[2], amt)]
+        }),
+        Sobel => {
+            let src = frame.clone();
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let l = |xx: i32, yy: i32| {
+                        let p = src.px(xx, yy);
+                        lum(p[0] as f32, p[1] as f32, p[2] as f32)
+                    };
+                    let gx = -l(x - 1, y as i32 - 1) - 2.0 * l(x - 1, y as i32) - l(x - 1, y as i32 + 1)
+                        + l(x + 1, y as i32 - 1) + 2.0 * l(x + 1, y as i32) + l(x + 1, y as i32 + 1);
+                    let gy = -l(x - 1, y as i32 - 1) - 2.0 * l(x, y as i32 - 1) - l(x + 1, y as i32 - 1)
+                        + l(x - 1, y as i32 + 1) + 2.0 * l(x, y as i32 + 1) + l(x + 1, y as i32 + 1);
+                    let edge = ((gx * gx + gy * gy).sqrt() * (0.4 + amt)).min(255.0);
+                    let i = (x * 4) as usize;
+                    for c in 0..3 {
+                        row[i + c] = clamp255(mix(row[i + c] as f32, edge, amt));
+                    }
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        Emboss => {
+            let src = frame.clone();
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let l = |xx: i32, yy: i32| {
+                        let p = src.px(xx, yy);
+                        lum(p[0] as f32, p[1] as f32, p[2] as f32)
+                    };
+                    let v = 128.0 - 2.0 * l(x - 1, y as i32 - 1) - l(x, y as i32 - 1) - l(x - 1, y as i32)
+                        + l(x + 1, y as i32) + l(x, y as i32 + 1) + 2.0 * l(x + 1, y as i32 + 1);
+                    let i = (x * 4) as usize;
+                    for c in 0..3 {
+                        row[i + c] = clamp255(mix(row[i + c] as f32, v, amt));
+                    }
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        ExposureFx => {
+            let gain = 2.0f32.powf((amt - 0.5) * 4.0);
+            color(frame, |_x, _y, rgb| rgb.map(|v| v * gain));
+        }
+        LevelsFx => color(frame, |_x, _y, rgb| {
+            let black = amt * 90.0;
+            let white = 255.0 - amt * 60.0;
+            rgb.map(|v| (v - black) / (white - black) * 255.0)
+        }),
+        CurvesFx => color(frame, |_x, _y, rgb| {
+            rgb.map(|v| {
+                let x = v / 255.0;
+                let s = x * x * (3.0 - 2.0 * x);
+                mix(v, s * 255.0, amt)
+            })
+        }),
+        ColorBalanceFx => color(frame, |_x, _y, rgb| {
+            let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+            let shadow = (1.0 - l).powi(2) * amt;
+            let high = l.powi(2) * amt;
+            [
+                rgb[0] + shadow * 46.0 - high * 18.0,
+                rgb[1] - shadow * 14.0 + high * 30.0,
+                rgb[2] + shadow * 84.0 + high * 44.0,
+            ]
+        }),
+        RecolorFx => {
+            let hue = (tf * 36.0 * amt + 280.0) % 360.0;
+            color(frame, |_x, _y, rgb| {
+                let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+                let c = hsl(hue, 0.88, l.clamp(0.03, 0.97));
+                [
+                    mix(rgb[0], c[0] * 255.0, amt),
+                    mix(rgb[1], c[1] * 255.0, amt),
+                    mix(rgb[2], c[2] * 255.0, amt),
+                ]
+            });
+        }
+        TemperatureFx => {
+            let temp = (amt - 0.5) * 2.0;
+            color(frame, |_x, _y, rgb| {
+                [rgb[0] * (1.0 + temp * 0.32), rgb[1], rgb[2] * (1.0 - temp * 0.32)]
+            });
+        }
+        VibranceFx => color(frame, |_x, _y, rgb| {
+            let l = lum(rgb[0], rgb[1], rgb[2]);
+            let maxc = rgb.iter().cloned().fold(0.0f32, f32::max);
+            let minc = rgb.iter().cloned().fold(255.0f32, f32::min);
+            let f = 1.0 + amt * 1.5 * (1.0 - (maxc - minc) / 255.0);
+            rgb.map(|v| l + (v - l) * f)
+        }),
+        BlackWhiteFx => color(frame, |_x, _y, rgb| {
+            let v = rgb[0] * 0.4 + rgb[1] * 0.45 + rgb[2] * 0.15;
+            rgb.map(|c| mix(c, v, amt))
+        }),
+        DesaturateFx => color(frame, |_x, _y, rgb| {
+            let v = lum(rgb[0], rgb[1], rgb[2]);
+            rgb.map(|c| mix(c, v, amt))
+        }),
+        PhotoFilterFx => color(frame, |_x, _y, rgb| {
+            [
+                mix(rgb[0], rgb[0] * 1.14 + 14.0, amt),
+                mix(rgb[1], rgb[1] * 0.96, amt),
+                mix(rgb[2], rgb[2] * 0.74, amt),
+            ]
+        }),
+        ChannelMixerFx => color(frame, |_x, _y, rgb| {
+            let m = [
+                [mix(1.0, 0.2, amt), mix(0.0, 0.7, amt), mix(0.0, 0.3, amt)],
+                [mix(0.0, 0.5, amt), mix(1.0, 0.4, amt), mix(0.0, 0.2, amt)],
+                [mix(0.0, 0.8, amt), mix(0.0, 0.2, amt), mix(1.0, 0.5, amt)],
+            ];
+            [
+                rgb[0] * m[0][0] + rgb[1] * m[0][1] + rgb[2] * m[0][2],
+                rgb[0] * m[1][0] + rgb[1] * m[1][1] + rgb[2] * m[1][2],
+                rgb[0] * m[2][0] + rgb[1] * m[2][1] + rgb[2] * m[2][2],
+            ]
+        }),
+        SelectiveColorFx => color(frame, |_x, _y, rgb| {
+            let redness = ((rgb[0] - rgb[1].max(rgb[2])) / 255.0).clamp(0.0, 1.0);
+            let l = lum(rgb[0], rgb[1], rgb[2]);
+            let f = 1.0 + amt * 1.6 * redness;
+            rgb.map(|v| l + (v - l) * f)
+        }),
+        ShadowsHighlightsFx => color(frame, |_x, _y, rgb| {
+            let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+            let lift = amt * 78.0 * (1.0 - l).powi(2) - amt * 46.0 * l.powi(3);
+            rgb.map(|v| v + lift)
+        }),
+        HdrFx => {
+            let blurred = blurred_copy(frame, 2);
+            frame.data.par_chunks_mut(4).zip(blurred.data.par_chunks(4)).for_each(|(p, q)| {
+                for c in 0..3 {
+                    let detail = p[c] as f32 - q[c] as f32;
+                    let x = p[c] as f32 / 255.0;
+                    let curve = x.powf(1.0 - amt * 0.35) * 255.0;
+                    p[c] = clamp255(mix(p[c] as f32, curve + detail * amt * 1.4, amt));
+                }
+            });
+        }
+        EqualizeFx => {
+            let mut hist = [0u64; 256];
+            for px in frame.data.chunks(4) {
+                hist[lum(px[0] as f32, px[1] as f32, px[2] as f32) as usize] += 1;
+            }
+            let total = (frame.w * frame.h) as f64;
+            let mut cdf = [0f32; 256];
+            let mut acc = 0u64;
+            for i in 0..256 {
+                acc += hist[i];
+                cdf[i] = (acc as f64 / total * 255.0) as f32;
+            }
+            color(frame, |_x, _y, rgb| {
+                let l = lum(rgb[0], rgb[1], rgb[2]).max(1.0);
+                let target = cdf[(l as usize).min(255)];
+                let ratio = mix(1.0, target / l, amt);
+                rgb.map(|v| v * ratio)
+            });
+        }
+        QuantizeFx => color(frame, |_x, _y, rgb| {
+            let levels = mix(14.0, 2.0, amt).max(2.0);
+            rgb.map(|v| (v / 255.0 * (levels - 1.0)).round() / (levels - 1.0) * 255.0)
+        }),
+        GameBoyPalette => color(frame, |_x, _y, rgb| {
+            let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+            let palette = [[15.0, 56.0, 15.0], [48.0, 98.0, 48.0], [139.0, 172.0, 15.0], [155.0, 188.0, 15.0]];
+            let idx = ((l * 4.0) as usize).min(3);
+            let c = palette[idx];
+            [mix(rgb[0], c[0], amt), mix(rgb[1], c[1], amt), mix(rgb[2], c[2], amt)]
+        }),
+        CgaPalette => {
+            const PALETTE: [[f32; 3]; 16] = [
+                [0.0, 0.0, 0.0], [0.0, 0.0, 170.0], [0.0, 170.0, 0.0], [0.0, 170.0, 170.0],
+                [170.0, 0.0, 0.0], [170.0, 0.0, 170.0], [170.0, 85.0, 0.0], [170.0, 170.0, 170.0],
+                [85.0, 85.0, 85.0], [85.0, 85.0, 255.0], [85.0, 255.0, 85.0], [85.0, 255.0, 255.0],
+                [255.0, 85.0, 85.0], [255.0, 85.0, 255.0], [255.0, 255.0, 85.0], [255.0, 255.0, 255.0],
+            ];
+            color(frame, |_x, _y, rgb| {
+                let mut best = PALETTE[0];
+                let mut best_d = f32::MAX;
+                for c in PALETTE {
+                    let d = (rgb[0] - c[0]).powi(2) + (rgb[1] - c[1]).powi(2) + (rgb[2] - c[2]).powi(2);
+                    if d < best_d {
+                        best_d = d;
+                        best = c;
+                    }
+                }
+                [mix(rgb[0], best[0], amt), mix(rgb[1], best[1], amt), mix(rgb[2], best[2], amt)]
+            });
+        }
+        DitherBayer => {
+            const BAYER: [[f32; 4]; 4] = [
+                [0.0, 8.0, 2.0, 10.0],
+                [12.0, 4.0, 14.0, 6.0],
+                [3.0, 11.0, 1.0, 9.0],
+                [15.0, 7.0, 13.0, 5.0],
+            ];
+            color(frame, |x, y, rgb| {
+                let b = (BAYER[(y as usize) % 4][(x as usize) % 4] / 16.0 - 0.5) * amt * 110.0;
+                let levels = mix(10.0, 3.0, amt).max(2.0);
+                rgb.map(|v| ((v + b) / 255.0 * (levels - 1.0)).round() / (levels - 1.0) * 255.0)
+            });
+        }
+        DitherFloyd => {
+            // Floyd–Steinberg 1-bit (serial, mas rápido em release)
+            let (fw, fh) = (frame.w as usize, frame.h as usize);
+            let mut buf: Vec<f32> = frame
+                .data
+                .chunks(4)
+                .map(|p| lum(p[0] as f32, p[1] as f32, p[2] as f32))
+                .collect();
+            for y in 0..fh {
+                for x in 0..fw {
+                    let i = y * fw + x;
+                    let old = buf[i];
+                    let new = if old > 128.0 { 255.0 } else { 0.0 };
+                    let err = old - new;
+                    buf[i] = new;
+                    if x + 1 < fw {
+                        buf[i + 1] += err * 7.0 / 16.0;
+                    }
+                    if y + 1 < fh {
+                        if x > 0 {
+                            buf[i + fw - 1] += err * 3.0 / 16.0;
+                        }
+                        buf[i + fw] += err * 5.0 / 16.0;
+                        if x + 1 < fw {
+                            buf[i + fw + 1] += err / 16.0;
+                        }
+                    }
+                }
+            }
+            frame.data.par_chunks_mut(4).zip(buf.par_iter()).for_each(|(p, v)| {
+                for c in 0..3 {
+                    p[c] = clamp255(mix(p[c] as f32, *v, amt));
+                }
+            });
+        }
+        Halftone => {
+            let src = frame.clone();
+            let cell = 5.0 + amt * 11.0;
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                for x in 0..frame.w as i32 {
+                    let cx = ((x as f32 / cell).floor() + 0.5) * cell;
+                    let cy = ((y as f32 / cell).floor() + 0.5) * cell;
+                    let center = src.px(cx as i32, cy as i32);
+                    let darkness = 1.0 - lum(center[0] as f32, center[1] as f32, center[2] as f32) / 255.0;
+                    let dist = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                    let radius = darkness.sqrt() * cell * 0.52;
+                    let i = (x * 4) as usize;
+                    let orig = src.px(x, y as i32);
+                    let target = if dist < radius { [12.0, 12.0, 18.0] } else { [245.0, 242.0, 235.0] };
+                    for c in 0..3 {
+                        row[i + c] = clamp255(mix(orig[c] as f32, target[c], amt));
+                    }
+                    row[i + 3] = 255;
+                }
+            });
+        }
+        Ascii => {
+            let src = frame.clone();
+            let cell_w = (7.0 + amt * 7.0).round();
+            let cell_h = cell_w * 1.55;
+            let mut canvas = Frame::new(frame.w, frame.h);
+            for p in canvas.data.chunks_mut(4) {
+                p[0] = 4; p[1] = 10; p[2] = 6; p[3] = 255;
+            }
+            let chars: Vec<char> = " .:-=+*#%@".chars().collect();
+            let mut cy = 0.0f32;
+            while cy < h {
+                let mut cx = 0.0f32;
+                while cx < w {
+                    let p = src.px((cx + cell_w / 2.0) as i32, (cy + cell_h / 2.0) as i32);
+                    let l = lum(p[0] as f32, p[1] as f32, p[2] as f32) / 255.0;
+                    let ch = chars[((l * (chars.len() - 1) as f32) as usize).min(chars.len() - 1)];
+                    if ch != ' ' {
+                        let scale = (cell_w / 5.0).max(1.0);
+                        font::draw_char(&mut canvas.data, frame.w, frame.h, ch, cx, cy, scale, [74, 255, 140]);
+                    }
+                    cx += cell_w;
+                }
+                cy += cell_h;
+            }
+            frame.data.par_chunks_mut(4).zip(canvas.data.par_chunks(4)).for_each(|(p, q)| {
+                for c in 0..3 {
+                    p[c] = clamp255(mix(p[c] as f32, q[c] as f32, amt));
+                }
+            });
+        }
+        ChannelRed | ChannelGreen | ChannelBlue => {
+            let keep = match kind {
+                ChannelRed => 0,
+                ChannelGreen => 1,
+                _ => 2,
+            };
+            color(frame, |_x, _y, rgb| {
+                let mut out = rgb;
+                for c in 0..3 {
+                    if c != keep {
+                        out[c] *= 1.0 - amt;
+                    }
+                }
+                out
+            });
+        }
+        ChromaKey => color(frame, |_x, y, rgb| {
+            let greenness = ((rgb[1] - rgb[0].max(rgb[2])) / 90.0).clamp(0.0, 1.0);
+            let k = greenness * amt;
+            let bg = gradient(&[[24.0, 0.0, 64.0], [139.0, 92.0, 246.0], [255.0, 46.0, 166.0]], y / h);
+            [mix(rgb[0], bg[0], k), mix(rgb[1], bg[1], k), mix(rgb[2], bg[2], k)]
+        }),
+        BlurFx => {
+            let passes = (amt * 7.0).round() as usize;
+            for _ in 0..passes.max(1) {
+                blur_pass(frame);
+            }
+        }
+        SharpenFx => {
+            let blurred = blurred_copy(frame, 1);
+            frame.data.par_chunks_mut(4).zip(blurred.data.par_chunks(4)).for_each(|(p, q)| {
+                for c in 0..3 {
+                    p[c] = clamp255(p[c] as f32 + (p[c] as f32 - q[c] as f32) * amt * 2.2);
+                }
+            });
+        }
+        // ------------------------------------------------ textura grunge
+        FilmGrain => {
+            let step = (t * 24.0).floor() as i64;
+            color(frame, |x, y, rgb| {
+                let n = (hash01(x as i64, y as i64, step) - 0.5) * amt * 64.0;
+                let scratch = if hash01(x as i64, 0, step / 12) > 0.997 { amt * 70.0 } else { 0.0 };
+                rgb.map(|v| v + n + scratch)
+            });
+        }
+        Crt => {
+            remap(frame, |x, y| {
+                let nx = (x - w / 2.0) / (w / 2.0);
+                let ny = (y - h / 2.0) / (h / 2.0);
+                let r2 = nx * nx + ny * ny;
+                let f = 1.0 + amt * 0.055 * r2;
+                (w / 2.0 + (x - w / 2.0) * f, h / 2.0 + (y - h / 2.0) * f)
+            });
+            let bar_y = ((t * 0.22) % 1.25 - 0.12) as f32 * h;
+            color(frame, |x, y, rgb| {
+                let scan = if (y as i32) % 3 == 2 { 1.0 - amt * 0.5 } else { 1.0 };
+                let grille = 1.0 - amt * 0.22;
+                let mut out = rgb;
+                out[(x as usize) % 3] *= grille;
+                let bar = if (y - bar_y).abs() < h * 0.05 { 1.0 + amt * 0.25 } else { 1.0 };
+                out.map(|v| v * scan * bar)
+            });
+            apply_one(frame, Vignette, amt * 0.7, t, state);
+        }
+        TvStatic => {
+            let step = (t * 30.0).floor() as i64;
+            color(frame, |x, y, rgb| {
+                let n = hash01(x as i64, y as i64, step) * 255.0;
+                rgb.map(|v| mix(v, n, amt * 0.9))
+            });
+        }
+        DustScratches => {
+            let step = (t * 8.0).floor() as i64;
+            color(frame, |x, y, rgb| {
+                let mut out = rgb;
+                // poeira: pontinhos claros/escuros
+                let d = hash01((x / 3.0) as i64, (y / 3.0) as i64, step);
+                if d > 1.0 - amt * 0.012 {
+                    out = [245.0, 240.0, 225.0];
+                } else if d < amt * 0.010 {
+                    out = [15.0, 12.0, 10.0];
+                }
+                // arranhões verticais
+                if hash01(x as i64, 99, step / 6) > 1.0 - amt * 0.004 {
+                    out = out.map(|v| v + amt * 90.0);
+                }
+                out
+            });
+        }
+        Concrete => color(frame, |x, y, rgb| {
+            let blotch = hash01((x / 46.0) as i64, (y / 46.0) as i64, 3);
+            let grain = hash01(x as i64, y as i64, 4);
+            let tex = 0.55 + blotch * 0.5 + grain * 0.22;
+            let l = lum(rgb[0], rgb[1], rgb[2]);
+            rgb.map(|v| mix(v, l * tex, amt * 0.8))
+        }),
+        DirtyPaper => color(frame, |x, y, rgb| {
+            let blotch = hash01((x / 60.0) as i64, (y / 60.0) as i64, 5);
+            let paper = [238.0, 226.0, 196.0];
+            let l = lum(rgb[0], rgb[1], rgb[2]) / 255.0;
+            let target = [
+                paper[0] * (0.35 + l * 0.75) * (0.85 + blotch * 0.25),
+                paper[1] * (0.35 + l * 0.75) * (0.85 + blotch * 0.25),
+                paper[2] * (0.35 + l * 0.75) * (0.85 + blotch * 0.25),
+            ];
+            [mix(rgb[0], target[0], amt), mix(rgb[1], target[1], amt), mix(rgb[2], target[2], amt)]
+        }),
+        Rust => color(frame, |x, y, rgb| {
+            let n = hash01((x / 30.0) as i64, (y / 30.0) as i64, 6) * 0.65
+                + hash01(x as i64, y as i64, 7) * 0.35;
+            if n > 1.0 - amt * 0.55 {
+                let rust = [mix(96.0, 196.0, n), mix(44.0, 96.0, n), mix(18.0, 40.0, n)];
+                let k = ((n - (1.0 - amt * 0.55)) / (amt * 0.55).max(0.01)).clamp(0.0, 1.0);
+                [mix(rgb[0], rust[0], k), mix(rgb[1], rust[1], k), mix(rgb[2], rust[2], k)]
+            } else {
+                rgb
+            }
+        }),
+        XeroxFx => {
+            apply_one(frame, Threshold, amt, t, state);
+            apply_one(frame, Grain, amt * 0.55, t, state);
+        }
+        PhotocopyFx => color(frame, |x, y, rgb| {
+            let uneven = 0.82 + 0.30 * (x / w) * (1.0 - y / h);
+            let l = lum(rgb[0], rgb[1], rgb[2]) * uneven;
+            let v = ((l - 128.0) * (1.0 + amt * 0.7) + 140.0).clamp(0.0, 255.0);
+            rgb.map(|c| mix(c, v, amt))
+        }),
+        InkBleed => {
+            blur_pass(frame);
+            blur_pass(frame);
+            color(frame, |_x, _y, rgb| {
+                rgb.map(|v| {
+                    let x = v / 255.0;
+                    let s = x * x * (3.0 - 2.0 * x);
+                    mix(v, s * 255.0, amt)
+                })
+            });
+        }
+        DistressedEdges => color(frame, |x, y, rgb| {
+            let edge_d = (x.min(w - x) / w).min(y.min(h - y) / h) * 2.0;
+            let n = hash01((x / 14.0) as i64, (y / 14.0) as i64, 8);
+            let wear = ((amt * 0.34 - edge_d) * 3.0 + (n - 0.5) * amt).clamp(0.0, 1.0);
+            rgb.map(|v| mix(v, 238.0, wear * 0.85))
+        }),
+        VintagePrint => {
+            apply_one(frame, Sepia, amt * 0.75, t, state);
+            color(frame, |_x, _y, rgb| rgb.map(|v| v * (1.0 - amt * 0.22) + amt * 34.0));
+            apply_one(frame, Vignette, amt * 0.65, t, state);
+            apply_one(frame, FilmGrain, amt * 0.5, t, state);
+        }
+        BurnedPaper => color(frame, |x, y, rgb| {
+            let nx = (x - w / 2.0) / (w / 2.0);
+            let ny = (y - h / 2.0) / (h / 2.0);
+            let d = (nx * nx + ny * ny).sqrt();
+            let n = hash01((x / 26.0) as i64, (y / 26.0) as i64, 9) * 0.22;
+            let burn = ((d + n - (1.25 - amt * 0.55)) * 3.2).clamp(0.0, 1.0);
+            let char = [mix(120.0, 8.0, burn), mix(66.0, 5.0, burn), mix(24.0, 4.0, burn)];
+            [mix(rgb[0], char[0], burn), mix(rgb[1], char[1], burn), mix(rgb[2], char[2], burn)]
+        }),
+        GrungeOverlay => color(frame, |x, y, rgb| {
+            let blotch = hash01((x / 52.0) as i64, (y / 52.0) as i64, 10) * 0.7
+                + hash01((x / 13.0) as i64, (y / 13.0) as i64, 11) * 0.3;
+            let f = 1.0 - amt * 0.62 * blotch;
+            rgb.map(|v| v * f)
+        }),
+
+    }
+}
+
+
+fn hue_matrix(ang: f32) -> [[f32; 3]; 3] {
+    let (s, c) = ang.sin_cos();
+    [
+        [0.299 + 0.701 * c + 0.168 * s, 0.587 - 0.587 * c + 0.330 * s, 0.114 - 0.114 * c - 0.5 * s],
+        [0.299 - 0.299 * c - 0.328 * s, 0.587 + 0.413 * c + 0.035 * s, 0.114 - 0.114 * c + 0.292 * s],
+        [0.299 - 0.3 * c + 1.25 * s, 0.587 - 0.588 * c - 1.05 * s, 0.114 + 0.886 * c - 0.203 * s],
+    ]
+}
+
+fn gradient(stops: &[[f32; 3]], l: f32) -> [f32; 3] {
+    let l = l.clamp(0.0, 1.0);
+    let pos = l * (stops.len() - 1) as f32;
+    let i = (pos.floor() as usize).min(stops.len() - 2);
+    let k = pos - i as f32;
+    [
+        mix(stops[i][0], stops[i + 1][0], k),
+        mix(stops[i][1], stops[i + 1][1], k),
+        mix(stops[i][2], stops[i + 1][2], k),
+    ]
+}
+
+/// Um passe de blur 3x3.
+fn blur_pass(frame: &mut Frame) {
+    let src = frame.clone();
+    frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+        for x in 0..frame.w as i32 {
+            let mut acc = [0f32; 3];
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let p = src.px(x + dx, y as i32 + dy);
+                    for c in 0..3 {
+                        acc[c] += p[c] as f32 / 9.0;
+                    }
+                }
+            }
+            let i = (x * 4) as usize;
+            row[i] = clamp255(acc[0]);
+            row[i + 1] = clamp255(acc[1]);
+            row[i + 2] = clamp255(acc[2]);
+            row[i + 3] = 255;
+        }
+    });
+}
+
+fn blurred_copy(frame: &Frame, passes: usize) -> Frame {
+    let mut f = frame.clone();
+    for _ in 0..passes {
+        blur_pass(&mut f);
+    }
+    f
+}
+
+fn hue_shift(frame: &mut Frame, ang: f32) {
+    let m = hue_matrix(ang);
+    color(frame, |_x, _y, rgb| {
+        [
+            rgb[0] * m[0][0] + rgb[1] * m[0][1] + rgb[2] * m[0][2],
+            rgb[0] * m[1][0] + rgb[1] * m[1][1] + rgb[2] * m[1][2],
+            rgb[0] * m[2][0] + rgb[1] * m[2][1] + rgb[2] * m[2][2],
+        ]
+    });
+}
+
+fn hsl(h: f32, s: f32, l: f32) -> [f32; 3] {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (h / 60.0) as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [(r + m), (g + m), (b + m)]
+}
+
+/// Cena sintética pra testar efeito sem importar vídeo (sol synthwave +
+/// grade + barras). Também usada nos testes.
+pub fn demo_frame(w: u32, h: u32, t: f64) -> Frame {
+    let mut frame = Frame::new(w, h);
+    let (wf, hf) = (w as f32, h as f32);
+    let tf = t as f32;
+    frame.data.par_chunks_mut((w * 4) as usize).enumerate().for_each(|(y, row)| {
+        let yf = y as f32;
+        for x in 0..w {
+            let xf = x as f32;
+            let (mut r, mut g, mut b);
+            if yf < hf * 0.62 {
+                // céu roxo -> rosa
+                let k = yf / (hf * 0.62);
+                r = mix(24.0, 255.0, k * k);
+                g = mix(6.0, 70.0, k);
+                b = mix(64.0, 170.0, k);
+                // sol com listras
+                let dx = xf - wf / 2.0;
+                let dy = yf - hf * 0.44;
+                let rad = hf * 0.24;
+                if dx * dx + dy * dy < rad * rad && ((yf + tf * 14.0) % 16.0) > 4.0 {
+                    r = 255.0;
+                    g = mix(210.0, 90.0, (dy / rad + 1.0) / 2.0);
+                    b = 60.0;
+                }
+                // estrelas
+                if hash01(x as i64, y as i64, 42) > 0.9985 {
+                    r = 255.0;
+                    g = 255.0;
+                    b = 255.0;
+                }
+            } else {
+                // chão em grade neon
+                let k = (yf - hf * 0.62) / (hf * 0.38);
+                r = mix(10.0, 40.0, k);
+                g = mix(0.0, 8.0, k);
+                b = mix(30.0, 80.0, k);
+                let persp = 1.0 / (k + 0.08);
+                let gx = ((xf - wf / 2.0) * persp * 0.02).rem_euclid(1.0);
+                let gy = (persp * 2.2 + tf * 1.6).rem_euclid(1.0);
+                if gx < 0.06 || gy < 0.10 {
+                    r = 255.0;
+                    g = 46.0;
+                    b = 166.0;
+                }
+            }
+            let i = (x * 4) as usize;
+            row[i] = clamp255(r);
+            row[i + 1] = clamp255(g);
+            row[i + 2] = clamp255(b);
+            row[i + 3] = 255;
+        }
+    });
+    font::draw_text(
+        &mut frame.data,
+        w,
+        h,
+        "CYBERGRUNGE",
+        hf * 0.10,
+        hf * 0.11,
+    );
+    frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::EffectKind;
+
+    #[test]
+    fn transform_scales_and_moves_media() {
+        // frame todo branco: escala 50% -> cantos pretos, centro branco
+        let mut f = Frame::new(100, 100);
+        for px in f.data.chunks_mut(4) {
+            px[0] = 255;
+            px[1] = 255;
+            px[2] = 255;
+            px[3] = 255;
+        }
+        let mut g = f.clone();
+        apply_transform(&mut g, 0.5, 0.0, 0.0);
+        assert_eq!(g.px(2, 2)[0], 0, "canto fora da mídia fica preto");
+        assert_eq!(g.px(50, 50)[0], 255, "centro continua branco");
+        // deslocar +25% em x: esquerda preta, direita branca
+        let mut h = f.clone();
+        apply_transform(&mut h, 0.5, 0.25, 0.0);
+        assert_eq!(h.px(10, 50)[0], 0);
+        assert_eq!(h.px(90, 50)[0], 255);
+        // identidade não mexe
+        let mut i = f.clone();
+        apply_transform(&mut i, 1.0, 0.0, 0.0);
+        assert_eq!(i.data, f.data);
+    }
+
+    #[test]
+    fn every_effect_runs_and_changes_pixels() {
+        for kind in EffectKind::all() {
+            // chroma key precisa de verde pra chavear
+            let base = if *kind == EffectKind::ChromaKey {
+                let mut f = demo_frame(160, 90, 0.7);
+                for px in f.data.chunks_mut(4) {
+                    px[0] = 30;
+                    px[1] = 220;
+                    px[2] = 40;
+                }
+                f
+            } else {
+                demo_frame(160, 90, 0.7)
+            };
+            let mut f = base.clone();
+            let mut state = FxState::default();
+            apply_one(&mut f, *kind, 0.85, 0.7, &mut state);
+            // segundo frame (efeitos temporais precisam do anterior)
+            let mut base2 = demo_frame(160, 90, 1.2);
+            if *kind == EffectKind::ChromaKey {
+                for px in base2.data.chunks_mut(4) {
+                    px[0] = 30;
+                    px[1] = 220;
+                    px[2] = 40;
+                }
+            }
+            let mut f2 = base2.clone();
+            // alimenta o estado como o pipeline real faz
+            let mut warm = base.clone();
+            apply_effects(&mut warm, &[EffectInstance::new(*kind, 85.0)], 0.7, &mut state);
+            apply_one(&mut f2, *kind, 0.85, 1.2, &mut state);
+            let changed2 = f2.data.iter().zip(&base2.data).filter(|(a, b)| a != b).count();
+            let changed = f.data.iter().zip(&base.data).filter(|(a, b)| a != b).count();
+            assert!(changed > 120 || changed2 > 120, "{kind:?} mudou só {changed}/{changed2} bytes");
+            assert_eq!(f.data.len(), base.data.len(), "{kind:?}");
+
+        }
+    }
+
+    #[test]
+    fn effects_are_deterministic() {
+        let mut a = demo_frame(120, 68, 1.3);
+        let mut b = demo_frame(120, 68, 1.3);
+        let fx = vec![
+            EffectInstance::new(EffectKind::Vhs, 80.0),
+            EffectInstance::new(EffectKind::Glitch, 70.0),
+        ];
+        apply_effects(&mut a, &fx, 1.3, &mut FxState::default());
+        apply_effects(&mut b, &fx, 1.3, &mut FxState::default());
+        assert_eq!(a.data, b.data);
+    }
+}

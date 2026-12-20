@@ -1,0 +1,5 @@
+/target/
+/installer/*.exe
+*.zip
+test-media/
+dist/

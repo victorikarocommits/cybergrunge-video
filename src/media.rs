@@ -1,0 +1,638 @@
+//! Ponte com o FFmpeg: probe, prévia em streaming, áudio da prévia,
+//! miniaturas e download do FFmpeg quando ele não existe na máquina.
+
+use crate::effects::Frame;
+use crate::model::{AudioVisual, Clip, FitMode, MediaKind, IMAGE_EXTS};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
+use std::time::{Duration, Instant};
+
+pub fn hide_console(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let _ = cmd;
+}
+
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Procura a ferramenta: pasta do app, pasta bin/, variável de ambiente, PATH.
+pub fn tool_path(name: &str) -> PathBuf {
+    if let Ok(dir) = std::env::current_exe() {
+        if let Some(dir) = dir.parent() {
+            for cand in [dir.join(exe_name(name)), dir.join("bin").join(exe_name(name))] {
+                if cand.exists() {
+                    return cand;
+                }
+            }
+        }
+    }
+    if let Ok(p) = std::env::var(format!("CYBERGRUNGE_{}", name.to_uppercase())) {
+        return PathBuf::from(p);
+    }
+    PathBuf::from(exe_name(name))
+}
+
+pub fn tool_available(name: &str) -> bool {
+    let mut cmd = Command::new(tool_path(name));
+    cmd.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
+    hide_console(&mut cmd);
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaInfo {
+    pub kind: MediaKind,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub has_audio: bool,
+}
+
+pub fn probe(path: &Path) -> Result<MediaInfo, String> {
+    let mut cmd = Command::new(tool_path("ffprobe"));
+    cmd.args(["-v", "error", "-show_streams", "-show_format", "-of", "json"])
+        .arg(path);
+    hide_console(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("ffprobe não rodou: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "não consegui ler {}: {}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe estranho: {e}"))?;
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut has_audio = false;
+    let mut has_video = false;
+    let mut codec = String::new();
+    let mut nb_frames: u64 = 0;
+    let mut stream_duration = 0.0f64;
+    if let Some(streams) = v["streams"].as_array() {
+        for st in streams {
+            match st["codec_type"].as_str() {
+                Some("video") => {
+                    // capa de álbum em MP3 etc. não é vídeo
+                    if st["disposition"]["attached_pic"].as_i64() == Some(1) {
+                        continue;
+                    }
+                    if !has_video {
+                        has_video = true;
+                        width = st["width"].as_u64().unwrap_or(0) as u32;
+                        height = st["height"].as_u64().unwrap_or(0) as u32;
+                        codec = st["codec_name"].as_str().unwrap_or("").to_string();
+                        nb_frames = st["nb_frames"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
+                        if let Some(d) = st["duration"].as_str().and_then(|d| d.parse().ok()) {
+                            stream_duration = d;
+                        }
+                    }
+                }
+                Some("audio") => has_audio = true,
+                _ => {}
+            }
+        }
+    }
+    let mut duration = v["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    if duration <= 0.0 {
+        duration = stream_duration;
+    }
+
+    let kind = if ext == "gif" || codec == "gif" {
+        MediaKind::Gif
+    } else if has_audio && !has_video {
+        MediaKind::Audio
+    } else if has_video
+        && (IMAGE_EXTS.contains(&ext.as_str()) || nb_frames == 1 || duration <= 0.05)
+    {
+        MediaKind::Image
+    } else if has_video {
+        MediaKind::Video
+    } else {
+        return Err(format!(
+            "{} não tem vídeo, imagem nem áudio que o FFmpeg entenda",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+    };
+
+    match kind {
+        MediaKind::Audio => Ok(MediaInfo {
+            kind,
+            duration: if duration > 0.0 { duration } else { 5.0 },
+            width: 1280,
+            height: 720,
+            has_audio: true,
+        }),
+        MediaKind::Image => Ok(MediaInfo { kind, duration: 0.0, width, height, has_audio: false }),
+        MediaKind::Gif => Ok(MediaInfo {
+            kind,
+            duration: if duration > 0.05 { duration } else { 3.0 },
+            width,
+            height,
+            has_audio: false,
+        }),
+        MediaKind::Video => {
+            if width == 0 || duration <= 0.0 {
+                return Err("esse arquivo não parece ter vídeo".into());
+            }
+            Ok(MediaInfo { kind, duration, width, height, has_audio })
+        }
+    }
+}
+
+/// Como decodificar frames de um clipe (prévia, miniatura e exportação
+/// usam o mesmo caminho — o que você vê é o que exporta).
+pub struct DecodeSpec<'a> {
+    pub clip: &'a Clip,
+    pub source_start: f64,
+    pub source_len: Option<f64>,
+    pub w: u32,
+    pub h: u32,
+    pub fps_src: f64,
+    pub frames: Option<u64>,
+    pub reverse: bool,
+}
+
+fn fit_chain(clip: &Clip, w: u32, h: u32) -> String {
+    let mut pre: Vec<String> = Vec::new();
+    match clip.rotation {
+        90 => pre.push("transpose=1".into()),
+        180 => pre.push("hflip,vflip".into()),
+        270 => pre.push("transpose=2".into()),
+        _ => {}
+    }
+    if clip.flip_h {
+        pre.push("hflip".into());
+    }
+    if clip.flip_v {
+        pre.push("vflip".into());
+    }
+    let pre = if pre.is_empty() { String::new() } else { format!("{},", pre.join(",")) };
+    let zoom = if clip.crop_zoom > 1.01 {
+        format!(",crop=iw/{:.3}:ih/{:.3},scale={w}:{h}", clip.crop_zoom, clip.crop_zoom)
+    } else {
+        String::new()
+    };
+    match clip.fit {
+        FitMode::Fill => format!(
+            "{pre}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}{zoom}"
+        ),
+        FitMode::Fit => format!(
+            "{pre}scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black{zoom}"
+        ),
+        FitMode::BlurBg => format!(
+            "split[a][b];[a]{pre}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},gblur=sigma=24[bg];[b]{pre}scale={w}:{h}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2{zoom}"
+        ),
+    }
+}
+
+pub fn decode_command(spec: &DecodeSpec) -> Command {
+    let clip = spec.clip;
+    let (w, h) = (spec.w, spec.h);
+    let fps = spec.fps_src.max(0.1);
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args(["-v", "error"]);
+
+    // entrada por tipo de mídia
+    match clip.kind {
+        MediaKind::Image => {
+            cmd.args(["-loop", "1", "-framerate", &format!("{fps:.4}"), "-i"]).arg(&clip.path);
+            if let Some(len) = spec.source_len {
+                cmd.args(["-t", &format!("{len:.3}")]);
+            }
+        }
+        MediaKind::Gif => {
+            cmd.args(["-stream_loop", "-1", "-i"]).arg(&clip.path);
+            cmd.args(["-ss", &format!("{:.3}", spec.source_start)]);
+            if let Some(len) = spec.source_len {
+                cmd.args(["-t", &format!("{len:.3}")]);
+            }
+        }
+        MediaKind::Video | MediaKind::Audio => {
+            cmd.args(["-ss", &format!("{:.3}", spec.source_start)]);
+            if let Some(len) = spec.source_len {
+                cmd.args(["-t", &format!("{len:.3}")]);
+            }
+            cmd.arg("-i").arg(&clip.path);
+        }
+    }
+
+    // filtro que vira frame RGBA no tamanho do canvas
+    let reverse = if spec.reverse { ",reverse" } else { "" };
+    if clip.kind == MediaKind::Audio {
+        let visual = match clip.audio_visual {
+            AudioVisual::Wave => format!(
+                "showwaves=s={w}x{h}:mode=cline:rate={fps:.4}:colors=magenta|cyan"
+            ),
+            AudioVisual::Spectrum => format!(
+                "showspectrum=s={w}x{h}:mode=separate:color=channel:slide=scroll:scale=cbrt:gain=3,fps={fps:.4}"
+            ),
+            AudioVisual::Bars => format!(
+                "showfreqs=s={w}x{h}:mode=bar:ascale=log:fscale=log:colors=magenta|cyan,fps={fps:.4}"
+            ),
+        };
+        let zoom = if clip.crop_zoom > 1.01 {
+            format!(",crop=iw/{:.3}:ih/{:.3},scale={w}:{h}", clip.crop_zoom, clip.crop_zoom)
+        } else {
+            String::new()
+        };
+        let fc = format!("[0:a]{visual}{reverse}{zoom},format=rgba[v]");
+        cmd.args(["-filter_complex", &fc, "-map", "[v]"]);
+    } else {
+        let chain = fit_chain(clip, w, h);
+        if chain.contains(';') {
+            // BlurBg usa filter_complex
+            let fc = format!("[0:v]{chain}{reverse},fps={fps:.4},format=rgba[v]");
+            cmd.args(["-filter_complex", &fc, "-map", "[v]"]);
+        } else {
+            let vf = format!("{chain}{reverse},fps={fps:.4}");
+            cmd.args(["-vf", &vf, "-an"]);
+        }
+    }
+    if let Some(frames) = spec.frames {
+        cmd.args(["-frames:v", &frames.to_string()]);
+    }
+    cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    hide_console(&mut cmd);
+    cmd
+}
+
+/// Miniatura 192x108 do clipe (RGBA cru).
+pub fn thumbnail(clip: &Clip) -> Option<Frame> {
+    let at = match clip.kind {
+        MediaKind::Image => 0.0,
+        MediaKind::Audio => (clip.in_sec + 1.0).min(clip.out_sec),
+        _ => clip.in_sec + (clip.out_sec - clip.in_sec).min(2.0) / 2.0,
+    };
+    let spec = DecodeSpec {
+        clip,
+        source_start: at,
+        source_len: None,
+        w: 192,
+        h: 108,
+        fps_src: 30.0,
+        frames: Some(1),
+        reverse: false,
+    };
+    let out = decode_command(&spec).output().ok()?;
+    if out.stdout.len() == 192 * 108 * 4 {
+        Some(Frame { w: 192, h: 108, data: out.stdout })
+    } else {
+        None
+    }
+}
+
+/// Extrai o frame atual pra um PNG (congelar frame).
+pub fn extract_frame_png(clip: &Clip, source_t: f64, w: u32, h: u32, out: &Path) -> Result<(), String> {
+    let spec = DecodeSpec {
+        clip,
+        source_start: source_t,
+        source_len: None,
+        w,
+        h,
+        fps_src: 30.0,
+        frames: Some(1),
+        reverse: false,
+    };
+    let output = decode_command(&spec)
+        .output()
+        .map_err(|e| format!("ffmpeg não rodou: {e}"))?;
+    if output.stdout.len() != (w * h * 4) as usize {
+        return Err("não consegui extrair o frame".into());
+    }
+    // BMP 32-bit simples (sem precisar de encoder de PNG)
+    let mut bmp: Vec<u8> = Vec::with_capacity(54 + output.stdout.len());
+    let file_size = 54 + output.stdout.len() as u32;
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(w as i32).to_le_bytes());
+    bmp.extend_from_slice(&(-(h as i32)).to_le_bytes()); // top-down
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&32u16.to_le_bytes());
+    bmp.extend_from_slice(&[0; 24]);
+    for px in output.stdout.chunks(4) {
+        bmp.extend_from_slice(&[px[2], px[1], px[0], 255]);
+    }
+    std::fs::write(out, bmp).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- prévia
+
+pub enum PreviewCmd {
+    Start {
+        clip: Clip,
+        source_start: f64,
+        local_start: f64,
+        timeline_start: f64,
+        w: u32,
+        h: u32,
+        playing: bool,
+    },
+    Stop,
+}
+
+pub struct PreviewFrame {
+    pub clip_id: u64,
+    pub timeline_t: f64,
+    pub local_t: f64,
+    pub frame: Frame,
+}
+
+pub struct Preview {
+    pub cmd_tx: Sender<PreviewCmd>,
+    pub frame_rx: Receiver<PreviewFrame>,
+}
+
+pub fn spawn_preview() -> Preview {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<PreviewCmd>();
+    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<PreviewFrame>(3);
+    std::thread::spawn(move || preview_thread(cmd_rx, frame_tx));
+    Preview { cmd_tx, frame_rx }
+}
+
+fn preview_thread(cmd_rx: Receiver<PreviewCmd>, frame_tx: SyncSender<PreviewFrame>) {
+    let mut pending: Option<PreviewCmd> = None;
+    loop {
+        let cmd = match pending.take() {
+            Some(c) => c,
+            None => match cmd_rx.recv() {
+                Ok(c) => c,
+                Err(_) => return,
+            },
+        };
+        if let PreviewCmd::Start { clip, source_start, local_start, timeline_start, w, h, playing } = cmd {
+            pending = run_preview_stream(
+                &cmd_rx, &frame_tx, &clip, source_start, local_start, timeline_start, w, h, playing,
+            );
+        }
+    }
+}
+
+/// Roda um stream de prévia. Retorna o próximo comando se foi interrompido.
+#[allow(clippy::too_many_arguments)]
+fn run_preview_stream(
+    cmd_rx: &Receiver<PreviewCmd>,
+    frame_tx: &SyncSender<PreviewFrame>,
+    clip: &Clip,
+    source_start: f64,
+    local_start: f64,
+    timeline_start: f64,
+    w: u32,
+    h: u32,
+    playing: bool,
+) -> Option<PreviewCmd> {
+    let remaining_source = (clip.out_sec - source_start).max(0.05);
+    let spec = DecodeSpec {
+        clip,
+        source_start,
+        // imagem/GIF podem tocar além do "fim" (loop/estática); vídeo/áudio param no corte
+        source_len: match clip.kind {
+            MediaKind::Video | MediaKind::Audio => Some(remaining_source),
+            MediaKind::Image | MediaKind::Gif => None,
+        },
+        w,
+        h,
+        fps_src: 30.0 / clip.speed.max(0.05),
+        frames: if playing { None } else { Some(1) },
+        reverse: false,
+    };
+    let mut child = decode_command(&spec).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let frame_bytes = (w * h * 4) as usize;
+    let started = Instant::now();
+    let mut i: u64 = 0;
+    let result = loop {
+        let mut buf = vec![0u8; frame_bytes];
+        if stdout.read_exact(&mut buf).is_err() {
+            break None;
+        }
+        if playing {
+            let deadline = started + Duration::from_secs_f64(i as f64 / 30.0);
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                match cmd_rx.recv_timeout((deadline - now).min(Duration::from_millis(10))) {
+                    Ok(c) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Some(c);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => {
+                        let _ = child.kill();
+                        return None;
+                    }
+                }
+            }
+        }
+        let local_t = local_start + i as f64 / 30.0;
+        let mut msg = PreviewFrame {
+            clip_id: clip.id,
+            timeline_t: timeline_start + local_t,
+            local_t,
+            frame: Frame { w, h, data: buf },
+        };
+        loop {
+            match frame_tx.try_send(msg) {
+                Ok(()) => break,
+                Err(TrySendError::Full(m)) => {
+                    msg = m;
+                    match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+                        Ok(c) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Some(c);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(_) => {
+                            let _ = child.kill();
+                            return None;
+                        }
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    let _ = child.kill();
+                    return None;
+                }
+            }
+        }
+        i += 1;
+        if !playing {
+            break None;
+        }
+        if let Ok(c) = cmd_rx.try_recv() {
+            break Some(c);
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+// ---------------------------------------------------------------- áudio prévia
+
+pub struct AudioPreview {
+    child: Option<Child>,
+}
+
+impl AudioPreview {
+    pub fn new() -> Self {
+        Self { child: None }
+    }
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    pub fn play(&mut self, path: &Path, source_start: f64, source_len: f64, speed: f64, volume: f32) {
+        self.stop();
+        if volume <= 0.01 {
+            return;
+        }
+        let mut filters = atempo_chain(speed);
+        filters.push(format!("volume={volume:.2}"));
+        let mut cmd = Command::new(tool_path("ffplay"));
+        cmd.args([
+            "-v", "error", "-nodisp", "-autoexit",
+            "-ss", &format!("{source_start:.3}"),
+            "-t", &format!("{source_len:.3}"),
+            "-af", &filters.join(","),
+        ])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+        hide_console(&mut cmd);
+        self.child = cmd.spawn().ok();
+    }
+}
+
+pub fn atempo_chain(speed: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut s = speed;
+    while s > 2.0 {
+        out.push("atempo=2.0".to_string());
+        s /= 2.0;
+    }
+    while s < 0.5 {
+        out.push("atempo=0.5".to_string());
+        s /= 0.5;
+    }
+    if (s - 1.0).abs() > 0.001 {
+        out.push(format!("atempo={s:.4}"));
+    }
+    out
+}
+
+// ---------------------------------------------------------------- setup FFmpeg
+
+pub enum SetupMsg {
+    Status(String),
+    Done(Result<(), String>),
+}
+
+/// Baixa o FFmpeg oficial pra pasta do app (1 clique, primeira vez só).
+pub fn spawn_ffmpeg_setup(tx: Sender<SetupMsg>) {
+    std::thread::spawn(move || {
+        let result = download_ffmpeg(&tx);
+        let _ = tx.send(SetupMsg::Done(result));
+    });
+}
+
+fn download_ffmpeg(tx: &Sender<SetupMsg>) -> Result<(), String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .ok_or("não achei a pasta do app")?;
+    let (url, archive) = if cfg!(windows) {
+        (
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            "ffmpeg-download.zip",
+        )
+    } else {
+        (
+            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
+            "ffmpeg-download.tar.xz",
+        )
+    };
+    let tmp = std::env::temp_dir().join("cybergrunge-video-setup");
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let archive_path = tmp.join(archive);
+    let _ = tx.send(SetupMsg::Status(
+        "baixando FFmpeg (pode demorar, são ~100 MB)…".into(),
+    ));
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = Command::new(curl);
+    cmd.args(["-L", "--fail", "-o"]).arg(&archive_path).arg(url);
+    hide_console(&mut cmd);
+    let status = cmd.status().map_err(|e| format!("curl não rodou: {e}"))?;
+    if !status.success() {
+        return Err("o download falhou — confere a internet e tenta de novo".into());
+    }
+    let _ = tx.send(SetupMsg::Status("extraindo…".into()));
+    let tar = if cfg!(windows) { "tar.exe" } else { "tar" };
+    let mut cmd = Command::new(tar);
+    cmd.arg("-xf").arg(&archive_path).arg("-C").arg(&tmp);
+    hide_console(&mut cmd);
+    let status = cmd.status().map_err(|e| format!("tar não rodou: {e}"))?;
+    if !status.success() {
+        return Err("não consegui extrair o FFmpeg".into());
+    }
+    let mut found = 0;
+    for name in ["ffmpeg", "ffprobe", "ffplay"] {
+        if let Some(src) = find_file(&tmp, &exe_name(name)) {
+            std::fs::copy(&src, exe_dir.join(exe_name(name)))
+                .map_err(|e| format!("não consegui copiar {name}: {e}"))?;
+            found += 1;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    if found >= 2 {
+        Ok(())
+    } else {
+        Err("download veio sem os executáveis esperados".into())
+    }
+}
+
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(found) = find_file(&p, name) {
+                return Some(found);
+            }
+        } else if p.file_name().map(|n| n == name).unwrap_or(false) {
+            return Some(p);
+        }
+    }
+    None
+}

@@ -1,0 +1,2373 @@
+//! cybergrunge video — editor de vídeo simplificado estilo CapCut/Clipchamp,
+//! cheio de efeito de distorção. Rust + egui, FFmpeg por baixo.
+
+// Sem janela de terminal no Windows (release): o app é só a janela
+// dele, igual ao cybergrunge.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod effects;
+mod font;
+mod media;
+mod model;
+mod render;
+mod update;
+
+use effects::Frame;
+use media::{AudioPreview, Preview, PreviewCmd, SetupMsg};
+use model::{
+    fmt_time, presets, AudioVisual, CanvasFormat, Clip, EffectInstance, EffectKind, FitMode,
+    MediaKind, Project, TextAnim, TextPos, Transition, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
+};
+use render::{ExportFormat, ExportMsg, ExportOpts};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// Paleta do manual de identidade (Purple Cybergrunge): 80%
+// minimalismo, 20% cybergrunge — preto violeta de base, roxo
+// elétrico só em seleção/ação principal/indicador ativo.
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xA8, 0x55, 0xF7); // roxo elétrico
+const ACCENT_LIGHT: egui::Color32 = egui::Color32::from_rgb(0xC0, 0x84, 0xFC); // roxo claro
+const LAVENDER: egui::Color32 = egui::Color32::from_rgb(0xE9, 0xD5, 0xFF); // lavanda
+const TEXT: egui::Color32 = egui::Color32::from_rgb(0xF2, 0xF0, 0xF5); // branco suave
+const MUTED: egui::Color32 = egui::Color32::from_rgb(0xA7, 0xA1, 0xB2); // cinza (texto secundário)
+const BG: egui::Color32 = egui::Color32::from_rgb(0x09, 0x09, 0x0D); // preto violeta
+const PANEL: egui::Color32 = egui::Color32::from_rgb(0x15, 0x14, 0x1B); // carvão
+const PANEL2: egui::Color32 = egui::Color32::from_rgb(0x24, 0x21, 0x2D); // grafite violeta
+const BORDER: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x2A, 0x38);
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragKind {
+    Playhead,
+    Move(usize),
+    TrimL(usize),
+    TrimR(usize),
+}
+
+struct App {
+    project: Project,
+    selected: Option<usize>,
+    playhead: f64,
+    playing: bool,
+    last_tick: Instant,
+    preview: Preview,
+    preview_clip: Option<usize>,
+    raw_frame: Option<(u64, f64, f64, Frame)>, // clip_id, timeline_t, local_t
+    texture: Option<egui::TextureHandle>,
+    last_sig: String,
+    audio: AudioPreview,
+    audio_on: bool,
+    audio_clip: Option<usize>,
+    thumbs: HashMap<u64, egui::TextureHandle>,
+    thumb_tx: Sender<(u64, Frame)>,
+    thumb_rx: Receiver<(u64, Frame)>,
+    status: String,
+    ffmpeg_ok: bool,
+    ffplay_ok: bool,
+    setup_rx: Option<Receiver<SetupMsg>>,
+    setup_status: String,
+    export_open: bool,
+    export_hd: bool,
+    export_fps60: bool,
+    export_quality: usize, // 0 alta 1 normal 2 leve
+    exporting: bool,
+    export_progress: (u64, u64),
+    export_rx: Option<Receiver<ExportMsg>>,
+    export_cancel: Arc<AtomicBool>,
+    last_export: Option<PathBuf>,
+    fx_state: effects::FxState,
+    fx_state_before: effects::FxState,
+    fx_last_t: f64,
+    effect_row_rects: Vec<egui::Rect>,
+    effect_drag: Option<usize>,
+    export_format: ExportFormat,
+    demo_effects: Vec<EffectInstance>,
+    demo_t: f64,
+    demo_playing: bool,
+    undo: Vec<Project>,
+    next_id: u64,
+    zoom: f32,
+    drag: Option<DragKind>,
+    pending_seek: Option<f64>,
+    last_seek_at: Instant,
+    initial_files: Vec<PathBuf>,
+    transform_mode: bool,
+    transform_backup: Option<(f32, f32, f32)>,
+    // (é alça?, ponteiro inicial, escala inicial, x inicial, y inicial, centro)
+    transform_drag: Option<(bool, egui::Pos2, f32, f32, f32, egui::Pos2)>,
+    update_rx: Option<Receiver<Result<u32, String>>>,
+    update_available: Option<u32>,
+    update_dialog: bool,
+    update_manual: bool,
+}
+
+impl App {
+    fn new(initial_files: Vec<PathBuf>) -> Self {
+        let (thumb_tx, thumb_rx) = std::sync::mpsc::channel();
+        // Atualização automática (igual ao cybergrunge): troca um
+        // atualizador pendente e checa a versão no GitHub em thread,
+        // sem travar a abertura.
+        update::swap_pending_updater();
+        let (update_tx, update_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = update_tx.send(update::check_update());
+        });
+        Self {
+            project: Project::default(),
+            selected: None,
+            playhead: 0.0,
+            playing: false,
+            last_tick: Instant::now(),
+            preview: media::spawn_preview(),
+            preview_clip: None,
+            raw_frame: None,
+            texture: None,
+            last_sig: String::new(),
+            audio: AudioPreview::new(),
+            audio_on: true,
+            audio_clip: None,
+            thumbs: HashMap::new(),
+            thumb_tx,
+            thumb_rx,
+            status: "arrasta vídeo, imagem, GIF ou música pra janela — ou clica em + Mídia".into(),
+            ffmpeg_ok: media::tool_available("ffmpeg") && media::tool_available("ffprobe"),
+            ffplay_ok: media::tool_available("ffplay"),
+            setup_rx: None,
+            setup_status: String::new(),
+            export_open: false,
+            export_hd: true,
+            export_fps60: false,
+            export_quality: 1,
+            exporting: false,
+            export_progress: (0, 0),
+            export_rx: None,
+            export_cancel: Arc::new(AtomicBool::new(false)),
+            last_export: None,
+            fx_state: effects::FxState::default(),
+            fx_state_before: effects::FxState::default(),
+            fx_last_t: -1.0,
+            effect_row_rects: Vec::new(),
+            effect_drag: None,
+            export_format: ExportFormat::Mp4,
+            demo_effects: presets()[0]
+                .effects
+                .iter()
+                .map(|(k, i)| EffectInstance::new(*k, *i))
+                .collect(),
+            demo_t: 0.0,
+            demo_playing: true,
+            undo: Vec::new(),
+            next_id: 1,
+            zoom: 60.0,
+            drag: None,
+            pending_seek: None,
+            last_seek_at: Instant::now() - Duration::from_secs(1),
+            initial_files,
+            transform_mode: false,
+            transform_backup: None,
+            transform_drag: None,
+            update_rx: Some(update_rx),
+            update_available: None,
+            update_dialog: false,
+            update_manual: false,
+        }
+    }
+
+    /// Ctrl+T: transformação livre da mídia do clipe selecionado
+    /// (igual ao cybergrunge/Photoshop): alças pra redimensionar,
+    /// arrastar dentro pra mover, Enter confirma, Esc cancela.
+    fn enter_transform(&mut self) {
+        let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+            self.status = "seleciona um clipe na timeline pra transformar (Ctrl+T)".into();
+            return;
+        };
+        self.snapshot();
+        let clip = &self.project.clips[sel];
+        self.transform_backup = Some((clip.transform_scale, clip.transform_x, clip.transform_y));
+        self.transform_mode = true;
+        self.playing = false;
+        self.audio.stop();
+        let start = self.project.clip_start(sel);
+        self.seek(start);
+        self.status =
+            "transformando: arrasta as alças pra redimensionar, dentro pra mover · Enter confirma · Esc cancela"
+                .into();
+    }
+
+    fn confirm_transform(&mut self) {
+        self.transform_mode = false;
+        self.transform_backup = None;
+        self.transform_drag = None;
+        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+            let c = &self.project.clips[sel];
+            self.status = format!(
+                "mídia em {:.0}% · posição {:+.0}%, {:+.0}%",
+                c.transform_scale * 100.0,
+                c.transform_x * 100.0,
+                c.transform_y * 100.0
+            );
+        }
+    }
+
+    fn cancel_transform(&mut self) {
+        if let (Some(sel), Some((scale, x, y))) = (
+            self.selected.filter(|&i| i < self.project.clips.len()),
+            self.transform_backup,
+        ) {
+            let clip = &mut self.project.clips[sel];
+            clip.transform_scale = scale;
+            clip.transform_x = x;
+            clip.transform_y = y;
+        }
+        self.transform_mode = false;
+        self.transform_backup = None;
+        self.transform_drag = None;
+        self.status = "transformação cancelada".into();
+    }
+
+    fn check_updates_manual(&mut self) {
+        if self.update_rx.is_some() {
+            self.status = "já estou verificando atualização...".into();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check_update());
+        });
+        self.update_rx = Some(rx);
+        self.update_manual = true;
+        self.status = "verificando atualização no GitHub...".into();
+    }
+
+    fn poll_update(&mut self) {
+        let Some(rx) = &self.update_rx else { return };
+        match rx.try_recv() {
+            Ok(Ok(remote)) => {
+                self.update_rx = None;
+                if remote > update::APP_VERSION {
+                    self.update_available = Some(remote);
+                    self.update_dialog = true;
+                } else if self.update_manual {
+                    self.status = format!(
+                        "você já está na versão mais nova (v{})",
+                        update::APP_VERSION
+                    );
+                }
+                self.update_manual = false;
+            }
+            Ok(Err(e)) => {
+                self.update_rx = None;
+                if self.update_manual {
+                    self.status = format!("não consegui verificar atualização: {e}");
+                }
+                self.update_manual = false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                self.update_manual = false;
+            }
+        }
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if !self.update_dialog {
+            return;
+        }
+        let Some(remote) = self.update_available else {
+            self.update_dialog = false;
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("⬆ Atualização disponível")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Tem uma versão nova do cybergrunge video: v{} (você está na v{}).",
+                    remote,
+                    update::APP_VERSION
+                ));
+                ui.label(
+                    "Atualizar agora fecha o app, baixa o código novo do GitHub,                      recompila e reabre já atualizado. O .exe antigo fica de backup.",
+                );
+                ui.hyperlink_to("ver no GitHub", update::UPDATE_REPO_URL);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let btn = egui::Button::new(
+                        egui::RichText::new("Atualizar agora").strong().color(egui::Color32::WHITE),
+                    )
+                    .fill(ACCENT);
+                    if ui.add(btn).clicked() {
+                        match update::launch_updater(remote) {
+                            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(e) => self.status = e,
+                        }
+                    }
+                    if ui.button("Depois").clicked() {
+                        self.update_dialog = false;
+                    }
+                });
+            });
+        if !open {
+            self.update_dialog = false;
+        }
+    }
+
+    fn snapshot(&mut self) {
+        self.undo.push(self.project.clone());
+        if self.undo.len() > 30 {
+            self.undo.remove(0);
+        }
+    }
+
+    fn spawn_thumb(&self, clip: &Clip) {
+        let tx = self.thumb_tx.clone();
+        let clip = clip.clone();
+        let id = clip.id;
+        std::thread::spawn(move || {
+            if let Some(frame) = media::thumbnail(&clip) {
+                let _ = tx.send((id, frame));
+            }
+        });
+    }
+
+    fn add_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if !self.ffmpeg_ok {
+            self.status = "sem FFmpeg não dá pra importar — clica em Baixar FFmpeg ali em cima".into();
+            return;
+        }
+        self.snapshot();
+        let first_new = self.project.clips.len();
+        let mut added = 0;
+        for path in paths {
+            match media::probe(&path) {
+                Ok(info) => {
+                    let mut clip = Clip::new(
+                        self.next_id,
+                        path,
+                        info.kind,
+                        info.duration,
+                        info.width,
+                        info.height,
+                        info.has_audio,
+                    );
+                    self.next_id += 1;
+                    if self.project.clips.is_empty() && !self.demo_effects.is_empty() {
+                        clip.effects = self.demo_effects.clone();
+                    }
+                    self.spawn_thumb(&clip);
+                    self.project.clips.push(clip);
+                    added += 1;
+                }
+                Err(e) => self.status = e,
+            }
+        }
+        if added > 0 {
+            self.selected = Some(first_new);
+            let start = self.project.clip_start(first_new);
+            self.seek(start);
+            self.status = format!("{added} clipe(s) na timeline — escolhe um preset ou empilha efeito →");
+        }
+    }
+
+    fn seek(&mut self, t: f64) {
+        self.fx_state.reset();
+        self.fx_state_before.reset();
+        self.fx_last_t = -1.0;
+        let total = self.project.total_duration();
+        self.playhead = t.clamp(0.0, total.max(0.0));
+        self.last_seek_at = Instant::now();
+        self.start_preview();
+        if self.playing {
+            self.start_audio();
+        }
+    }
+
+    fn start_preview(&mut self) {
+        let Some((idx, start, local)) = self.project.clip_at(self.playhead) else {
+            return;
+        };
+        let clip = self.project.clips[idx].clone();
+        let (w, h) = self.project.format.preview_size();
+        self.preview_clip = Some(idx);
+        // reverso: prévia mostra o frame certo parado; tocando, aproxima
+        let source_start = if clip.reverse {
+            (clip.out_sec - local * clip.speed).max(clip.in_sec)
+        } else {
+            clip.in_sec + local * clip.speed
+        };
+        let _ = self.preview.cmd_tx.send(PreviewCmd::Start {
+            clip,
+            source_start,
+            local_start: local,
+            timeline_start: start,
+            w,
+            h,
+            playing: self.playing,
+        });
+    }
+
+    fn start_audio(&mut self) {
+        self.audio.stop();
+        self.audio_clip = None;
+        if !self.audio_on || !self.playing || !self.ffplay_ok {
+            return;
+        }
+        let Some((idx, _start, local)) = self.project.clip_at(self.playhead) else {
+            return;
+        };
+        let clip = &self.project.clips[idx];
+        if !clip.has_audio || clip.reverse {
+            return;
+        }
+        let source_start = clip.in_sec + local * clip.speed;
+        self.audio.play(
+            &clip.path,
+            source_start,
+            clip.out_sec - source_start,
+            clip.speed,
+            clip.volume,
+        );
+        self.audio_clip = Some(idx);
+    }
+
+    fn toggle_play(&mut self) {
+        if self.project.clips.is_empty() {
+            self.demo_playing = !self.demo_playing;
+            return;
+        }
+        if self.playing {
+            self.playing = false;
+            self.audio.stop();
+            self.start_preview(); // congela no frame atual
+        } else {
+            if self.playhead >= self.project.total_duration() - 0.05 {
+                self.playhead = 0.0;
+            }
+            self.playing = true;
+            self.last_tick = Instant::now();
+            self.start_preview();
+            self.start_audio();
+        }
+    }
+
+    fn tick(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f64().min(0.1);
+        self.last_tick = now;
+
+        if self.project.clips.is_empty() {
+            if self.demo_playing {
+                self.demo_t += dt;
+            }
+            ctx.request_repaint_after(Duration::from_millis(33));
+            return;
+        }
+        if let Some(t) = self.pending_seek {
+            if self.last_seek_at.elapsed() > Duration::from_millis(120) {
+                self.pending_seek = None;
+                self.seek(t);
+            }
+        }
+        if self.playing {
+            self.playhead += dt;
+            let total = self.project.total_duration();
+            if self.playhead >= total {
+                self.playhead = total;
+                self.playing = false;
+                self.audio.stop();
+                self.seek(total - 0.04);
+                self.status = "fim — aperta play pra ver de novo".into();
+            } else if let Some((idx, _, _)) = self.project.clip_at(self.playhead) {
+                if self.preview_clip != Some(idx) {
+                    self.start_preview();
+                    self.start_audio();
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn poll_channels(&mut self, ctx: &egui::Context) {
+        // frames da prévia: fica só com o mais recente
+        let mut latest = None;
+        while let Ok(f) = self.preview.frame_rx.try_recv() {
+            latest = Some(f);
+        }
+        if let Some(f) = latest {
+            self.raw_frame = Some((f.clip_id, f.timeline_t, f.local_t, f.frame));
+            self.last_sig.clear();
+        }
+        while let Ok((id, frame)) = self.thumb_rx.try_recv() {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [frame.w as usize, frame.h as usize],
+                &frame.data,
+            );
+            let tex = ctx.load_texture(format!("thumb{id}"), img, egui::TextureOptions::LINEAR);
+            self.thumbs.insert(id, tex);
+        }
+        if let Some(rx) = self.setup_rx.take() {
+            let mut finished = false;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    SetupMsg::Status(s) => self.setup_status = s,
+                    SetupMsg::Done(Ok(())) => {
+                        self.ffmpeg_ok = media::tool_available("ffmpeg")
+                            && media::tool_available("ffprobe");
+                        self.ffplay_ok = media::tool_available("ffplay");
+                        self.setup_status = "FFmpeg pronto! já pode importar mídia".into();
+                        self.status = self.setup_status.clone();
+                        finished = true;
+                    }
+                    SetupMsg::Done(Err(e)) => {
+                        self.setup_status = format!("deu ruim: {e}");
+                        finished = true;
+                    }
+                }
+            }
+            if !finished {
+                self.setup_rx = Some(rx);
+            }
+        }
+        if let Some(rx) = self.export_rx.take() {
+            let mut finished = false;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    ExportMsg::Progress { done, total } => {
+                        self.export_progress = (done, total);
+                    }
+                    ExportMsg::Done(Ok(path)) => {
+                        self.exporting = false;
+                        self.status = format!("exportado: {}", path.display());
+                        self.last_export = Some(path);
+                        finished = true;
+                    }
+                    ExportMsg::Done(Err(e)) => {
+                        self.exporting = false;
+                        self.status = format!("exportação: {e}");
+                        finished = true;
+                    }
+                }
+            }
+            if !finished {
+                self.export_rx = Some(rx);
+            }
+        }
+    }
+
+    /// Atualiza a textura do preview (demo animada ou frame do clipe).
+    fn refresh_texture(&mut self, ctx: &egui::Context) {
+        if self.project.clips.is_empty() {
+            let (w, h) = self.project.format.preview_size();
+            let mut frame = effects::demo_frame(w, h, self.demo_t);
+            effects::apply_effects(&mut frame, &self.demo_effects, self.demo_t, &mut self.fx_state);
+            self.set_texture(ctx, frame);
+            return;
+        }
+        let Some((clip_id, timeline_t, local_t, raw)) = &self.raw_frame else {
+            return;
+        };
+        let Some(clip) = self.project.clips.iter().find(|c| c.id == *clip_id).cloned() else {
+            return;
+        };
+        let sig = format!(
+            "{clip_id}|{timeline_t:.3}|{}",
+            serde_json::to_string(&clip).unwrap_or_default()
+        );
+        if sig == self.last_sig {
+            return;
+        }
+        self.last_sig = sig;
+        // frame novo avança o estado temporal; reprocessar o mesmo frame
+        // (mexeu num slider pausado) parte do estado de antes dele
+        if (*timeline_t - self.fx_last_t).abs() > 0.001 {
+            self.fx_state_before = self.fx_state.clone();
+            self.fx_last_t = *timeline_t;
+        } else {
+            self.fx_state = self.fx_state_before.clone();
+        }
+        let mut frame = raw.clone();
+        effects::process_clip_frame(&mut frame, &clip, *local_t, *timeline_t, &mut self.fx_state);
+        self.set_texture(ctx, frame);
+    }
+
+    fn set_texture(&mut self, ctx: &egui::Context, frame: Frame) {
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [frame.w as usize, frame.h as usize],
+            &frame.data,
+        );
+        match &mut self.texture {
+            Some(tex) if tex.size() == [frame.w as usize, frame.h as usize] => {
+                tex.set(img, egui::TextureOptions::LINEAR);
+            }
+            _ => {
+                self.texture =
+                    Some(ctx.load_texture("preview", img, egui::TextureOptions::LINEAR));
+            }
+        }
+    }
+
+    fn apply_preset(&mut self, idx: usize) {
+        let preset = &presets()[idx];
+        let fx: Vec<EffectInstance> =
+            preset.effects.iter().map(|(k, i)| EffectInstance::new(*k, *i)).collect();
+        if let Some(sel) = self.selected {
+            if sel < self.project.clips.len() {
+                self.snapshot();
+                self.project.clips[sel].effects = fx;
+                self.status = format!("preset {} no clipe {}", preset.name, self.project.clips[sel].name);
+                return;
+            }
+        }
+        self.demo_effects = fx;
+        self.status = format!("preset {} (vai pro primeiro clipe que você importar)", preset.name);
+    }
+
+    fn random_effects(&mut self) {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(42);
+        let mut s = seed | 1;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let all = EffectKind::all();
+        let mut fx = Vec::new();
+        let mut used = Vec::new();
+        for _ in 0..3 {
+            let mut kind = all[(next() % all.len() as u64) as usize];
+            while used.contains(&kind) {
+                kind = all[(next() % all.len() as u64) as usize];
+            }
+            used.push(kind);
+            fx.push(EffectInstance::new(kind, 40.0 + (next() % 55) as f32));
+        }
+        let names: Vec<&str> = fx.iter().map(|e| e.kind.name()).collect();
+        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+            self.snapshot();
+            self.project.clips[sel].effects = fx;
+        } else {
+            self.demo_effects = fx;
+        }
+        self.status = format!("🎲 saiu: {}", names.join(" + "));
+    }
+
+    fn split_at_playhead(&mut self) {
+        self.snapshot();
+        let id = self.next_id;
+        match self.project.split_at(self.playhead, id) {
+            Some(idx) => {
+                self.next_id += 1;
+                self.selected = Some(idx);
+                let clip = self.project.clips[idx].clone();
+                self.spawn_thumb(&clip);
+                self.status = "cortado ✂".into();
+                self.seek(self.playhead);
+            }
+            None => {
+                self.undo.pop();
+                self.status = "chega o playhead mais pro meio do clipe pra cortar".into();
+            }
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+            return;
+        };
+        self.snapshot();
+        let mut clip = self.project.clips[sel].clone();
+        clip.id = self.next_id;
+        self.next_id += 1;
+        self.spawn_thumb(&clip);
+        self.project.clips.insert(sel + 1, clip);
+        self.selected = Some(sel + 1);
+        self.status = "clipe duplicado".into();
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+            return;
+        };
+        self.snapshot();
+        let clip = self.project.clips.remove(sel);
+        self.thumbs.remove(&clip.id);
+        self.selected = if self.project.clips.is_empty() {
+            None
+        } else {
+            Some(sel.min(self.project.clips.len() - 1))
+        };
+        self.playing = false;
+        self.audio.stop();
+        let _ = self.preview.cmd_tx.send(PreviewCmd::Stop);
+        self.raw_frame = None;
+        self.seek(self.playhead.min(self.project.total_duration()));
+        self.status = format!("{} apagado (Ctrl+Z desfaz)", clip.name);
+    }
+
+    fn move_selected(&mut self, dir: i32) {
+        let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+            return;
+        };
+        let other = sel as i32 + dir;
+        if other < 0 || other as usize >= self.project.clips.len() {
+            return;
+        }
+        self.snapshot();
+        self.project.clips.swap(sel, other as usize);
+        self.selected = Some(other as usize);
+        self.seek(self.project.clip_start(other as usize));
+    }
+
+    fn freeze_frame(&mut self) {
+        let Some((idx, _start, local)) = self.project.clip_at(self.playhead) else {
+            self.status = "sem clipe no playhead pra congelar".into();
+            return;
+        };
+        let clip = self.project.clips[idx].clone();
+        let (w, h) = self.project.format.export_size(false);
+        let source_t = if clip.reverse {
+            (clip.out_sec - local * clip.speed).max(clip.in_sec)
+        } else {
+            clip.in_sec + local * clip.speed
+        };
+        let dir = std::env::temp_dir().join("cybergrunge-video-frames");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("frame-{}-{}.bmp", clip.id, (self.playhead * 100.0) as u64));
+        match media::extract_frame_png(&clip, source_t, w, h, &path) {
+            Ok(()) => {
+                self.snapshot();
+                let mut frozen = Clip::new(
+                    self.next_id,
+                    path,
+                    MediaKind::Image,
+                    0.0,
+                    w,
+                    h,
+                    false,
+                );
+                self.next_id += 1;
+                frozen.name = format!("{} (congelado)", clip.name);
+                frozen.out_sec = 3.0;
+                frozen.effects = clip.effects.clone();
+                frozen.text = clip.text.clone();
+                self.spawn_thumb(&frozen);
+                self.project.clips.insert(idx + 1, frozen);
+                self.selected = Some(idx + 1);
+                let start = self.project.clip_start(idx + 1);
+                self.seek(start);
+                self.status = "frame congelado por 3s (ajusta a duração no corte)".into();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        let Ok(mut clipboard) = arboard::Clipboard::new() else {
+            self.status = "não acessei a área de transferência".into();
+            return;
+        };
+        if let Ok(img) = clipboard.get_image() {
+            let dir = std::env::temp_dir().join("cybergrunge-video-colado");
+            let _ = std::fs::create_dir_all(&dir);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let path = dir.join(format!("colado-{stamp}.bmp"));
+            // BMP 32-bit a partir do RGBA da área de transferência
+            let (w, h) = (img.width as u32, img.height as u32);
+            let mut bmp: Vec<u8> = Vec::with_capacity(54 + img.bytes.len());
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&(54 + img.bytes.len() as u32).to_le_bytes());
+            bmp.extend_from_slice(&[0; 4]);
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&(w as i32).to_le_bytes());
+            bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&[0; 24]);
+            for px in img.bytes.chunks(4) {
+                if px.len() == 4 {
+                    bmp.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+            }
+            match std::fs::write(&path, bmp) {
+                Ok(()) => self.add_files(vec![path]),
+                Err(e) => self.status = format!("não salvei a imagem colada: {e}"),
+            }
+            return;
+        }
+        if let Ok(text) = clipboard.get_text() {
+            let path = PathBuf::from(text.trim().trim_matches('"'));
+            if path.exists() {
+                self.add_files(vec![path]);
+                return;
+            }
+        }
+        self.status = "nada colável — copia uma imagem ou o caminho de um arquivo".into();
+    }
+}
+
+// ------------------------------------------------------------------ UI
+
+impl App {
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top").frame(panel_frame(PANEL)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("cybergrunge")
+                        .size(20.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.label(egui::RichText::new("VIDEO").size(20.0).strong().color(ACCENT));
+                ui.separator();
+                if ui.button("➕ Mídia").on_hover_text("vídeo, imagem, GIF ou música — tudo que o FFmpeg lê").clicked() {
+                    let mut all: Vec<&str> = Vec::new();
+                    all.extend(VIDEO_EXTS);
+                    all.extend(IMAGE_EXTS);
+                    all.extend(AUDIO_EXTS);
+                    all.push("gif");
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .add_filter("Tudo (vídeo/imagem/GIF/áudio)", &all)
+                        .add_filter("Vídeo", VIDEO_EXTS)
+                        .add_filter("Imagem e GIF", IMAGE_EXTS)
+                        .add_filter("Áudio / música", AUDIO_EXTS)
+                        .pick_files()
+                    {
+                        self.add_files(paths);
+                    }
+                }
+                if ui.button("💾 Salvar projeto").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Projeto cybergrunge", &["json"])
+                        .set_file_name("projeto.cybergrunge.json")
+                        .save_file()
+                    {
+                        match serde_json::to_string_pretty(&self.project) {
+                            Ok(s) => match std::fs::write(&path, s) {
+                                Ok(()) => self.status = format!("projeto salvo em {}", path.display()),
+                                Err(e) => self.status = format!("não salvou: {e}"),
+                            },
+                            Err(e) => self.status = format!("não salvou: {e}"),
+                        }
+                    }
+                }
+                if ui.button("📂 Abrir projeto").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Projeto cybergrunge", &["json"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&path)
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| serde_json::from_str::<Project>(&s).map_err(|e| e.to_string()))
+                        {
+                            Ok(project) => {
+                                self.snapshot();
+                                self.project = project;
+                                self.next_id =
+                                    self.project.clips.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                                self.selected = if self.project.clips.is_empty() { None } else { Some(0) };
+                                let clips = self.project.clips.clone();
+                                for c in &clips {
+                                    self.spawn_thumb(c);
+                                }
+                                self.playing = false;
+                                self.seek(0.0);
+                                self.status = "projeto aberto".into();
+                            }
+                            Err(e) => self.status = format!("não abriu: {e}"),
+                        }
+                    }
+                }
+                ui.separator();
+                let mut format = self.project.format;
+                egui::ComboBox::from_id_salt("format")
+                    .selected_text(format.label())
+                    .show_ui(ui, |ui| {
+                        for f in CanvasFormat::all() {
+                            ui.selectable_value(&mut format, f, f.label());
+                        }
+                    });
+                if format != self.project.format {
+                    self.project.format = format;
+                    self.texture = None;
+                    self.last_sig.clear();
+                    self.start_preview();
+                }
+                let audio_label = if self.audio_on { "🔊 áudio" } else { "🔇 áudio" };
+                if ui.button(audio_label).clicked() {
+                    self.audio_on = !self.audio_on;
+                    if self.audio_on {
+                        self.start_audio();
+                    } else {
+                        self.audio.stop();
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match self.update_available {
+                        Some(remote) => {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(format!("⬆ v{remote} disponível"))
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(ACCENT);
+                            if ui.add(btn).clicked() {
+                                self.update_dialog = true;
+                            }
+                        }
+                        None => {
+                            let label = if self.update_rx.is_some() {
+                                "🔄 verificando...".to_string()
+                            } else {
+                                format!("🔄 v{}", update::APP_VERSION)
+                            };
+                            if ui
+                                .button(label)
+                                .on_hover_text("verificar atualização no GitHub")
+                                .clicked()
+                            {
+                                self.check_updates_manual();
+                            }
+                        }
+                    }
+                    let btn = egui::Button::new(
+                        egui::RichText::new("⬆ Exportar").strong().color(egui::Color32::WHITE),
+                    )
+                    .fill(ACCENT);
+                    if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
+                        self.export_open = true;
+                    }
+                });
+            });
+        });
+
+        if !self.ffmpeg_ok {
+            egui::TopBottomPanel::top("ffmpeg-banner")
+                .frame(panel_frame(egui::Color32::from_rgb(0x2A, 0x20, 0x10)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("⚠ Falta o FFmpeg (é ele que lê e exporta o vídeo).");
+                        if self.setup_rx.is_none() {
+                            if ui.button("⬇ Baixar FFmpeg agora").clicked() {
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                media::spawn_ffmpeg_setup(tx);
+                                self.setup_rx = Some(rx);
+                                self.setup_status = "começando…".into();
+                            }
+                        }
+                        ui.label(&self.setup_status);
+                    });
+                });
+        }
+    }
+
+    fn left_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("left")
+            .resizable(false)
+            .exact_width(232.0)
+            .frame(panel_frame(PANEL))
+            .show(ctx, |ui| {
+              egui::ScrollArea::vertical().id_salt("left-scroll").show(ui, |ui| {
+                ui.label(egui::RichText::new("PRESETS · 1 CLIQUE").strong().color(MUTED));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().id_salt("presets").max_height(430.0).show(ui, |ui| {
+                    for (i, preset) in presets().iter().enumerate() {
+                        let text = format!("{}\n{}", preset.name, preset.desc);
+                        let btn = egui::Button::new(egui::RichText::new(text).size(13.0))
+                            .fill(PANEL2)
+                            .min_size(egui::vec2(ui.available_width(), 40.0));
+                        if ui.add(btn).clicked() {
+                            self.apply_preset(i);
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("🎲 Aleatório").clicked() {
+                        self.random_effects();
+                    }
+                    if ui.button("🧹 Limpar efeitos").clicked() {
+                        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                            self.snapshot();
+                            self.project.clips[sel].effects.clear();
+                        } else {
+                            self.demo_effects.clear();
+                        }
+                        self.status = "efeitos limpos".into();
+                    }
+                });
+                ui.separator();
+                ui.label(egui::RichText::new("CLIPES").strong().color(MUTED));
+                if self.project.clips.is_empty() {
+                    ui.label("nenhum ainda — arrasta vídeo,\nimagem, GIF ou música pra cá");
+                }
+                let mut goto: Option<usize> = None;
+                for (i, clip) in self.project.clips.iter().enumerate() {
+                    let label = format!(
+                        "{}. {} {}  ({:.1}s)",
+                        i + 1,
+                        clip.kind.badge(),
+                        clip.name,
+                        clip.duration()
+                    );
+                    if ui.selectable_label(self.selected == Some(i), label).clicked() {
+                        goto = Some(i);
+                    }
+                }
+                if let Some(i) = goto {
+                    self.selected = Some(i);
+                    let start = self.project.clip_start(i);
+                    self.seek(start);
+                }
+              });
+            });
+    }
+
+    fn right_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("right")
+            .resizable(false)
+            .exact_width(320.0)
+            .frame(panel_frame(PANEL))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().id_salt("right-scroll").show(ui, |ui| {
+                    let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+                        ui.label(egui::RichText::new("SEM CLIPE AINDA").strong().color(MUTED));
+                        ui.label(
+                            "Isso aí no meio é uma cena de teste animada: clica nos presets \
+                             da esquerda pra ver a distorção rolando. Quando importar uma \
+                             mídia, o preset escolhido já entra nela.",
+                        );
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("EFEITOS NA DEMO").strong().color(MUTED));
+                        for e in &self.demo_effects {
+                            ui.label(format!("• {} — {:.0}%", e.kind.name(), e.intensity));
+                        }
+                        return;
+                    };
+
+                    let clip_name = self.project.clips[sel].name.clone();
+                    let kind_label = self.project.clips[sel].kind.label();
+                    ui.label(
+                        egui::RichText::new(format!("CLIPE · {clip_name} ({kind_label})"))
+                            .strong()
+                            .color(MUTED),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("✂ Cortar").on_hover_text("corta no playhead (S)").clicked() {
+                            self.split_at_playhead();
+                        }
+                        if ui.button("⧉ Duplicar").clicked() {
+                            self.duplicate_selected();
+                        }
+                        if ui.button("🗑 Apagar").clicked() {
+                            self.delete_selected();
+                        }
+                        if ui.button("◀").on_hover_text("mover pra esquerda").clicked() {
+                            self.move_selected(-1);
+                        }
+                        if ui.button("▶").on_hover_text("mover pra direita").clicked() {
+                            self.move_selected(1);
+                        }
+                        if ui.button("❄ Congelar frame").on_hover_text("cria um clipe de imagem parado neste frame").clicked() {
+                            self.freeze_frame();
+                        }
+                    });
+                    let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+                        return;
+                    };
+
+                    // ---------- clipe
+                    egui::CollapsingHeader::new("Clipe").default_open(true).show(ui, |ui| {
+                        let mut restart = false;
+                        let mut want_transform = false;
+                        {
+                            let clip = &mut self.project.clips[sel];
+                            ui.label("Velocidade");
+                            let r = ui.add(
+                                egui::Slider::new(&mut clip.speed, 0.25..=4.0)
+                                    .logarithmic(true)
+                                    .suffix("x"),
+                            );
+                            restart |= r.drag_stopped() || r.lost_focus();
+                            if clip.has_audio {
+                                ui.label("Volume");
+                                let mut vol = clip.volume * 100.0;
+                                if ui.add(egui::Slider::new(&mut vol, 0.0..=150.0).suffix("%")).changed() {
+                                    clip.volume = vol / 100.0;
+                                }
+                            }
+                            ui.label(if clip.kind == MediaKind::Image {
+                                "Duração na timeline (início/fim)"
+                            } else {
+                                "Corte — início / fim (s)"
+                            });
+                            let max_in = (clip.out_sec - 0.2).max(0.0);
+                            let r = ui.add(egui::Slider::new(&mut clip.in_sec, 0.0..=max_in));
+                            restart |= r.drag_stopped() || r.lost_focus();
+                            let min_out = clip.in_sec + 0.2;
+                            let src_dur = clip.source_duration;
+                            let r = ui.add(egui::Slider::new(&mut clip.out_sec, min_out..=src_dur));
+                            restart |= r.drag_stopped() || r.lost_focus();
+                            ui.horizontal(|ui| {
+                                ui.label("Fade in");
+                                ui.add(egui::Slider::new(&mut clip.fade_in, 0.0..=2.0).suffix("s"));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Fade out");
+                                ui.add(egui::Slider::new(&mut clip.fade_out, 0.0..=2.0).suffix("s"));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Transição de entrada");
+                                egui::ComboBox::from_id_salt("transition")
+                                    .selected_text(match clip.transition {
+                                        Transition::None => "nenhuma",
+                                        Transition::Fade => "fade",
+                                        Transition::Flash => "flash",
+                                        Transition::Zoom => "zoom",
+                                        Transition::Glitch => "glitch",
+                                        Transition::Slide => "deslizar",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut clip.transition, Transition::None, "nenhuma");
+                                        ui.selectable_value(&mut clip.transition, Transition::Fade, "fade");
+                                        ui.selectable_value(&mut clip.transition, Transition::Flash, "flash");
+                                        ui.selectable_value(&mut clip.transition, Transition::Zoom, "zoom");
+                                        ui.selectable_value(&mut clip.transition, Transition::Glitch, "glitch");
+                                        ui.selectable_value(&mut clip.transition, Transition::Slide, "deslizar");
+                                    });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Enquadramento");
+                                let before = clip.fit;
+                                egui::ComboBox::from_id_salt("fit")
+                                    .selected_text(match clip.fit {
+                                        FitMode::Fill => "preencher (corta)",
+                                        FitMode::Fit => "ajustar (barras)",
+                                        FitMode::BlurBg => "ajustar (fundo blur)",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut clip.fit, FitMode::Fill, "preencher (corta)");
+                                        ui.selectable_value(&mut clip.fit, FitMode::Fit, "ajustar (barras)");
+                                        ui.selectable_value(&mut clip.fit, FitMode::BlurBg, "ajustar (fundo blur)");
+                                    });
+                                restart |= clip.fit != before;
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .button("⤢ Transformar (Ctrl+T)")
+                                    .on_hover_text("redimensionar e mover a mídia no canvas, com alças")
+                                    .clicked()
+                                {
+                                    want_transform = true;
+                                }
+                                if clip.transform_active()
+                                    && ui.button("↺ Centralizar mídia").clicked()
+                                {
+                                    clip.reset_transform();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Escala da mídia");
+                                let mut pct = clip.transform_scale * 100.0;
+                                if ui
+                                    .add(egui::Slider::new(&mut pct, 10.0..=400.0).suffix("%"))
+                                    .changed()
+                                {
+                                    clip.transform_scale = pct / 100.0;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Posição X");
+                                let mut pct = clip.transform_x * 100.0;
+                                if ui
+                                    .add(egui::Slider::new(&mut pct, -100.0..=100.0).suffix("%"))
+                                    .changed()
+                                {
+                                    clip.transform_x = pct / 100.0;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Posição Y");
+                                let mut pct = clip.transform_y * 100.0;
+                                if ui
+                                    .add(egui::Slider::new(&mut pct, -100.0..=100.0).suffix("%"))
+                                    .changed()
+                                {
+                                    clip.transform_y = pct / 100.0;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Zoom do corte");
+                                let r = ui.add(egui::Slider::new(&mut clip.crop_zoom, 1.0..=3.0).suffix("x"));
+                                restart |= r.drag_stopped() || r.lost_focus();
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("↻ Girar 90°").clicked() {
+                                    clip.rotation = (clip.rotation + 90) % 360;
+                                    restart = true;
+                                }
+                                if ui.selectable_label(clip.flip_h, "⇋ Espelhar H").clicked() {
+                                    clip.flip_h = !clip.flip_h;
+                                    restart = true;
+                                }
+                                if ui.selectable_label(clip.flip_v, "⇵ Espelhar V").clicked() {
+                                    clip.flip_v = !clip.flip_v;
+                                    restart = true;
+                                }
+                                if clip.kind != MediaKind::Image
+                                    && ui.selectable_label(clip.reverse, "⏪ Reverso").clicked()
+                                {
+                                    clip.reverse = !clip.reverse;
+                                    restart = true;
+                                }
+                            });
+                            if clip.kind == MediaKind::Audio {
+                                ui.horizontal(|ui| {
+                                    ui.label("Visual da música");
+                                    let before = clip.audio_visual;
+                                    egui::ComboBox::from_id_salt("audiovisual")
+                                        .selected_text(match clip.audio_visual {
+                                            AudioVisual::Wave => "onda",
+                                            AudioVisual::Spectrum => "espectro",
+                                            AudioVisual::Bars => "barras",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut clip.audio_visual, AudioVisual::Wave, "onda");
+                                            ui.selectable_value(&mut clip.audio_visual, AudioVisual::Spectrum, "espectro");
+                                            ui.selectable_value(&mut clip.audio_visual, AudioVisual::Bars, "barras");
+                                        });
+                                    restart |= clip.audio_visual != before;
+                                });
+                            }
+                        }
+                        if restart {
+                            self.seek(self.playhead.min(self.project.total_duration()));
+                        }
+                        if want_transform {
+                            self.enter_transform();
+                        }
+                    });
+
+                    // ---------- ajustes
+                    egui::CollapsingHeader::new("Ajustes de cor").default_open(false).show(ui, |ui| {
+                        let clip = &mut self.project.clips[sel];
+                        for (label, val, range) in [
+                            ("Brilho", &mut clip.brightness, -100.0..=100.0),
+                            ("Contraste", &mut clip.contrast, -100.0..=100.0),
+                            ("Saturação", &mut clip.saturation, -100.0..=100.0),
+                            ("Exposição", &mut clip.exposure, -3.0..=3.0),
+                            ("Gama", &mut clip.gamma, -100.0..=100.0),
+                            ("Temperatura", &mut clip.temperature, -100.0..=100.0),
+                            ("Tint", &mut clip.tint, -100.0..=100.0),
+                            ("Vibração", &mut clip.vibrance, -100.0..=100.0),
+                            ("Sombras", &mut clip.shadows, -100.0..=100.0),
+                            ("Realces", &mut clip.highlights, -100.0..=100.0),
+                            ("Ponto preto", &mut clip.black_point, 0.0..=100.0),
+                            ("Ponto branco", &mut clip.white_point, 0.0..=100.0),
+                            ("Matiz", &mut clip.hue, -180.0..=180.0),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(label);
+                                ui.add(egui::Slider::new(val, range));
+                            });
+                        }
+                        if ui.button("↺ Zerar ajustes").clicked() {
+                            self.project.clips[sel].reset_adjustments();
+                        }
+                    });
+
+                    // ---------- texto
+                    egui::CollapsingHeader::new("Texto / legenda").default_open(false).show(ui, |ui| {
+                        let clip = &mut self.project.clips[sel];
+                        ui.add(
+                            egui::TextEdit::multiline(&mut clip.text)
+                                .hint_text("escreve a legenda aqui…")
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Tamanho");
+                            ui.add(egui::Slider::new(&mut clip.text_size, 20.0..=120.0));
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Posição");
+                            egui::ComboBox::from_id_salt("textpos")
+                                .selected_text(match clip.text_pos {
+                                    TextPos::Bottom => "embaixo",
+                                    TextPos::Center => "centro",
+                                    TextPos::Top => "em cima",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut clip.text_pos, TextPos::Bottom, "embaixo");
+                                    ui.selectable_value(&mut clip.text_pos, TextPos::Center, "centro");
+                                    ui.selectable_value(&mut clip.text_pos, TextPos::Top, "em cima");
+                                });
+                            ui.label("Cor");
+                            for (name, rgb) in [
+                                ("branco", [255, 255, 255]),
+                                ("magenta", [255, 46, 166]),
+                                ("ciano", [34, 211, 238]),
+                                ("amarelo", [250, 204, 21]),
+                                ("verde", [74, 255, 140]),
+                                ("preto", [0, 0, 0]),
+                            ] {
+                                let selected = clip.text_color == rgb;
+                                let btn = egui::Button::new("■")
+                                    .fill(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                    .small();
+                                if ui.add(btn).on_hover_text(name).clicked() {
+                                    clip.text_color = rgb;
+                                }
+                                let _ = selected;
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut clip.text_bg, "fundo escuro");
+                            ui.label("Animação");
+                            egui::ComboBox::from_id_salt("textanim")
+                                .selected_text(match clip.text_anim {
+                                    TextAnim::None => "nenhuma",
+                                    TextAnim::Pulse => "pulsar",
+                                    TextAnim::Glitch => "glitch",
+                                    TextAnim::SlideUp => "subir",
+                                    TextAnim::Typewriter => "digitando",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut clip.text_anim, TextAnim::None, "nenhuma");
+                                    ui.selectable_value(&mut clip.text_anim, TextAnim::Pulse, "pulsar");
+                                    ui.selectable_value(&mut clip.text_anim, TextAnim::Glitch, "glitch");
+                                    ui.selectable_value(&mut clip.text_anim, TextAnim::SlideUp, "subir");
+                                    ui.selectable_value(&mut clip.text_anim, TextAnim::Typewriter, "digitando");
+                                });
+                        });
+                    });
+
+                    // ---------- pilha de efeitos
+                    ui.separator();
+                    ui.label(egui::RichText::new("EFEITOS ATIVOS").strong().color(ACCENT));
+                    ui.label("arrasta pelo ⠿ pra reordenar — a ordem importa");
+                    let mut action: Option<(usize, i32)> = None;
+                    let mut new_rects: Vec<egui::Rect> = Vec::new();
+                    {
+                        let clip = &mut self.project.clips[sel];
+                        if clip.effects.is_empty() {
+                            ui.label("nenhum — adiciona aí embaixo ↓");
+                        }
+                        for i in 0..clip.effects.len() {
+                            let row = egui::Frame::default()
+                                .fill(if self.effect_drag == Some(i) { PANEL2 } else { BG })
+                                .corner_radius(egui::CornerRadius::same(7))
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let handle = ui.add(
+                                            egui::Label::new("⠿").sense(egui::Sense::drag()),
+                                        );
+                                        if handle.drag_started() {
+                                            self.effect_drag = Some(i);
+                                        }
+                                        if handle.dragged() {
+                                            if let Some(pos) = handle.interact_pointer_pos() {
+                                                // troca com o vizinho quando passa do centro dele
+                                                if i > 0
+                                                    && self.effect_row_rects.get(i - 1).map(|r| pos.y < r.center().y).unwrap_or(false)
+                                                {
+                                                    clip.effects.swap(i, i - 1);
+                                                    self.effect_drag = Some(i - 1);
+                                                } else if i + 1 < clip.effects.len()
+                                                    && self.effect_row_rects.get(i + 1).map(|r| pos.y > r.center().y).unwrap_or(false)
+                                                {
+                                                    clip.effects.swap(i, i + 1);
+                                                    self.effect_drag = Some(i + 1);
+                                                }
+                                            }
+                                        }
+                                        if handle.drag_stopped() {
+                                            self.effect_drag = None;
+                                        }
+                                        ui.checkbox(&mut clip.effects[i].enabled, "");
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}. {}",
+                                                i + 1,
+                                                clip.effects[i].kind.name()
+                                            ))
+                                            .strong(),
+                                        );
+                                        if ui.small_button("↑").clicked() {
+                                            action = Some((i, -1));
+                                        }
+                                        if ui.small_button("↓").clicked() {
+                                            action = Some((i, 1));
+                                        }
+                                        if ui.small_button("⧉").on_hover_text("duplicar efeito").clicked() {
+                                            action = Some((i, 2));
+                                        }
+                                        if ui.small_button("✕").on_hover_text("tirar efeito").clicked() {
+                                            action = Some((i, 0));
+                                        }
+                                    });
+                                    ui.add(
+                                        egui::Slider::new(&mut clip.effects[i].intensity, 0.0..=100.0)
+                                            .suffix("%"),
+                                    );
+                                });
+                            new_rects.push(row.response.rect);
+                            ui.add_space(3.0);
+                        }
+                    }
+                    self.effect_row_rects = new_rects;
+                    if let Some((i, dir)) = action {
+                        let clip = &mut self.project.clips[sel];
+                        match dir {
+                            0 => {
+                                clip.effects.remove(i);
+                            }
+                            -1 if i > 0 => clip.effects.swap(i, i - 1),
+                            1 if i + 1 < clip.effects.len() => clip.effects.swap(i, i + 1),
+                            2 => {
+                                let e = clip.effects[i].clone();
+                                clip.effects.insert(i + 1, e);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if self.project.clips.len() > 1
+                        && ui.button("Aplicar esta pilha em todos os clipes").clicked()
+                    {
+                        let stack = self.project.clips[sel].effects.clone();
+                        self.snapshot();
+                        for c in &mut self.project.clips {
+                            c.effects = stack.clone();
+                        }
+                        self.status = "pilha de efeitos aplicada em todos os clipes".into();
+                    }
+
+                    // ---------- adicionar efeito
+                    ui.separator();
+                    ui.label(egui::RichText::new("ADICIONAR EFEITO").strong().color(MUTED));
+                    ui.label("clica pra colocar no fim da pilha (pode repetir)");
+                    for category in ["Distorção", "Só vídeo", "Cor e ajustes", "Textura grunge"] {
+                        egui::CollapsingHeader::new(category)
+                            .default_open(category == "Distorção")
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for kind in EffectKind::all()
+                                        .iter()
+                                        .filter(|k| k.category() == category)
+                                    {
+                                        let active = self.project.clips[sel].has_effect(*kind);
+                                        let btn = egui::Button::new(format!("+ {}", kind.name()))
+                                            .fill(if active { ACCENT } else { PANEL2 })
+                                            .small();
+                                        if ui.add(btn).clicked() {
+                                            self.project.clips[sel].add_effect(*kind);
+                                            self.status = format!(
+                                                "{} colocado na pilha ({} no total)",
+                                                kind.name(),
+                                                self.project.clips[sel].effects.len()
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                });
+            });
+    }
+
+    fn center(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().frame(panel_frame(BG)).show(ctx, |ui| {
+            let avail = ui.available_size();
+            let transport_h = 74.0;
+            let preview_area = egui::vec2(avail.x, (avail.y - transport_h).max(120.0));
+            let (pw, ph) = self.project.format.preview_size();
+            let aspect = pw as f32 / ph as f32;
+            let mut size = preview_area;
+            if size.x / size.y > aspect {
+                size.x = size.y * aspect;
+            } else {
+                size.y = size.x / aspect;
+            }
+            ui.vertical_centered(|ui| {
+                let sense = if self.transform_mode {
+                    egui::Sense::click_and_drag()
+                } else {
+                    egui::Sense::hover()
+                };
+                let (rect, resp) = ui.allocate_exact_size(size, sense);
+                let painter = ui.painter();
+                painter.rect_filled(rect, 2.0, egui::Color32::BLACK);
+                if let Some(tex) = &self.texture {
+                    painter.image(
+                        tex.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+                painter.rect_stroke(
+                    rect,
+                    2.0,
+                    egui::Stroke::new(1.0_f32, BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                if self.transform_mode {
+                    if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                        let (scale, tx, ty) = {
+                            let c = &self.project.clips[sel];
+                            (c.transform_scale, c.transform_x, c.transform_y)
+                        };
+                        let center = rect.center() + egui::vec2(tx * rect.width(), ty * rect.height());
+                        let media = egui::Rect::from_center_size(center, rect.size() * scale);
+                        let handles = [
+                            media.left_top(),
+                            media.center_top(),
+                            media.right_top(),
+                            media.right_center(),
+                            media.right_bottom(),
+                            media.center_bottom(),
+                            media.left_bottom(),
+                            media.left_center(),
+                        ];
+                        // interação: alça redimensiona (em torno do centro),
+                        // arrastar dentro move
+                        if resp.drag_started() {
+                            if let Some(pos) = resp.interact_pointer_pos() {
+                                let on_handle = handles.iter().any(|h| h.distance(pos) <= 12.0);
+                                if on_handle || media.contains(pos) {
+                                    self.transform_drag =
+                                        Some((on_handle, pos, scale, tx, ty, center));
+                                }
+                            }
+                        }
+                        if resp.dragged() {
+                            if let (Some((on_handle, start_pos, start_scale, start_x, start_y, drag_center)), Some(pos)) =
+                                (self.transform_drag, resp.interact_pointer_pos())
+                            {
+                                let clip = &mut self.project.clips[sel];
+                                if on_handle {
+                                    let d0 = start_pos.distance(drag_center).max(4.0);
+                                    let d1 = pos.distance(drag_center);
+                                    clip.transform_scale =
+                                        (start_scale * d1 / d0).clamp(0.1, 4.0);
+                                } else {
+                                    let delta = pos - start_pos;
+                                    clip.transform_x =
+                                        (start_x + delta.x / rect.width()).clamp(-1.0, 1.0);
+                                    clip.transform_y =
+                                        (start_y + delta.y / rect.height()).clamp(-1.0, 1.0);
+                                }
+                            }
+                        }
+                        if resp.drag_stopped() {
+                            self.transform_drag = None;
+                        }
+                        // desenho: moldura, alças e centro
+                        painter.rect_stroke(
+                            media,
+                            0.0,
+                            egui::Stroke::new(1.5_f32, ACCENT),
+                            egui::StrokeKind::Middle,
+                        );
+                        for h in handles {
+                            let hr = egui::Rect::from_center_size(h, egui::vec2(11.0, 11.0));
+                            painter.rect_filled(hr, 1.0, egui::Color32::WHITE);
+                            painter.rect_stroke(
+                                hr,
+                                1.0,
+                                egui::Stroke::new(1.0_f32, ACCENT),
+                                egui::StrokeKind::Middle,
+                            );
+                        }
+                        painter.circle_stroke(
+                            center,
+                            5.0,
+                            egui::Stroke::new(1.5_f32, LAVENDER),
+                        );
+                        painter.text(
+                            media.center_top() - egui::vec2(0.0, 8.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            format!("{:.0}%", scale * 100.0),
+                            egui::FontId::proportional(14.0),
+                            ACCENT,
+                        );
+                    }
+                }
+                if self.project.clips.is_empty() {
+                    painter.text(
+                        rect.center_bottom() - egui::vec2(0.0, 14.0),
+                        egui::Align2::CENTER_BOTTOM,
+                        "cena de teste — arrasta uma mídia pra começar",
+                        egui::FontId::proportional(14.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+            });
+
+            // transporte
+            ui.horizontal(|ui| {
+                if ui.button("⏮").clicked() {
+                    self.seek(0.0);
+                }
+                let play_label = if self.playing || (self.project.clips.is_empty() && self.demo_playing) {
+                    "⏸"
+                } else {
+                    "▶"
+                };
+                let btn = egui::Button::new(egui::RichText::new(play_label).size(18.0))
+                    .fill(ACCENT)
+                    .min_size(egui::vec2(52.0, 34.0));
+                if ui.add(btn).clicked() {
+                    self.toggle_play();
+                }
+                if ui.button("⏭").clicked() {
+                    let total = self.project.total_duration();
+                    self.seek((total - 0.05).max(0.0));
+                }
+                let total = self.project.total_duration();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} / {}",
+                        fmt_time(self.playhead),
+                        fmt_time(total)
+                    ))
+                    .monospace(),
+                );
+                if total > 0.0 {
+                    let mut t = self.playhead;
+                    ui.spacing_mut().slider_width = (ui.available_width() - 16.0).max(80.0);
+                    let r = ui.add(egui::Slider::new(&mut t, 0.0..=total).show_value(false));
+                    if r.changed() {
+                        self.playhead = t;
+                        self.pending_seek = Some(t);
+                    }
+                    if r.drag_stopped() {
+                        self.pending_seek = None;
+                        self.seek(t);
+                    }
+                }
+            });
+            ui.label(egui::RichText::new(&self.status).small().color(MUTED));
+        });
+    }
+
+    fn timeline(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("timeline")
+            .exact_height(218.0)
+            .frame(panel_frame(PANEL))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("TIMELINE").strong().color(MUTED));
+                    ui.separator();
+                    if ui.button("✂ Cortar (S)").clicked() {
+                        self.split_at_playhead();
+                    }
+                    if ui.button("⧉ Duplicar").clicked() {
+                        self.duplicate_selected();
+                    }
+                    if ui.button("🗑 Apagar").clicked() {
+                        self.delete_selected();
+                    }
+                    ui.separator();
+                    ui.label("zoom");
+                    ui.add(egui::Slider::new(&mut self.zoom, 8.0..=240.0).show_value(false));
+                    if ui.button("ajustar").clicked() {
+                        let total = self.project.total_duration().max(1.0);
+                        self.zoom = ((ui.available_width() - 40.0) / total as f32).clamp(8.0, 240.0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "arrasta clipe pra reordenar · bordas pra cortar · régua pra navegar",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    });
+                });
+                self.timeline_canvas(ui);
+            });
+    }
+
+    fn timeline_canvas(&mut self, ui: &mut egui::Ui) {
+        let total = self.project.total_duration();
+        let pad = 12.0f32;
+        let content_w = (total as f32 * self.zoom + pad * 2.0 + 60.0).max(ui.available_width());
+        let height = 158.0f32;
+        egui::ScrollArea::horizontal().id_salt("tl-scroll").show(ui, |ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(content_w, height), egui::Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            let origin = rect.min;
+            let zoom = self.zoom;
+            let x_of = |t: f64| origin.x + pad + t as f32 * zoom;
+            let t_of = |x: f32| ((x - origin.x - pad) / zoom) as f64;
+
+            // fundo + régua
+            painter.rect_filled(rect, 2.0, BG);
+            let ruler = egui::Rect::from_min_size(origin, egui::vec2(content_w, 24.0));
+            painter.rect_filled(ruler, 0.0, PANEL);
+            let step = [0.5f64, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
+                .into_iter()
+                .find(|s| *s as f32 * self.zoom >= 56.0)
+                .unwrap_or(60.0);
+            let mut tt = 0.0;
+            while tt <= total + step {
+                let x = x_of(tt);
+                painter.line_segment(
+                    [egui::pos2(x, origin.y + 14.0), egui::pos2(x, origin.y + 24.0)],
+                    egui::Stroke::new(1.0_f32, BORDER),
+                );
+                painter.text(
+                    egui::pos2(x + 3.0, origin.y + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    fmt_time(tt),
+                    egui::FontId::monospace(10.0),
+                    MUTED,
+                );
+                tt += step;
+            }
+
+            // clipes
+            let lane_y = origin.y + 34.0;
+            let lane_h = 104.0f32;
+            let mut clip_rects: Vec<egui::Rect> = Vec::new();
+            let mut start = 0.0f64;
+            for (i, clip) in self.project.clips.iter().enumerate() {
+                let x0 = x_of(start);
+                let x1 = x_of(start + clip.duration()).max(x0 + 26.0);
+                let crect = egui::Rect::from_min_max(
+                    egui::pos2(x0 + 1.0, lane_y),
+                    egui::pos2(x1 - 1.0, lane_y + lane_h),
+                );
+                clip_rects.push(crect);
+                let selected = self.selected == Some(i);
+                painter.rect_filled(crect, 3.0, PANEL2);
+                // filmstrip
+                if let Some(tex) = self.thumbs.get(&clip.id) {
+                    let clip_painter = painter.with_clip_rect(crect);
+                    let tile_w = lane_h * 16.0 / 9.0;
+                    let mut tx = crect.min.x;
+                    while tx < crect.max.x {
+                        let tile = egui::Rect::from_min_size(
+                            egui::pos2(tx, crect.min.y),
+                            egui::vec2(tile_w, lane_h),
+                        );
+                        clip_painter.image(
+                            tex.id(),
+                            tile,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::from_white_alpha(190),
+                        );
+                        tx += tile_w;
+                    }
+                }
+                // faixa do nome
+                let name_rect = egui::Rect::from_min_max(
+                    egui::pos2(crect.min.x, crect.max.y - 30.0),
+                    crect.max,
+                );
+                painter.rect_filled(name_rect, 0.0, egui::Color32::from_black_alpha(180));
+                let fx = clip.effects.iter().filter(|e| e.enabled).count();
+                let label = if fx > 0 {
+                    format!("{} {}  ·  {:.1}s  ·  {fx} efeito(s)", clip.kind.badge(), clip.name, clip.duration())
+                } else {
+                    format!("{} {}  ·  {:.1}s", clip.kind.badge(), clip.name, clip.duration())
+                };
+                painter.with_clip_rect(crect).text(
+                    egui::pos2(crect.min.x + 7.0, crect.max.y - 22.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(12.5),
+                    egui::Color32::WHITE,
+                );
+                if !clip.text.trim().is_empty() {
+                    painter.text(
+                        egui::pos2(crect.min.x + 7.0, crect.min.y + 5.0),
+                        egui::Align2::LEFT_TOP,
+                        "T",
+                        egui::FontId::proportional(13.0),
+                        LAVENDER,
+                    );
+                }
+                painter.rect_stroke(
+                    crect,
+                    3.0,
+                    egui::Stroke::new(
+                        if selected { 2.0_f32 } else { 1.0_f32 },
+                        if selected { ACCENT } else { BORDER },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                if selected {
+                    for edge_x in [crect.min.x + 5.0, crect.max.x - 5.0] {
+                        painter.line_segment(
+                            [
+                                egui::pos2(edge_x, crect.center().y - 16.0),
+                                egui::pos2(edge_x, crect.center().y + 16.0),
+                            ],
+                            egui::Stroke::new(3.0_f32, egui::Color32::WHITE),
+                        );
+                    }
+                }
+                start += clip.duration();
+            }
+            if self.project.clips.is_empty() {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "timeline vazia — arrasta vídeo, imagem, GIF ou música pra cá",
+                    egui::FontId::proportional(15.0),
+                    egui::Color32::GRAY,
+                );
+            }
+
+            // playhead
+            let px = x_of(self.playhead);
+            painter.line_segment(
+                [egui::pos2(px, origin.y), egui::pos2(px, origin.y + height)],
+                egui::Stroke::new(1.5_f32, ACCENT),
+            );
+            painter.rect_filled(
+                egui::Rect::from_center_size(egui::pos2(px, origin.y + 8.0), egui::vec2(9.0, 12.0)),
+                1.0,
+                ACCENT,
+            );
+
+            // interação
+            let pointer = response.interact_pointer_pos();
+            if response.drag_started() {
+                if let Some(pos) = pointer {
+                    let mut kind = DragKind::Playhead;
+                    for (i, crect) in clip_rects.iter().enumerate() {
+                        if crect.contains(pos) {
+                            self.selected = Some(i);
+                            kind = if pos.x - crect.min.x < 10.0 {
+                                DragKind::TrimL(i)
+                            } else if crect.max.x - pos.x < 10.0 {
+                                DragKind::TrimR(i)
+                            } else {
+                                DragKind::Move(i)
+                            };
+                            break;
+                        }
+                    }
+                    if matches!(kind, DragKind::Move(_) | DragKind::TrimL(_) | DragKind::TrimR(_)) {
+                        self.snapshot();
+                    }
+                    self.drag = Some(kind);
+                    if kind == DragKind::Playhead {
+                        self.playhead = t_of(pos.x).clamp(0.0, total);
+                        self.pending_seek = Some(self.playhead);
+                    }
+                }
+            }
+            if response.dragged() {
+                if let (Some(pos), Some(kind)) = (pointer, self.drag) {
+                    match kind {
+                        DragKind::Playhead => {
+                            self.playhead = t_of(pos.x).clamp(0.0, total);
+                            self.pending_seek = Some(self.playhead);
+                        }
+                        DragKind::TrimL(i) => {
+                            let d = response.drag_delta().x / zoom;
+                            if let Some(clip) = self.project.clips.get_mut(i) {
+                                let delta_src = d as f64 * clip.speed;
+                                clip.in_sec =
+                                    (clip.in_sec + delta_src).clamp(0.0, clip.out_sec - 0.2);
+                            }
+                        }
+                        DragKind::TrimR(i) => {
+                            let d = response.drag_delta().x / zoom;
+                            if let Some(clip) = self.project.clips.get_mut(i) {
+                                let delta_src = d as f64 * clip.speed;
+                                clip.out_sec = (clip.out_sec + delta_src)
+                                    .clamp(clip.in_sec + 0.2, clip.source_duration);
+                            }
+                        }
+                        DragKind::Move(i) => {
+                            // troca com o vizinho quando passa do centro dele
+                            let centers: Vec<f32> =
+                                clip_rects.iter().map(|r| r.center().x).collect();
+                            if i + 1 < centers.len() && pos.x > centers[i + 1] {
+                                self.project.clips.swap(i, i + 1);
+                                self.selected = Some(i + 1);
+                                self.drag = Some(DragKind::Move(i + 1));
+                            } else if i > 0 && pos.x < centers[i - 1] {
+                                self.project.clips.swap(i, i - 1);
+                                self.selected = Some(i - 1);
+                                self.drag = Some(DragKind::Move(i - 1));
+                            }
+                        }
+                    }
+                }
+            }
+            if response.drag_stopped() {
+                let was = self.drag.take();
+                if was == Some(DragKind::Playhead) {
+                    self.pending_seek = None;
+                    self.seek(self.playhead);
+                } else if was.is_some() {
+                    self.seek(self.playhead.min(self.project.total_duration()));
+                }
+            }
+            if response.clicked() {
+                if let Some(pos) = pointer {
+                    let mut on_clip = None;
+                    for (i, crect) in clip_rects.iter().enumerate() {
+                        if crect.contains(pos) {
+                            on_clip = Some(i);
+                            break;
+                        }
+                    }
+                    match on_clip {
+                        Some(i) => {
+                            self.selected = Some(i);
+                            self.seek(t_of(pos.x).clamp(0.0, total));
+                        }
+                        None => self.seek(t_of(pos.x).clamp(0.0, total)),
+                    }
+                }
+            }
+            if response.hovered() {
+                if let Some(pos) = pointer {
+                    let on_edge = clip_rects.iter().any(|r| {
+                        r.contains(pos) && (pos.x - r.min.x < 10.0 || r.max.x - pos.x < 10.0)
+                    });
+                    ui.ctx().set_cursor_icon(if on_edge {
+                        egui::CursorIcon::ResizeHorizontal
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
+                }
+            }
+        });
+    }
+
+    fn export_window(&mut self, ctx: &egui::Context) {
+        if !self.export_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Exportar")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (w, h) = self.project.format.export_size(self.export_hd);
+                ui.label(format!(
+                    "{} · {}x{} · {} clipe(s) · {}",
+                    self.project.format.label(),
+                    w,
+                    h,
+                    self.project.clips.len(),
+                    fmt_time(self.project.total_duration())
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("Formato");
+                    for f in [ExportFormat::Mp4, ExportFormat::WebM, ExportFormat::Gif, ExportFormat::Mp3] {
+                        ui.selectable_value(&mut self.export_format, f, f.label());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Resolução");
+                    ui.selectable_value(&mut self.export_hd, false, "720p");
+                    ui.selectable_value(&mut self.export_hd, true, "1080p");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("FPS");
+                    ui.selectable_value(&mut self.export_fps60, false, "30");
+                    ui.selectable_value(&mut self.export_fps60, true, "60");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Qualidade");
+                    ui.selectable_value(&mut self.export_quality, 0, "alta");
+                    ui.selectable_value(&mut self.export_quality, 1, "normal");
+                    ui.selectable_value(&mut self.export_quality, 2, "arquivo leve");
+                });
+                ui.add_space(6.0);
+                if self.exporting {
+                    let (done, total) = self.export_progress;
+                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .show_percentage()
+                            .text(format!("renderizando frame {done}/{total}")),
+                    );
+                    if ui.button("Cancelar").clicked() {
+                        self.export_cancel.store(true, Ordering::Relaxed);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                } else {
+                    if let Some(path) = &self.last_export {
+                        ui.label(format!("último: {}", path.display()));
+                        if ui.button("📂 Abrir pasta").clicked() {
+                            open_folder(path);
+                        }
+                    }
+                    let btn = egui::Button::new(
+                        egui::RichText::new("Exportar agora").strong().color(egui::Color32::WHITE),
+                    )
+                    .fill(ACCENT)
+                    .min_size(egui::vec2(ui.available_width(), 36.0));
+                    if ui.add(btn).clicked() {
+                        let ext = self.export_format.ext();
+                        if let Some(mut path) = rfd::FileDialog::new()
+                            .add_filter(self.export_format.label(), &[ext])
+                            .set_file_name(format!("cybergrunge-video.{ext}"))
+                            .save_file()
+                        {
+                            path.set_extension(ext);
+                            let crf = [18, 21, 26][self.export_quality];
+                            let opts = ExportOpts {
+                                output: path,
+                                format: self.export_format,
+                                hd: self.export_hd,
+                                fps: if self.export_fps60 { 60 } else { 30 },
+                                crf,
+                            };
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            self.export_cancel = Arc::new(AtomicBool::new(false));
+                            render::spawn_export(
+                                self.project.clone(),
+                                opts,
+                                tx,
+                                self.export_cancel.clone(),
+                            );
+                            self.export_rx = Some(rx);
+                            self.exporting = true;
+                            self.export_progress = (0, 0);
+                            self.playing = false;
+                            self.audio.stop();
+                        }
+                    }
+                }
+            });
+        self.export_open = open;
+    }
+
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let paste = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V));
+        if paste {
+            self.paste_from_clipboard();
+        }
+        let ctrl_t = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::T));
+        if ctrl_t {
+            if self.transform_mode {
+                self.confirm_transform();
+            } else {
+                self.enter_transform();
+            }
+        }
+        if self.transform_mode {
+            let (enter, esc) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if enter {
+                self.confirm_transform();
+            } else if esc {
+                self.cancel_transform();
+            }
+        }
+        let (space, split, delete, undo, left, right, shift) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Z),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.modifiers.shift,
+            )
+        });
+        if space {
+            self.toggle_play();
+        }
+        if split && !self.project.clips.is_empty() {
+            self.split_at_playhead();
+        }
+        if delete {
+            self.delete_selected();
+        }
+        if undo {
+            if let Some(prev) = self.undo.pop() {
+                self.project = prev;
+                self.selected = if self.project.clips.is_empty() {
+                    None
+                } else {
+                    Some(self.selected.unwrap_or(0).min(self.project.clips.len() - 1))
+                };
+                self.playing = false;
+                self.audio.stop();
+                self.seek(self.playhead.min(self.project.total_duration()));
+                self.status = "desfeito".into();
+            }
+        }
+        if self.transform_mode {
+            // setas movem a mídia (Shift = passo maior)
+            let nudge = if shift { 0.05 } else { 0.01 };
+            let (up, down) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                )
+            });
+            if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                let clip = &mut self.project.clips[sel];
+                if left {
+                    clip.transform_x = (clip.transform_x - nudge).clamp(-1.0, 1.0);
+                }
+                if right {
+                    clip.transform_x = (clip.transform_x + nudge).clamp(-1.0, 1.0);
+                }
+                if up {
+                    clip.transform_y = (clip.transform_y - nudge).clamp(-1.0, 1.0);
+                }
+                if down {
+                    clip.transform_y = (clip.transform_y + nudge).clamp(-1.0, 1.0);
+                }
+            }
+        } else {
+            let step = if shift { 5.0 } else { 1.0 };
+            if left {
+                self.seek(self.playhead - step);
+            }
+            if right {
+                self.seek(self.playhead + step);
+            }
+        }
+    }
+}
+
+fn panel_frame(fill: egui::Color32) -> egui::Frame {
+    egui::Frame::default()
+        .fill(fill)
+        .inner_margin(egui::Margin::same(10))
+}
+
+fn open_folder(path: &std::path::Path) {
+    let dir = path.parent().unwrap_or(path);
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.initial_files.is_empty() {
+            let files = std::mem::take(&mut self.initial_files);
+            self.add_files(files);
+        }
+        // arquivos arrastados pra janela
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_files(dropped);
+        }
+
+        self.poll_update();
+        self.poll_channels(ctx);
+        self.tick(ctx);
+        self.keyboard(ctx);
+        self.top_bar(ctx);
+        self.left_panel(ctx);
+        self.right_panel(ctx);
+        self.timeline(ctx);
+        self.center(ctx);
+        self.export_window(ctx);
+        self.update_window(ctx);
+        self.refresh_texture(ctx);
+    }
+}
+
+fn style(ctx: &egui::Context) {
+    // Manual Purple Cybergrunge: componentes retos (raio 2–4px),
+    // espaçamento em múltiplos de 4, sem sombra forte nem gradiente,
+    // roxo elétrico só em seleção/ação principal/foco.
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = PANEL;
+    visuals.window_fill = PANEL;
+    visuals.extreme_bg_color = BG;
+    visuals.faint_bg_color = PANEL2;
+    visuals.override_text_color = Some(TEXT);
+    visuals.weak_text_color = Some(MUTED);
+    visuals.hyperlink_color = ACCENT_LIGHT;
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, LAVENDER);
+    visuals.window_corner_radius = egui::CornerRadius::same(4);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    visuals.window_shadow = egui::epaint::Shadow::NONE;
+    visuals.popup_shadow = egui::epaint::Shadow::NONE;
+    visuals.widgets.noninteractive.bg_fill = PANEL;
+    visuals.widgets.noninteractive.weak_bg_fill = PANEL;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, MUTED);
+    visuals.widgets.inactive.bg_fill = PANEL2;
+    visuals.widgets.inactive.weak_bg_fill = PANEL2;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    visuals.widgets.hovered.bg_fill = BORDER;
+    visuals.widgets.hovered.weak_bg_fill = BORDER;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_LIGHT);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    visuals.widgets.active.bg_fill = ACCENT;
+    visuals.widgets.active.weak_bg_fill = ACCENT;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT_LIGHT);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    visuals.widgets.open.bg_fill = PANEL2;
+    visuals.widgets.open.weak_bg_fill = PANEL2;
+    visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    for w in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        w.corner_radius = egui::CornerRadius::same(3);
+        w.expansion = 0.0;
+    }
+    ctx.set_visuals(visuals);
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 8.0);
+    style.spacing.interact_size.y = 32.0;
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(20.0),
+    );
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(11.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
+    ctx.set_style(style);
+}
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--probe") {
+        let path = PathBuf::from(&args[pos + 1]);
+        match media::probe(&path) {
+            Ok(info) => println!("{info:?}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--render") {
+        // --render projeto.json saida.mp4 [720]
+        let project: Project =
+            serde_json::from_str(&std::fs::read_to_string(&args[pos + 1]).unwrap()).unwrap();
+        let out_path = PathBuf::from(&args[pos + 2]);
+        let format = match out_path.extension().and_then(|e| e.to_str()).unwrap_or("mp4") {
+            "webm" => ExportFormat::WebM,
+            "gif" => ExportFormat::Gif,
+            "mp3" => ExportFormat::Mp3,
+            _ => ExportFormat::Mp4,
+        };
+        let opts = ExportOpts {
+            output: out_path,
+            format,
+            hd: args.get(pos + 3).map(|s| s != "720").unwrap_or(true),
+            fps: 30,
+            crf: 21,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let printer = std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if let ExportMsg::Progress { done, total } = msg {
+                    eprint!("\r{done}/{total}");
+                }
+            }
+        });
+        let result = render::export(&project, &opts, &tx, &cancel);
+        drop(tx);
+        let _ = printer.join();
+        match result {
+            Ok(p) => println!("\nexportado: {}", p.display()),
+            Err(e) => {
+                eprintln!("\n{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--demo-frame") {
+        // --demo-frame saida.ppm [preset]
+        let preset_idx: usize = args.get(pos + 2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut frame = effects::demo_frame(960, 540, 1.35);
+        let fx: Vec<EffectInstance> = presets()[preset_idx]
+            .effects
+            .iter()
+            .map(|(k, i)| EffectInstance::new(*k, *i))
+            .collect();
+        effects::apply_effects(&mut frame, &fx, 1.35, &mut effects::FxState::default());
+        let mut out = format!("P6\n{} {}\n255\n", frame.w, frame.h).into_bytes();
+        for px in frame.data.chunks(4) {
+            out.extend_from_slice(&px[..3]);
+        }
+        std::fs::write(&args[pos + 1], out).unwrap();
+        return Ok(());
+    }
+
+    let initial_files: Vec<PathBuf> =
+        args.iter().filter(|a| !a.starts_with('-')).map(PathBuf::from).collect();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1080.0, 680.0])
+            .with_title(format!("cybergrunge video v{}", update::APP_VERSION)),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "cybergrunge video",
+        options,
+        Box::new(move |cc| {
+            style(&cc.egui_ctx);
+            Ok(Box::new(App::new(initial_files)))
+        }),
+    )
+}

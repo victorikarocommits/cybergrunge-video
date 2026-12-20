@@ -1,0 +1,29 @@
+[package]
+name = "cybergrunge-video"
+version = "1.0.0"
+edition = "2021"
+description = "cybergrunge video — editor de vídeo simplificado estilo CapCut/Clipchamp, cheio de distorção"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.32", features = ["default"] }
+egui = "0.32"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1"
+arboard = "3"
+
+[build-dependencies]
+winres = "0.1"
+
+# Segundo binário: o atualizador separado — o app principal não
+# consegue se substituir sozinho no Windows, então fecha e lança
+# este programa, que baixa o código do GitHub, recompila, instala
+# e relança o app.
+[[bin]]
+name = "cybergrunge-video-updater"
+path = "src/bin/updater.rs"
+
+[profile.release]
+opt-level = 3
