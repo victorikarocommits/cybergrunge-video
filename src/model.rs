@@ -178,6 +178,7 @@ pub enum EffectKind {
     RollingShutter,
     ZoomBlur,
     MotionBlur,
+    GrossBeatFx,
     // cor / ajustes (menu Ajustes + Imagem do cybergrunge)
     Negative,
     Posterize,
@@ -292,6 +293,7 @@ impl EffectKind {
             RollingShutter => "Rolling Shutter",
             ZoomBlur => "Zoom Blur",
             MotionBlur => "Motion Blur",
+            GrossBeatFx => "Gross Beat (tempo)",
             Negative => "Negativo",
             Posterize => "Posterizar",
             Threshold => "Limiar",
@@ -356,7 +358,7 @@ impl EffectKind {
         use EffectKind::*;
         match self {
             Echo | FeedbackZoom | GhostBlend | Stutter | TemporalSlitscan | Strobe | Flicker
-            | RollingShutter | ZoomBlur | MotionBlur => "Só vídeo",
+            | RollingShutter | ZoomBlur | MotionBlur | GrossBeatFx => "Só vídeo",
             Negative | Posterize | Threshold | HueRotate | Neon | Solarize | DuotonePurple
             | Tritone | GradientMap | Sepia | EdgeNeon | Sobel | Emboss | ExposureFx
             | LevelsFx | CurvesFx | ColorBalanceFx | RecolorFx | TemperatureFx | VibranceFx
@@ -379,7 +381,7 @@ impl EffectKind {
             CompressionArtifacts, GlitchBars, ShuffleLines, Shake, ZoomPulse, Mirror,
             Kaleidoscope, Fisheye, Slitscan, Rotate, Interlace, Acid, HueByLine, ChannelSwap,
             Echo, FeedbackZoom, GhostBlend, Stutter, TemporalSlitscan, Strobe, Flicker,
-            RollingShutter, ZoomBlur, MotionBlur,
+            RollingShutter, ZoomBlur, MotionBlur, GrossBeatFx,
             Negative, Posterize, Threshold, HueRotate, Neon, Solarize, DuotonePurple, Tritone,
             GradientMap, Sepia, EdgeNeon, Sobel, Emboss, ExposureFx, LevelsFx, CurvesFx,
             ColorBalanceFx, RecolorFx, TemperatureFx, VibranceFx, BlackWhiteFx, DesaturateFx,
@@ -399,6 +401,7 @@ impl EffectKind {
                 | EffectKind::GhostBlend
                 | EffectKind::Stutter
                 | EffectKind::TemporalSlitscan
+                | EffectKind::GrossBeatFx
         )
     }
 }
@@ -445,6 +448,7 @@ impl EffectKind {
             }
             HueRotate | HueByLine | Acid => ["Velocidade", "Giro de matiz", "Mistura"],
             RecolorFx => ["Matiz", "Saturação", "Mistura"],
+            GrossBeatFx => ["Preset", "Tamanho do ciclo", "Mistura"],
             ExposureFx | LevelsFx | CurvesFx | ColorBalanceFx | TemperatureFx
             | VibranceFx | ShadowsHighlightsFx | HdrFx => ["Variação", "Força da cor", "Mistura"],
             BlurFx | SharpenFx => ["Variação", "Raio", "Mistura"],

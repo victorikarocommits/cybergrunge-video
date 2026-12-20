@@ -101,7 +101,12 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
     if effects.iter().any(|e| e.enabled && e.kind.is_stateful()) {
         state.prev = Some(frame.clone());
         state.history.push_back(frame.clone());
-        while state.history.len() > 16 {
+        let cap = if effects.iter().any(|e| e.enabled && e.kind == EffectKind::GrossBeatFx) {
+            90
+        } else {
+            16
+        };
+        while state.history.len() > cap {
             state.history.pop_front();
         }
     }
@@ -737,6 +742,78 @@ where
                 row[i + 3] = 255;
             }
         });
+}
+
+pub const GROSS_BEAT_PRESETS: [&str; 30] = [
+    "Normal", "Half-Time", "Double-Time", "Stutter 4", "Stutter 8", "Reverse",
+    "Reverse Fatiado", "Scratch", "Gate", "Freeze Steps", "Ping-Pong", "Tape Stop",
+    "Tape Start", "Stutter 2", "Stutter 16", "Gate 8", "Gate Suave", "Reverse 2x",
+    "Scratch Rápido", "Half + Reverse", "Freeze Longo", "Steps 8", "Steps 16",
+    "Bounce", "Elástico", "Degrau", "Loop Curto", "Loop Metade", "Atraso Eco",
+    "Caos",
+];
+
+/// Gross Beat de vídeo: remapeia a fase dentro do ciclo (0..1),
+/// igual aos envelopes de tempo do Gross Beat do FL Studio.
+/// Retorna None no Gate fechado (frame preto).
+pub fn gross_beat_phase(preset: usize, phase: f32) -> Option<f32> {
+    let p = phase.rem_euclid(1.0);
+    let tri = |x: f32| {
+        let x = x.rem_euclid(2.0);
+        if x < 1.0 { x } else { 2.0 - x }
+    };
+    let slice_rev = |n: f32| {
+        let slice = (p * n).floor() / n;
+        slice + (1.0 / n - (p - slice))
+    };
+    Some(match preset {
+        1 => p * 0.5,
+        2 => (p * 2.0) % 1.0,
+        3 => p % 0.25,
+        4 => p % 0.125,
+        5 => 1.0 - p,
+        6 => slice_rev(4.0),
+        7 => tri(p * 2.0),
+        8 => {
+            if (p * 4.0) % 1.0 < 0.5 { p } else { return None; }
+        }
+        9 => (p * 4.0).floor() / 4.0,
+        10 => tri(p * 4.0),
+        11 => p * p,
+        12 => p.sqrt(),
+        13 => p % 0.5,
+        14 => p % 0.0625,
+        15 => {
+            if (p * 8.0) % 1.0 < 0.5 { p } else { return None; }
+        }
+        16 => {
+            if p < 0.75 { p } else { return None; }
+        }
+        17 => (1.0 - p * 2.0).rem_euclid(1.0),
+        18 => tri(p * 6.0),
+        19 => {
+            if p < 0.5 { p * 0.5 } else { 1.0 - (p - 0.5) }
+        }
+        20 => (p * 2.0).floor() / 2.0,
+        21 => (p * 8.0).floor() / 8.0,
+        22 => (p * 16.0).floor() / 16.0,
+        23 => tri(p * 3.0),
+        24 => p + (p * std::f32::consts::TAU).sin() * 0.12,
+        25 => {
+            let steps = [0.0, 0.5, 0.25, 0.75];
+            steps[((p * 4.0) as usize).min(3)] + (p % 0.25)
+        }
+        26 => p % 0.1,
+        27 => {
+            if p < 0.5 { p } else { p - 0.5 }
+        }
+        28 => (p - 0.25).rem_euclid(1.0),
+        29 => {
+            let steps = [0.7, 0.1, 0.9, 0.3, 0.5, 0.0, 0.8, 0.2];
+            steps[((p * 8.0) as usize).min(7)] + (p % 0.125)
+        }
+        _ => p,
+    })
 }
 
 pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &mut FxState) {
@@ -1410,6 +1487,39 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
                             }
                         }
                     });
+                }
+            }
+        }
+        GrossBeatFx => {
+            // tempo remapeado por preset, com buffer de atraso de
+            // 1 ciclo p/ qualquer padrão (inclusive "futuro") sair exato
+            let params = PARAMS.with(|p| p.get());
+            let preset = ((params[0] / 100.0) * 29.0).round().clamp(0.0, 29.0) as usize;
+            let cycle = 0.25 + (params[1] / 100.0) * 0.75; // 0,25s–1s
+            let phase = ((t / cycle as f64) % 1.0) as f32;
+            match gross_beat_phase(preset, phase) {
+                None => {
+                    for px in frame.data.chunks_exact_mut(4) {
+                        px[0] = 0;
+                        px[1] = 0;
+                        px[2] = 0;
+                    }
+                }
+                Some(src) => {
+                    let back_secs = (phase - src + 1.0) * cycle;
+                    let back = (back_secs * 30.0).round() as usize;
+                    if back > 0 && !state.history.is_empty() {
+                        let idx = state.history.len().saturating_sub(back);
+                        if let Some(old) = state.history.get(idx) {
+                            if old.w == frame.w && old.h == frame.h {
+                                let old = old.clone();
+                                for i in 0..frame.data.len() {
+                                    frame.data[i] =
+                                        mix(frame.data[i] as f32, old.data[i] as f32, amt) as u8;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2125,6 +2235,15 @@ pub fn demo_frame(w: u32, h: u32, t: f64) -> Frame {
 mod tests {
     use super::*;
     use crate::model::EffectKind;
+
+    #[test]
+    fn gross_beat_presets() {
+        assert_eq!(gross_beat_phase(0, 0.3), Some(0.3));
+        assert_eq!(gross_beat_phase(1, 0.8), Some(0.4));
+        assert_eq!(gross_beat_phase(5, 0.25), Some(0.75));
+        assert_eq!(gross_beat_phase(8, 0.2), None);
+        assert!(gross_beat_phase(3, 0.9).unwrap() < 0.25);
+    }
 
     #[test]
     fn transform_scales_and_moves_media() {

@@ -31,6 +31,13 @@ use std::time::{Duration, Instant};
 // elétrico só em seleção/ação principal/indicador ativo.
 /// Cor de destaque (configurações): padrão roxo elétrico #A855F7.
 static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xA855F7);
+/// Novidades mostradas ao abrir depois de atualizar.
+/// Atualizar esta lista a cada versão nova.
+const RELEASE_NOTES: &[&str] = &[
+    "Gross Beat (tempo): efeito novo em Só vídeo, com 30 presets de manipulação de tempo — Half-Time, Stutter, Reverse, Scratch, Gate, Tape Stop e mais.",
+    "Ao abrir depois de atualizar, o app mostra as novidades da versão (esta janela).",
+];
+
 fn accent() -> egui::Color32 {
     let v = ACCENT_RGB.load(Ordering::Relaxed);
     egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
@@ -124,6 +131,7 @@ struct App {
     update_rx: Option<Receiver<Result<update::Version, String>>>,
     update_available: Option<update::Version>,
     update_dialog: bool,
+    show_release_notes: bool,
     update_manual: bool,
     // UI estilo NOISE (referência do Victor)
     left_mode: u8,   // 0 mídia, 1 presets
@@ -215,6 +223,27 @@ impl App {
             update_rx: Some(update_rx),
             update_available: None,
             update_dialog: false,
+            show_release_notes: {
+                let seen = std::env::current_exe()
+                    .ok()
+                    .and_then(|e| e.parent().map(|d| d.join(".cgv-last-version")))
+                    .and_then(|p| std::fs::read_to_string(p).ok());
+                match seen {
+                    Some(v) => v.trim() != update::fmt_version(update::APP_VERSION),
+                    None => {
+                        // primeira abertura: guarda a versão sem mostrar nada
+                        if let Ok(exe) = std::env::current_exe() {
+                            if let Some(dir) = exe.parent() {
+                                let _ = std::fs::write(
+                                    dir.join(".cgv-last-version"),
+                                    update::fmt_version(update::APP_VERSION),
+                                );
+                            }
+                        }
+                        false
+                    }
+                }
+            },
             update_manual: false,
             left_mode: 0,
             right_tab: 0,
@@ -381,6 +410,53 @@ impl App {
             });
         if !open {
             self.update_dialog = false;
+        }
+    }
+
+    /// Novidades da versão: aparece uma vez ao abrir depois de
+    /// atualizar (versão guardada ao lado do .exe difere da atual).
+    fn release_notes_window(&mut self, ctx: &egui::Context) {
+        if !self.show_release_notes {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new(format!(
+            "Novidades da v{}",
+            update::fmt_version(update::APP_VERSION)
+        ))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            for line in RELEASE_NOTES {
+                ui.label(format!("• {line}"));
+            }
+            ui.add_space(10.0);
+            let btn = egui::Button::new(
+                egui::RichText::new("Bora editar").strong().color(egui::Color32::WHITE),
+            )
+            .fill(accent())
+            .min_size(egui::vec2(ui.available_width(), 34.0));
+            if ui.add(btn).clicked() {
+                self.dismiss_release_notes();
+            }
+        });
+        if !open {
+            self.dismiss_release_notes();
+        }
+    }
+
+    fn dismiss_release_notes(&mut self) {
+        self.show_release_notes = false;
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let _ = std::fs::write(
+                    dir.join(".cgv-last-version"),
+                    update::fmt_version(update::APP_VERSION),
+                );
+            }
         }
     }
 
@@ -2263,6 +2339,17 @@ impl App {
                                                 .suffix("%"),
                                         );
                                     });
+                                    if clip.effects[i].kind == EffectKind::GrossBeatFx {
+                                        ui.label(egui::RichText::new("PRESETS").small().strong().color(muted()));
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (pi, name) in effects::GROSS_BEAT_PRESETS.iter().enumerate() {
+                                                let active = ((clip.effects[i].params[0] / 100.0) * 29.0).round() as usize == pi;
+                                                if ui.selectable_label(active, *name).clicked() {
+                                                    clip.effects[i].params[0] = pi as f32 / 29.0 * 100.0;
+                                                }
+                                            }
+                                        });
+                                    }
                                     if clip.effects[i].kind == EffectKind::RecolorFx {
                                         color_wheel(ui, &mut clip.effects[i].params);
                                     }
@@ -3800,6 +3887,7 @@ impl eframe::App for App {
         self.settings_window(ctx);
         self.start_screen(ctx);
         self.update_window(ctx);
+        self.release_notes_window(ctx);
         self.refresh_texture(ctx);
     }
 }
