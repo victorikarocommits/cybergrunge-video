@@ -636,3 +636,124 @@ fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
     }
     None
 }
+
+// ---------------------------------------------------------------- capa 3D
+
+pub struct Cover3dOpts {
+    pub front: PathBuf,
+    pub back: PathBuf,
+    pub duration: f64,
+    pub spins: f64, // voltas completas no clipe
+    pub cover_frac: f32,
+}
+
+pub enum CoverMsg {
+    Progress(u64, u64),
+    Done(Result<PathBuf, String>),
+}
+
+fn decode_image_square(path: &Path, size: u32) -> Result<Frame, String> {
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args(["-v", "error", "-i"])
+        .arg(path)
+        .args([
+            "-vf",
+            &format!("scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size}"),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("não consegui ler {}: {e}", path.display()))?;
+    let need = (size * size * 4) as usize;
+    if out.stdout.len() < need {
+        return Err(format!("não consegui ler a imagem {}", path.display()));
+    }
+    Ok(Frame {
+        w: size,
+        h: size,
+        data: out.stdout[..need].to_vec(),
+    })
+}
+
+/// Gera o clipe da capa girando em 3D (frente/verso) como MP4
+/// temporário; o app importa ele como clipe normal da timeline.
+pub fn spawn_cover3d(opts: Cover3dOpts, tx: Sender<CoverMsg>) {
+    std::thread::spawn(move || {
+        let result = generate_cover3d(&opts, &tx);
+        let _ = tx.send(CoverMsg::Done(result));
+    });
+}
+
+fn generate_cover3d(opts: &Cover3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let front = decode_image_square(&opts.front, 1024)?;
+    let back = decode_image_square(&opts.back, 1024)?;
+    let size = 1080u32;
+    let fps = 30.0f64;
+    let total = (opts.duration * fps).round().max(1.0) as u64;
+    let out_path = std::env::temp_dir().join(format!(
+        "cybergrunge-capa3d-{}.mp4",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args([
+        "-y", "-v", "error",
+        "-f", "rawvideo",
+        "-pix_fmt", "rgba",
+        "-s", &format!("{size}x{size}"),
+        "-r", "30",
+        "-i", "-",
+        "-an",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-crf", "18",
+        "-preset", "fast",
+    ])
+    .arg(&out_path)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("não consegui abrir o FFmpeg: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("sem stdin do FFmpeg")?;
+    for i in 0..total {
+        let t = i as f64 / total as f64;
+        let angle = (t * opts.spins * std::f64::consts::TAU) as f32;
+        let frame = crate::effects::render_cover3d(
+            &front,
+            &back,
+            angle,
+            size,
+            opts.cover_frac,
+            [0, 0, 0],
+        );
+        stdin
+            .write_all(&frame.data)
+            .map_err(|e| format!("erro gerando a capa 3D: {e}"))?;
+        if i % 10 == 0 {
+            let _ = tx.send(CoverMsg::Progress(i, total));
+        }
+    }
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|e| format!("erro gerando a capa 3D: {e}"))?;
+    if !status.success() || !out_path.is_file() {
+        return Err("a geração da capa 3D falhou".into());
+    }
+    Ok(out_path)
+}

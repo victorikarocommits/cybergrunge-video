@@ -13,7 +13,7 @@ mod render;
 mod update;
 
 use effects::Frame;
-use media::{AudioPreview, Preview, PreviewCmd, SetupMsg};
+use media::{AudioPreview, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
 use model::{
     fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
     FitMode, MediaKind, Project, TextAnim, TextPos, Transition, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
@@ -113,6 +113,15 @@ struct App {
     settings_open: bool,
     show_start: bool,
     export_started: Option<Instant>,
+    // gerador de capa 3D (frente/verso girando)
+    cover_open: bool,
+    cover_front: Option<PathBuf>,
+    cover_back: Option<PathBuf>,
+    cover_duration: f64,
+    cover_spins: f64,
+    cover_frac: f32,
+    cover_rx: Option<Receiver<CoverMsg>>,
+    cover_progress: (u64, u64),
 }
 
 impl App {
@@ -189,6 +198,14 @@ impl App {
             settings_open: false,
             show_start: true,
             export_started: None,
+            cover_open: false,
+            cover_front: None,
+            cover_back: None,
+            cover_duration: 10.0,
+            cover_spins: 5.0,
+            cover_frac: 0.72,
+            cover_rx: None,
+            cover_progress: (0, 0),
         }
     }
 
@@ -877,6 +894,13 @@ impl App {
                     {
                         self.add_files(paths);
                     }
+                }
+                if ui
+                    .button("💿 Capa 3D")
+                    .on_hover_text("gera capa de álbum girando em 3D (frente e verso)")
+                    .clicked()
+                {
+                    self.cover_open = true;
                 }
                 if ui.button("💾 Salvar projeto").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
@@ -2420,6 +2444,126 @@ impl App {
         self.export_open = open;
     }
 
+    fn cover_window(&mut self, ctx: &egui::Context) {
+        if !self.cover_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("💿 CAPA 3D — frente e verso girando")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.label("Escolhe a frente e o verso da capa; o clipe girando cai na timeline.");
+                ui.add_space(6.0);
+                for (label, slot) in [
+                    ("Frente", &mut self.cover_front),
+                    ("Verso", &mut self.cover_back),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(label).strong());
+                        let name = slot
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "nenhuma imagem".into());
+                        ui.label(egui::RichText::new(name).color(MUTED));
+                        if ui.button("Escolher...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Imagem", IMAGE_EXTS)
+                                .pick_file()
+                            {
+                                *slot = Some(path);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Duração");
+                    ui.add(egui::Slider::new(&mut self.cover_duration, 2.0..=30.0).suffix("s"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Voltas");
+                    ui.add(egui::Slider::new(&mut self.cover_spins, 0.5..=20.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Tamanho da capa");
+                    let mut pct = self.cover_frac * 100.0;
+                    if ui.add(egui::Slider::new(&mut pct, 30.0..=95.0).suffix("%")).changed() {
+                        self.cover_frac = pct / 100.0;
+                    }
+                });
+                ui.add_space(8.0);
+                if self.cover_rx.is_some() {
+                    let (done, total) = self.cover_progress;
+                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .fill(accent())
+                            .text(format!("gerando capa 3D... {done}/{total} frames")),
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                } else {
+                    let ready = self.cover_front.is_some() && self.cover_back.is_some();
+                    let btn = egui::Button::new(
+                        egui::RichText::new("Gerar capa girando")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(accent())
+                    .min_size(egui::vec2(ui.available_width(), 36.0));
+                    if ui.add_enabled(ready, btn).clicked() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        media::spawn_cover3d(
+                            Cover3dOpts {
+                                front: self.cover_front.clone().unwrap(),
+                                back: self.cover_back.clone().unwrap(),
+                                duration: self.cover_duration,
+                                spins: self.cover_spins,
+                                cover_frac: self.cover_frac,
+                            },
+                            tx,
+                        );
+                        self.cover_rx = Some(rx);
+                        self.cover_progress = (0, 0);
+                    }
+                    if !ready {
+                        ui.label(egui::RichText::new("escolhe as duas imagens pra gerar").small().color(MUTED));
+                    }
+                }
+            });
+        self.cover_open = open;
+    }
+
+    fn poll_cover(&mut self) {
+        let Some(rx) = &self.cover_rx else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(CoverMsg::Progress(done, total)) => {
+                    self.cover_progress = (done, total);
+                }
+                Ok(CoverMsg::Done(result)) => {
+                    self.cover_rx = None;
+                    match result {
+                        Ok(path) => {
+                            self.cover_open = false;
+                            self.add_files(vec![path]);
+                            self.status = "capa 3D gerada e colocada na timeline 💿".into();
+                        }
+                        Err(e) => {
+                            self.status = e;
+                        }
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
@@ -2691,7 +2835,9 @@ impl eframe::App for App {
         self.right_panel(ctx);
         self.timeline(ctx);
         self.center(ctx);
+        self.poll_cover();
         self.export_window(ctx);
+        self.cover_window(ctx);
         self.settings_window(ctx);
         self.start_screen(ctx);
         self.update_window(ctx);
@@ -2780,6 +2926,35 @@ fn main() -> eframe::Result<()> {
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--cover3d") {
+        // --cover3d frente.png verso.png saida.mp4 [duracao] [voltas]
+        let opts = Cover3dOpts {
+            front: PathBuf::from(&args[pos + 1]),
+            back: PathBuf::from(&args[pos + 2]),
+            duration: args.get(pos + 4).and_then(|v| v.parse().ok()).unwrap_or(10.0),
+            spins: args.get(pos + 5).and_then(|v| v.parse().ok()).unwrap_or(5.0),
+            cover_frac: 0.72,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        media::spawn_cover3d(opts, tx);
+        let dest = PathBuf::from(&args[pos + 3]);
+        while let Ok(msg) = rx.recv() {
+            if let CoverMsg::Done(result) = msg {
+                match result {
+                    Ok(path) => {
+                        std::fs::copy(&path, &dest).unwrap();
+                        println!("capa 3D gerada em {}", dest.display());
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+                break;
             }
         }
         return Ok(());

@@ -84,6 +84,92 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
     state.count += 1;
 }
 
+fn sample_bilinear(frame: &Frame, u: f32, v: f32) -> [f32; 3] {
+    let x = (u * frame.w as f32 - 0.5).clamp(0.0, frame.w as f32 - 1.0);
+    let y = (v * frame.h as f32 - 0.5).clamp(0.0, frame.h as f32 - 1.0);
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let p00 = frame.px(x0, y0);
+    let p10 = frame.px(x0 + 1, y0);
+    let p01 = frame.px(x0, y0 + 1);
+    let p11 = frame.px(x0 + 1, y0 + 1);
+    let mut out = [0f32; 3];
+    for c in 0..3 {
+        out[c] = mix(
+            mix(p00[c] as f32, p10[c] as f32, fx),
+            mix(p01[c] as f32, p11[c] as f32, fx),
+            fy,
+        );
+    }
+    out
+}
+
+/// Capa de álbum girando em 3D (referência do Victor): plano quadrado
+/// girando no eixo vertical, frente de um lado e verso do outro,
+/// com perspectiva leve e sombreamento conforme o ângulo.
+/// `angle` em radianos (0 = frente reta pra câmera).
+pub fn render_cover3d(
+    front: &Frame,
+    back: &Frame,
+    angle: f32,
+    size: u32,
+    cover_frac: f32,
+    bg: [u8; 3],
+) -> Frame {
+    let mut out = Frame::new(size, size);
+    for i in 0..(size * size) as usize {
+        out.data[i * 4] = bg[0];
+        out.data[i * 4 + 1] = bg[1];
+        out.data[i * 4 + 2] = bg[2];
+        out.data[i * 4 + 3] = 255;
+    }
+    let half = size as f32 * cover_frac / 2.0; // meia-largura da capa
+    let cx = size as f32 / 2.0;
+    let cy = size as f32 / 2.0;
+    let focal = size as f32 * 2.2; // perspectiva leve, igual à referência
+    let (sin, cos) = angle.sin_cos();
+    let face_front = cos >= 0.0;
+    let tex = if face_front { front } else { back };
+    // sombreamento: de frente claro, de perfil escurece
+    let shade = 0.45 + 0.55 * cos.abs();
+    for y in 0..size {
+        let v = (y as f32 + 0.5 - cy) / focal;
+        for x in 0..size {
+            let u = (x as f32 + 0.5 - cx) / focal;
+            // inverso da projeção: u = X*cos/(focal + X*sin) * focal...
+            // X = u*focal / (cos - u*sin)
+            let denom = cos - u * sin;
+            if denom.abs() < 0.0001 {
+                continue;
+            }
+            let plane_x = u * focal / denom;
+            if plane_x.abs() > half {
+                continue;
+            }
+            let z = plane_x * sin;
+            let plane_y = v * (focal + z);
+            if plane_y.abs() > half {
+                continue;
+            }
+            // verso espelhado na textura pra ler certo quando vira
+            let tu = if face_front {
+                plane_x / (2.0 * half) + 0.5
+            } else {
+                0.5 - plane_x / (2.0 * half)
+            };
+            let tv = plane_y / (2.0 * half) + 0.5;
+            let rgb = sample_bilinear(tex, tu, tv);
+            let i = ((y * size + x) * 4) as usize;
+            out.data[i] = clamp255(rgb[0] * shade);
+            out.data[i + 1] = clamp255(rgb[1] * shade);
+            out.data[i + 2] = clamp255(rgb[2] * shade);
+        }
+    }
+    out
+}
+
 /// Transformação livre (Ctrl+T): escala a mídia em torno do centro
 /// (deslocado por ox/oy, em fração do canvas) com amostragem
 /// bilinear; fora da mídia fica preto. Igual na prévia e na

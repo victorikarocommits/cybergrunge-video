@@ -1,6 +1,6 @@
-; cybergrunge video — instalador Windows (Inno Setup, v2.1.0)
+; cybergrunge video — instalador Windows (Inno Setup, v2.2.0)
 ; ======================================================
-; Gera o CybergrungeVideo-Setup-v2.1.0.exe: assistente de instalação,
+; Gera o CybergrungeVideo-Setup-v2.2.0.exe: assistente de instalação,
 ; pasta padrão %LOCALAPPDATA%\Programs\cybergrunge-video (sem admin), atalhos no Menu Iniciar
 ; e na Área de Trabalho, e desinstalador (Painel de Controle).
 ;
@@ -10,10 +10,10 @@
 ;      (gera target\release\cybergrunge-video.exe e cybergrunge-video-updater.exe).
 ;   3. Abra este arquivo no Inno Setup Compiler e clique em Build >
 ;      Compile (ou rode: iscc cybergrunge-setup.iss).
-;   4. O instalador sai em installer\CybergrungeVideo-Setup-v2.1.0.exe.
+;   4. O instalador sai em installer\CybergrungeVideo-Setup-v2.2.0.exe.
 ;
 ; O instalador é PARA USAR o app (não instala o código-fonte). Para
-; compilar/desenvolver, use o zip cybergrunge-video-v2.1.0-windows.zip, que
+; compilar/desenvolver, use o zip cybergrunge-video-v2.2.0-windows.zip, que
 ; traz Cargo.toml + todos os src/*.rs.
 ;
 ; Os arquivos de origem abaixo são relativos à pasta deste .iss
@@ -21,8 +21,8 @@
 ; (assets\icon.ico) — o mesmo do .exe e da janela.
 
 #define MyAppName "cybergrunge video"
-#define MyAppVersion "2.1.0"
-#define MyAppVersionInfo "2.1.0.0"
+#define MyAppVersion "2.2.0"
+#define MyAppVersionInfo "2.2.0.0"
 #define MyAppPublisher "Victor Ícaro"
 #define MyAppURL "https://github.com/victorikarocommits/cybergrunge-video"
 #define MyAppExeName "cybergrunge-video.exe"
@@ -45,7 +45,7 @@ SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; O instalador sai na pasta installer\ (ao lado do projeto).
 OutputDir=installer
-OutputBaseFilename=CybergrungeVideo-Setup-v2.1.0
+OutputBaseFilename=CybergrungeVideo-Setup-v2.2.0
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
@@ -54,7 +54,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 ; Mostra a versão na tela do assistente.
-VersionInfoDescription=cybergrunge video v2.1.0 — editor de vídeo cyber grunge
+VersionInfoDescription=cybergrunge video v2.2.0 — editor de vídeo cyber grunge
 
 [Languages]
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"

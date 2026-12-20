@@ -136,3 +136,11 @@ com transporte, inspector com abas INSPECTOR/EFFECTS/AUDIO
 COLOR Exposure/Contrast), timeline com trilhas V3/V2/V1/A1/A2 e
 forma de onda, tela inicial NOISE, configurações com cor de
 destaque e exportação com RENDERING.../tempo decorrido/restante.
+
+## Capa 3D (v2.2.0)
+
+Botão **💿 Capa 3D** na barra superior: escolhe a imagem da frente
+e a do verso, duração, número de voltas e tamanho da capa — o app
+gera na hora o clipe da capa de álbum girando em 3D no eixo
+vertical (fundo preto, perspectiva leve, sombreamento por ângulo)
+e coloca na timeline como clipe normal, pronto pra receber efeitos.
