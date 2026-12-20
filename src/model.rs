@@ -403,16 +403,59 @@ impl EffectKind {
     }
 }
 
+fn default_params() -> [f32; 3] {
+    [50.0, 50.0, 100.0]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EffectInstance {
     pub kind: EffectKind,
     pub intensity: f32,
     pub enabled: bool,
+    /// Ajustes próprios do efeito (0..100): [velocidade/variação,
+    /// tamanho/detalhe, mistura com o original].
+    #[serde(default = "default_params")]
+    pub params: [f32; 3],
 }
 
 impl EffectInstance {
     pub fn new(kind: EffectKind, intensity: f32) -> Self {
-        Self { kind, intensity, enabled: true }
+        Self { kind, intensity, enabled: true, params: default_params() }
+    }
+}
+
+impl EffectKind {
+    /// Nomes dos ajustes próprios de cada efeito (estilo Clipchamp).
+    pub fn param_names(self) -> [&'static str; 3] {
+        use EffectKind::*;
+        match self {
+            Posterize | QuantizeFx => ["Níveis", "Contraste", "Mistura"],
+            Threshold => ["Limiar", "Suavidade", "Mistura"],
+            Pixelate => ["Velocidade", "Tamanho do pixel", "Mistura"],
+            Glitch | Datamosh | Databending | SignalCorruption | GlitchBars => {
+                ["Velocidade", "Tamanho dos blocos", "Mistura"]
+            }
+            RgbSplit | ChromaticRadial => ["Velocidade", "Distância RGB", "Mistura"],
+            Vhs | VhsJitter | Crt | Scanlines | Interlace => {
+                ["Velocidade", "Espaçamento", "Mistura"]
+            }
+            Grain | FilmGrain | TvStatic => ["Velocidade", "Tamanho do grão", "Mistura"],
+            Echo | GhostBlend | FeedbackZoom | MotionBlur | ZoomBlur => {
+                ["Velocidade", "Comprimento do rastro", "Mistura"]
+            }
+            HueRotate | HueByLine | Acid => ["Velocidade", "Giro de matiz", "Mistura"],
+            ExposureFx | LevelsFx | CurvesFx | ColorBalanceFx | RecolorFx | TemperatureFx
+            | VibranceFx | ShadowsHighlightsFx | HdrFx => ["Variação", "Força da cor", "Mistura"],
+            BlurFx | SharpenFx => ["Variação", "Raio", "Mistura"],
+            Halftone | Ascii | DitherBayer | DitherFloyd => ["Variação", "Tamanho da célula", "Mistura"],
+            Wave | Ripple | Twirl | Warp | Bulge | Pinch | Melt | Fisheye => {
+                ["Velocidade", "Tamanho da onda", "Mistura"]
+            }
+            Shake | Strobe | Flicker | RollingShutter | ZoomPulse => {
+                ["Velocidade", "Amplitude", "Mistura"]
+            }
+            _ => ["Velocidade", "Tamanho / detalhe", "Mistura"],
+        }
     }
 }
 
@@ -440,28 +483,90 @@ fn default_white() -> [u8; 3] {
     [255, 255, 255]
 }
 
-/// Modo de mesclagem do clipe sobre o fundo preto (inspector).
+/// Modo de mesclagem da camada (estilo Photoshop, igual ao photo).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlendMode {
     #[default]
     Normal,
+    Dissolve,
+    Darken,
     Multiply,
+    ColorBurn,
+    LinearBurn,
+    DarkerColor,
+    Lighten,
     Screen,
+    ColorDodge,
+    LinearDodge,
+    LighterColor,
+    Overlay,
+    SoftLight,
+    HardLight,
+    VividLight,
+    LinearLight,
+    PinLight,
+    HardMix,
     Difference,
+    Exclusion,
+    Subtract,
+    Divide,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
 }
 
 impl BlendMode {
     pub fn label(&self) -> &'static str {
         match self {
             BlendMode::Normal => "Normal",
-            BlendMode::Multiply => "Multiply",
-            BlendMode::Screen => "Screen",
-            BlendMode::Difference => "Difference",
+            BlendMode::Dissolve => "Dissolver",
+            BlendMode::Darken => "Escurecer",
+            BlendMode::Multiply => "Multiplicar",
+            BlendMode::ColorBurn => "Subexpor cor",
+            BlendMode::LinearBurn => "Subexpor linear",
+            BlendMode::DarkerColor => "Cor mais escura",
+            BlendMode::Lighten => "Clarear",
+            BlendMode::Screen => "Tela",
+            BlendMode::ColorDodge => "Sobreexpor cor",
+            BlendMode::LinearDodge => "Sobreexpor linear",
+            BlendMode::LighterColor => "Cor mais clara",
+            BlendMode::Overlay => "Sobrepor",
+            BlendMode::SoftLight => "Luz suave",
+            BlendMode::HardLight => "Luz direta",
+            BlendMode::VividLight => "Luz vívida",
+            BlendMode::LinearLight => "Luz linear",
+            BlendMode::PinLight => "Luz de pino",
+            BlendMode::HardMix => "Mistura sólida",
+            BlendMode::Difference => "Diferença",
+            BlendMode::Exclusion => "Exclusão",
+            BlendMode::Subtract => "Subtrair",
+            BlendMode::Divide => "Dividir",
+            BlendMode::Hue => "Matiz",
+            BlendMode::Saturation => "Saturação",
+            BlendMode::Color => "Cor",
+            BlendMode::Luminosity => "Luminosidade",
         }
     }
-    pub fn all() -> [BlendMode; 4] {
-        [BlendMode::Normal, BlendMode::Multiply, BlendMode::Screen, BlendMode::Difference]
+    pub fn all() -> &'static [BlendMode] {
+        use BlendMode::*;
+        &[
+            Normal, Dissolve, Darken, Multiply, ColorBurn, LinearBurn, DarkerColor, Lighten,
+            Screen, ColorDodge, LinearDodge, LighterColor, Overlay, SoftLight, HardLight,
+            VividLight, LinearLight, PinLight, HardMix, Difference, Exclusion, Subtract, Divide,
+            Hue, Saturation, Color, Luminosity,
+        ]
     }
+}
+
+/// Keyframe de animação do clipe (escala/posição/opacidade).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Keyframe {
+    pub t: f64, // segundos dentro do clipe
+    pub scale: f32,
+    pub x: f32,
+    pub y: f32,
+    pub opacity: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -551,6 +656,26 @@ pub struct Clip {
     pub opacity: f32, // 0..1 (inspector)
     #[serde(default)]
     pub blend: BlendMode,
+    /// Trilha: 0=V1 (base), 1=V2, 2=V3 (sobrepostas), 3=A2 (áudio extra)
+    #[serde(default)]
+    pub track: u8,
+    /// Início absoluto na timeline p/ trilhas sobrepostas (segundos)
+    #[serde(default)]
+    pub start_time: f64,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+    /// Recorte livre: [esquerda, topo, direita, baixo] em fração 0..0.9
+    #[serde(default)]
+    pub crop: [f32; 4],
+    /// Equalizador: [graves, médios, agudos] em dB (-12..12)
+    #[serde(default)]
+    pub eq: [f32; 3],
+    #[serde(default)]
+    pub compressor: bool,
+    #[serde(default)]
+    pub denoise: bool,
+    #[serde(default)]
+    pub normalize: bool,
     #[serde(default)]
     pub audio_visual: AudioVisual,
 }
@@ -622,6 +747,14 @@ impl Clip {
             reverse: false,
             opacity: 1.0,
             blend: BlendMode::Normal,
+            track: 0,
+            start_time: 0.0,
+            keyframes: Vec::new(),
+            crop: [0.0; 4],
+            eq: [0.0; 3],
+            compressor: false,
+            denoise: false,
+            normalize: false,
             audio_visual: AudioVisual::Wave,
         }
     }
@@ -691,14 +824,32 @@ impl Default for Project {
 }
 
 impl Project {
-    pub fn total_duration(&self) -> f64 {
-        self.clips.iter().map(|c| c.duration()).sum()
+    /// Duração da trilha base (V1, sequencial).
+    pub fn base_duration(&self) -> f64 {
+        self.clips.iter().filter(|c| c.track == 0).map(|c| c.duration()).sum()
     }
+    pub fn total_duration(&self) -> f64 {
+        let overlay_end = self
+            .clips
+            .iter()
+            .filter(|c| c.track > 0)
+            .map(|c| c.start_time + c.duration())
+            .fold(0.0f64, f64::max);
+        self.base_duration().max(overlay_end)
+    }
+    /// Clipe da trilha base no tempo t.
     pub fn clip_at(&self, t: f64) -> Option<(usize, f64, f64)> {
         let mut start = 0.0;
-        for (i, c) in self.clips.iter().enumerate() {
-            let d = c.duration();
-            if t < start + d || i == self.clips.len() - 1 {
+        let base: Vec<usize> = self
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.track == 0)
+            .map(|(i, _)| i)
+            .collect();
+        for (pos, &i) in base.iter().enumerate() {
+            let d = self.clips[i].duration();
+            if t < start + d || pos == base.len() - 1 {
                 return Some((i, start, (t - start).clamp(0.0, d)));
             }
             start += d;
@@ -706,7 +857,31 @@ impl Project {
         None
     }
     pub fn clip_start(&self, idx: usize) -> f64 {
-        self.clips.iter().take(idx).map(|c| c.duration()).sum()
+        if self.clips[idx].track > 0 {
+            return self.clips[idx].start_time;
+        }
+        self.clips
+            .iter()
+            .take(idx)
+            .filter(|c| c.track == 0)
+            .map(|c| c.duration())
+            .sum()
+    }
+    /// Clipes sobrepostos (V2/V3) ativos no tempo t, em ordem de trilha.
+    pub fn overlays_at(&self, t: f64) -> Vec<usize> {
+        let mut v: Vec<usize> = self
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                (c.track == 1 || c.track == 2)
+                    && t >= c.start_time
+                    && t < c.start_time + c.duration()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        v.sort_by_key(|&i| self.clips[i].track);
+        v
     }
     pub fn split_at(&mut self, t: f64, new_id: u64) -> Option<usize> {
         let (idx, _start, local) = self.clip_at(t)?;

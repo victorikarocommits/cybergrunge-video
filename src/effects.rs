@@ -46,6 +46,14 @@ fn lum(r: f32, g: f32, b: f32) -> f32 {
     0.299 * r + 0.587 * g + 0.114 * b
 }
 
+thread_local! {
+    /// Fator de tamanho/detalhe do efeito sendo aplicado (param 2).
+    static DETAIL: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+fn detail() -> f32 {
+    DETAIL.with(|d| d.get())
+}
+
 /// Estado temporal dos efeitos que dependem de frames anteriores
 /// (eco, feedback, stutter, slitscan temporal). Um por clipe na
 /// exportação; na prévia, reseta ao buscar/trocar de clipe.
@@ -70,7 +78,21 @@ impl FxState {
 pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, state: &mut FxState) {
     for e in effects {
         if e.enabled && e.intensity > 0.5 {
-            apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t, state);
+            // ajustes próprios: velocidade (tempo), detalhe (fator
+            // guardado p/ efeitos de tamanho), mistura com o original
+            let speed = 0.25 + (e.params[0] / 100.0) * 2.75;
+            let detail = 0.3 + (e.params[1] / 100.0) * 1.7;
+            let mix_amt = (e.params[2] / 100.0).clamp(0.0, 1.0);
+            DETAIL.with(|d| d.set(detail));
+            if mix_amt < 0.999 {
+                let before = frame.clone();
+                apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
+                for i in 0..frame.data.len() {
+                    frame.data[i] = mix(before.data[i] as f32, frame.data[i] as f32, mix_amt) as u8;
+                }
+            } else {
+                apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
+            }
         }
     }
     // guarda o resultado pros efeitos temporais do próximo frame
@@ -324,8 +346,43 @@ pub fn process_clip_frame(
     timeline_t: f64,
     state: &mut FxState,
 ) {
-    if clip.transform_active() {
-        apply_transform(frame, clip.transform_scale, clip.transform_x, clip.transform_y);
+    // recorte livre (crop) antes de tudo
+    if clip.crop.iter().any(|v| *v > 0.001) {
+        apply_crop(frame, clip.crop);
+    }
+    // keyframes animam escala/posição/opacidade
+    let (mut scale, mut tx, mut ty, mut kf_opacity) = (
+        clip.transform_scale,
+        clip.transform_x,
+        clip.transform_y,
+        clip.opacity,
+    );
+    if !clip.keyframes.is_empty() {
+        let mut kfs = clip.keyframes.clone();
+        kfs.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap());
+        let (a, b) = if local_t <= kfs[0].t {
+            (kfs[0], kfs[0])
+        } else if local_t >= kfs[kfs.len() - 1].t {
+            (kfs[kfs.len() - 1], kfs[kfs.len() - 1])
+        } else {
+            let mut pair = (kfs[0], kfs[0]);
+            for w in kfs.windows(2) {
+                if local_t >= w[0].t && local_t <= w[1].t {
+                    pair = (w[0], w[1]);
+                    break;
+                }
+            }
+            pair
+        };
+        let span = (b.t - a.t).max(0.0001);
+        let k = ((local_t - a.t) / span).clamp(0.0, 1.0) as f32;
+        scale = mix(a.scale, b.scale, k);
+        tx = mix(a.x, b.x, k);
+        ty = mix(a.y, b.y, k);
+        kf_opacity = mix(a.opacity, b.opacity, k);
+    }
+    if (scale - 1.0).abs() > 0.001 || tx.abs() > 0.001 || ty.abs() > 0.001 {
+        apply_transform(frame, scale, tx, ty);
     }
     if clip.adjustments_active() {
         adjust(frame, clip);
@@ -371,14 +428,11 @@ pub fn process_clip_frame(
         fade_to_black(frame, f as f32);
     }
 
-    // opacidade + modo de mesclagem (inspector), sobre o fundo preto
-    let op = clip.opacity.clamp(0.0, 1.0);
-    if op < 0.999 || clip.blend != BlendMode::Normal {
-        color(frame, |_x, _y, rgb| match clip.blend {
-            BlendMode::Normal | BlendMode::Multiply => rgb.map(|v| v * op),
-            BlendMode::Screen => rgb.map(|v| 255.0 - (255.0 - v) * op),
-            BlendMode::Difference => rgb.map(|v| (v - 255.0 * (1.0 - op)).abs()),
-        });
+    // opacidade (keyframe manda) sobre o fundo preto; a mesclagem
+    // de verdade acontece na composição de trilhas (blend_frames)
+    let op = kf_opacity.clamp(0.0, 1.0);
+    if clip.track == 0 && op < 0.999 {
+        fade_to_black(frame, op);
     }
 
     if !clip.text.trim().is_empty() {
@@ -415,6 +469,171 @@ pub fn process_clip_frame(
             &mut frame.data, frame.w, frame.h, &text, y, size, clip.text_color, clip.text_bg, x_off,
         );
     }
+}
+
+/// Recorte livre: corta as bordas (frações) e estica pro canvas.
+fn apply_crop(frame: &mut Frame, crop: [f32; 4]) {
+    let src = frame.clone();
+    let (w, h) = (frame.w as f32, frame.h as f32);
+    let x0 = crop[0].clamp(0.0, 0.9) * w;
+    let y0 = crop[1].clamp(0.0, 0.9) * h;
+    let x1 = w - crop[2].clamp(0.0, 0.9) * w;
+    let y1 = h - crop[3].clamp(0.0, 0.9) * h;
+    if x1 - x0 < 8.0 || y1 - y0 < 8.0 {
+        return;
+    }
+    remap(frame, |x, y| {
+        (
+            x0 + (x / w) * (x1 - x0),
+            y0 + (y / h) * (y1 - y0),
+        )
+    });
+    let _ = src;
+}
+
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    if (max - min).abs() < 0.0001 {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    } / 6.0;
+    (h, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
+    if s < 0.0001 {
+        return [l * 255.0; 3];
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let f = |mut t: f32| {
+        t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [f(h + 1.0 / 3.0) * 255.0, f(h) * 255.0, f(h - 1.0 / 3.0) * 255.0]
+}
+
+/// Mescla a camada sobreposta sobre a base (modos estilo Photoshop).
+pub fn blend_frames(base: &mut Frame, over: &Frame, mode: BlendMode, opacity: f32, seed: i64) {
+    let op = opacity.clamp(0.0, 1.0);
+    let (bw, bh) = (base.w, base.h);
+    base.data
+        .par_chunks_mut((bw * 4) as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..bw {
+                let u = x as f32 / bw as f32;
+                let v = y as f32 / bh as f32;
+                let o = sample_bilinear(over, u, v);
+                let i = (x * 4) as usize;
+                let b = [row[i] as f32, row[i + 1] as f32, row[i + 2] as f32];
+                let blended: [f32; 3] = match mode {
+                    BlendMode::Normal => o,
+                    BlendMode::Dissolve => {
+                        if hash01(x as i64, y as i64, seed) < op { o } else { b }
+                    }
+                    BlendMode::Darken => [b[0].min(o[0]), b[1].min(o[1]), b[2].min(o[2])],
+                    BlendMode::Multiply => [b[0] * o[0] / 255.0, b[1] * o[1] / 255.0, b[2] * o[2] / 255.0],
+                    BlendMode::ColorBurn => b.map(|bv| {
+                        let ov = o[b.iter().position(|v| *v == bv).unwrap_or(0)].max(1.0);
+                        255.0 - (255.0 - bv) * 255.0 / ov
+                    }),
+                    BlendMode::LinearBurn => [b[0] + o[0] - 255.0, b[1] + o[1] - 255.0, b[2] + o[2] - 255.0],
+                    BlendMode::DarkerColor => {
+                        if lum(b[0], b[1], b[2]) <= lum(o[0], o[1], o[2]) { b } else { o }
+                    }
+                    BlendMode::Lighten => [b[0].max(o[0]), b[1].max(o[1]), b[2].max(o[2])],
+                    BlendMode::Screen => [
+                        255.0 - (255.0 - b[0]) * (255.0 - o[0]) / 255.0,
+                        255.0 - (255.0 - b[1]) * (255.0 - o[1]) / 255.0,
+                        255.0 - (255.0 - b[2]) * (255.0 - o[2]) / 255.0,
+                    ],
+                    BlendMode::ColorDodge => [
+                        b[0] * 255.0 / (255.0 - o[0]).max(1.0),
+                        b[1] * 255.0 / (255.0 - o[1]).max(1.0),
+                        b[2] * 255.0 / (255.0 - o[2]).max(1.0),
+                    ],
+                    BlendMode::LinearDodge => [b[0] + o[0], b[1] + o[1], b[2] + o[2]],
+                    BlendMode::LighterColor => {
+                        if lum(b[0], b[1], b[2]) >= lum(o[0], o[1], o[2]) { b } else { o }
+                    }
+                    BlendMode::Overlay => [0, 1, 2].map(|c| {
+                        if b[c] < 128.0 { 2.0 * b[c] * o[c] / 255.0 } else { 255.0 - 2.0 * (255.0 - b[c]) * (255.0 - o[c]) / 255.0 }
+                    }),
+                    BlendMode::SoftLight => [0, 1, 2].map(|c| {
+                        let (bv, ov) = (b[c] / 255.0, o[c] / 255.0);
+                        ((1.0 - 2.0 * ov) * bv * bv + 2.0 * ov * bv) * 255.0
+                    }),
+                    BlendMode::HardLight => [0, 1, 2].map(|c| {
+                        if o[c] < 128.0 { 2.0 * b[c] * o[c] / 255.0 } else { 255.0 - 2.0 * (255.0 - b[c]) * (255.0 - o[c]) / 255.0 }
+                    }),
+                    BlendMode::VividLight => [0, 1, 2].map(|c| {
+                        if o[c] < 128.0 {
+                            255.0 - (255.0 - b[c]) * 255.0 / (2.0 * o[c]).max(1.0)
+                        } else {
+                            b[c] * 255.0 / (2.0 * (255.0 - o[c])).max(1.0)
+                        }
+                    }),
+                    BlendMode::LinearLight => [b[0] + 2.0 * o[0] - 255.0, b[1] + 2.0 * o[1] - 255.0, b[2] + 2.0 * o[2] - 255.0],
+                    BlendMode::PinLight => [0, 1, 2].map(|c| {
+                        if o[c] < 128.0 { b[c].min(2.0 * o[c]) } else { b[c].max(2.0 * o[c] - 255.0) }
+                    }),
+                    BlendMode::HardMix => [0, 1, 2].map(|c| if b[c] + o[c] < 255.0 { 0.0 } else { 255.0 }),
+                    BlendMode::Difference => [(b[0] - o[0]).abs(), (b[1] - o[1]).abs(), (b[2] - o[2]).abs()],
+                    BlendMode::Exclusion => [0, 1, 2].map(|c| b[c] + o[c] - 2.0 * b[c] * o[c] / 255.0),
+                    BlendMode::Subtract => [b[0] - o[0], b[1] - o[1], b[2] - o[2]],
+                    BlendMode::Divide => [
+                        b[0] * 255.0 / o[0].max(1.0),
+                        b[1] * 255.0 / o[1].max(1.0),
+                        b[2] * 255.0 / o[2].max(1.0),
+                    ],
+                    BlendMode::Hue => {
+                        let (_, s, l) = rgb_to_hsl(b[0], b[1], b[2]);
+                        let (h, _, _) = rgb_to_hsl(o[0], o[1], o[2]);
+                        hsl_to_rgb(h, s, l)
+                    }
+                    BlendMode::Saturation => {
+                        let (h, _, l) = rgb_to_hsl(b[0], b[1], b[2]);
+                        let (_, s, _) = rgb_to_hsl(o[0], o[1], o[2]);
+                        hsl_to_rgb(h, s, l)
+                    }
+                    BlendMode::Color => {
+                        let (h, s, _) = rgb_to_hsl(o[0], o[1], o[2]);
+                        let (_, _, l) = rgb_to_hsl(b[0], b[1], b[2]);
+                        hsl_to_rgb(h, s, l)
+                    }
+                    BlendMode::Luminosity => {
+                        let (h, s, _) = rgb_to_hsl(b[0], b[1], b[2]);
+                        let (_, _, l) = rgb_to_hsl(o[0], o[1], o[2]);
+                        hsl_to_rgb(h, s, l)
+                    }
+                };
+                let a = if mode == BlendMode::Dissolve { 1.0 } else { op };
+                row[i] = clamp255(mix(b[0], blended[0], a));
+                row[i + 1] = clamp255(mix(b[1], blended[1], a));
+                row[i + 2] = clamp255(mix(b[2], blended[2], a));
+                row[i + 3] = 255;
+            }
+        });
 }
 
 fn fade_to_black(frame: &mut Frame, f: f32) {
@@ -526,7 +745,7 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
         Glitch => {
             let step = (t * 12.0).floor() as i64;
             remap(frame, |x, y| {
-                let band = (y / 26.0).floor() as i64;
+                let band = (y / (26.0 * detail())).floor() as i64;
                 let r = hash01(band, step, 7);
                 if r < amt * 0.55 {
                     let off = (hash01(band, step, 8) - 0.5) * 2.0 * amt * w * 0.14;
@@ -614,7 +833,7 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
         }
         Datamosh => {
             let step = (t * 6.0).floor() as i64;
-            let block = 18.0 + amt * 30.0;
+            let block = (18.0 + amt * 30.0) * detail();
             remap(frame, |x, y| {
                 let bx = (x / block).floor() as i64;
                 let by = (y / block).floor() as i64;

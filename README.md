@@ -155,3 +155,19 @@ e coloca na timeline como clipe normal, pronto pra receber efeitos.
 - Ícones do rail com nome, efeitos em lista organizada por
   categoria com busca, botão de apagar efeito dentro da linha.
 - Ctrl+scroll (e Ctrl +/-/0) dá zoom na interface.
+
+## v0.31.0
+
+- Cada efeito com ajustes próprios (velocidade/variação, tamanho/
+  detalhe, mistura) além da intensidade.
+- Camadas sobrepostas V2/V3 com os modos de mesclagem estilo
+  Photoshop (normal, dissolver, escurecer, multiplicar, sobrepor,
+  subexpor/sobreexpor, tela, luz direta, matiz, saturação...) e
+  trilha de áudio extra A2 mixada.
+- Barra de menus com dropdown (Arquivo/Editar/Exibir/Efeitos/Ajuda)
+  e painel de Ferramentas (selecionar, cortar, crop, texto,
+  mover/transformar, congelar frame com duração escolhida).
+- Keyframes de escala/posição/opacidade e rastrear movimento
+  (template matching gerando keyframes).
+- Ajuste de áudio por clipe: EQ 3 bandas, compressor, tirar
+  ruído e normalizar. Crop livre por bordas.

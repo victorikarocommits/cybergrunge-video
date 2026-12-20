@@ -125,6 +125,10 @@ struct App {
     cover_progress: (u64, u64),
     effect_search: String,
     loop_playback: bool,
+    tool: u8, // 0 selecionar 1 cortar 2 crop 3 texto 4 mover 5 congelar
+    track_rx: Option<Receiver<media::TrackMsg>>,
+    freeze_secs: f64,
+    overlay_cache: std::collections::HashMap<u64, (i64, Frame)>,
 }
 
 impl App {
@@ -212,6 +216,10 @@ impl App {
             cover_progress: (0, 0),
             effect_search: String::new(),
             loop_playback: false,
+            tool: 0,
+            track_rx: None,
+            freeze_secs: 3.0,
+            overlay_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -643,6 +651,33 @@ impl App {
         }
         let mut frame = raw.clone();
         effects::process_clip_frame(&mut frame, &clip, *local_t, *timeline_t, &mut self.fx_state);
+        // camadas V2/V3 compostas sobre a base (mesclagem do inspector)
+        let t = *timeline_t;
+        for idx in self.project.overlays_at(t) {
+            let oclip = self.project.clips[idx].clone();
+            let local = t - oclip.start_time;
+            let bucket = (local * 12.0) as i64;
+            let cached = self
+                .overlay_cache
+                .get(&oclip.id)
+                .filter(|(b, _)| *b == bucket)
+                .map(|(_, f)| f.clone());
+            let over = match cached {
+                Some(f) => Some(f),
+                None => {
+                    let f = media::extract_frame(&oclip, local, frame.w, frame.h);
+                    if let Some(f) = &f {
+                        self.overlay_cache.insert(oclip.id, (bucket, f.clone()));
+                    }
+                    f
+                }
+            };
+            if let Some(mut over) = over {
+                let mut st = effects::FxState::default();
+                effects::process_clip_frame(&mut over, &oclip, local, t, &mut st);
+                effects::blend_frames(&mut frame, &over, oclip.blend, oclip.opacity, (t * 24.0) as i64);
+            }
+        }
         self.set_texture(ctx, frame);
     }
 
@@ -807,7 +842,7 @@ impl App {
                 );
                 self.next_id += 1;
                 frozen.name = format!("{} (congelado)", clip.name);
-                frozen.out_sec = 3.0;
+                frozen.out_sec = self.freeze_secs;
                 frozen.effects = clip.effects.clone();
                 frozen.text = clip.text.clone();
                 self.spawn_thumb(&frozen);
@@ -815,7 +850,7 @@ impl App {
                 self.selected = Some(idx + 1);
                 let start = self.project.clip_start(idx + 1);
                 self.seek(start);
-                self.status = "frame congelado por 3s (ajusta a duração no corte)".into();
+                self.status = format!("frame congelado por {:.0}s", self.freeze_secs);
             }
             Err(e) => self.status = e,
         }
@@ -1048,6 +1083,178 @@ impl App {
     }
 
     /// Rail de ícones da esquerda (referência NOISE).
+    /// Barra de menus com dropdown (Arquivo/Editar/Exibir/Efeitos/Ajuda).
+    fn menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menu")
+            .frame(panel_frame(BG))
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.menu_button("Arquivo", |ui| {
+                        if ui.button("Novo projeto").clicked() {
+                            self.snapshot();
+                            self.project = Project::default();
+                            self.selected = None;
+                            self.playhead = 0.0;
+                            self.texture = None;
+                            ui.close_menu();
+                        }
+                        if ui.button("Abrir projeto (.cgv)...").clicked() {
+                            ui.close_menu();
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
+                                .pick_file()
+                            {
+                                if let Ok(text) = std::fs::read_to_string(&path) {
+                                    if let Ok(project) = serde_json::from_str::<Project>(&text) {
+                                        self.snapshot();
+                                        self.project = project;
+                                        self.next_id = self.project.clips.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                                        self.selected = if self.project.clips.is_empty() { None } else { Some(0) };
+                                        let clips = self.project.clips.clone();
+                                        for c in &clips { self.spawn_thumb(c); }
+                                        self.seek(0.0);
+                                        self.status = "projeto aberto".into();
+                                    }
+                                }
+                            }
+                        }
+                        if ui.button("Salvar projeto (.cgv)...").clicked() {
+                            ui.close_menu();
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Projeto cybergrunge video (.cgv)", &["cgv", "json"])
+                                .set_file_name("projeto.cgv")
+                                .save_file()
+                            {
+                                if let Ok(text) = serde_json::to_string_pretty(&self.project) {
+                                    let _ = std::fs::write(&path, text);
+                                    self.status = format!("projeto salvo em {}", path.display());
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Importar mídia...").clicked() {
+                            ui.close_menu();
+                            self.pick_media();
+                        }
+                        if ui.button("Capa 3D (frente e verso)...").clicked() {
+                            self.cover_open = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Exportar...").clicked() {
+                            self.export_open = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Sair").clicked() {
+                            std::process::exit(0);
+                        }
+                    });
+                    ui.menu_button("Editar", |ui| {
+                        if ui.button("Desfazer (Ctrl+Z)").clicked() {
+                            ui.close_menu();
+                            if let Some(prev) = self.undo.pop() {
+                                self.project = prev;
+                                self.status = "desfeito".into();
+                            }
+                        }
+                        if ui.button("Cortar no playhead (S)").clicked() {
+                            self.split_at_playhead();
+                            ui.close_menu();
+                        }
+                        if ui.button("Duplicar clipe").clicked() {
+                            self.duplicate_selected();
+                            ui.close_menu();
+                        }
+                        if ui.button("Apagar clipe (Delete)").clicked() {
+                            self.delete_selected();
+                            ui.close_menu();
+                        }
+                        if ui.button("Congelar frame").clicked() {
+                            self.freeze_frame();
+                            ui.close_menu();
+                        }
+                        if ui.button("Transformar mídia (Ctrl+T)").clicked() {
+                            self.enter_transform();
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Exibir", |ui| {
+                        if ui.button("Mídia").clicked() { self.left_mode = 0; ui.close_menu(); }
+                        if ui.button("Presets").clicked() { self.left_mode = 1; ui.close_menu(); }
+                        if ui.button("Ferramentas").clicked() { self.left_mode = 2; ui.close_menu(); }
+                        ui.separator();
+                        if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close_menu(); }
+                        if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close_menu(); }
+                        if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close_menu(); }
+                        ui.separator();
+                        if ui.button("Zoom da interface +").clicked() {
+                            ctx.set_zoom_factor((ctx.zoom_factor() * 1.1).clamp(0.6, 1.8));
+                            ui.close_menu();
+                        }
+                        if ui.button("Zoom da interface -").clicked() {
+                            ctx.set_zoom_factor((ctx.zoom_factor() / 1.1).clamp(0.6, 1.8));
+                            ui.close_menu();
+                        }
+                        if ui.button("Zoom da interface 100%").clicked() {
+                            ctx.set_zoom_factor(1.0);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Efeitos", |ui| {
+                        if ui.button("Aleatório").clicked() {
+                            self.random_effects();
+                            ui.close_menu();
+                        }
+                        if ui.button("Limpar efeitos do clipe").clicked() {
+                            if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                                self.snapshot();
+                                self.project.clips[sel].effects.clear();
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Aplicar pilha em todos").clicked() {
+                            if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                                let stack = self.project.clips[sel].effects.clone();
+                                self.snapshot();
+                                for c in &mut self.project.clips { c.effects = stack.clone(); }
+                            }
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Ajuda", |ui| {
+                        if ui.button("Verificar atualizações").clicked() {
+                            self.check_updates_manual();
+                            ui.close_menu();
+                        }
+                        if ui.button("Configurações").clicked() {
+                            self.settings_open = true;
+                            ui.close_menu();
+                        }
+                        ui.label(format!("cybergrunge video v{}", update::fmt_version(update::APP_VERSION)));
+                        ui.label("Espaço play/pause · S corta · Ctrl+T transforma");
+                        ui.label("Ctrl+scroll zoom da UI · setas navegam");
+                    });
+                });
+            });
+    }
+
+    fn pick_media(&mut self) {
+        let mut all: Vec<&str> = Vec::new();
+        all.extend(VIDEO_EXTS);
+        all.extend(IMAGE_EXTS);
+        all.extend(AUDIO_EXTS);
+        all.push("gif");
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter("Tudo (vídeo/imagem/GIF/áudio)", &all)
+            .add_filter("Vídeo", VIDEO_EXTS)
+            .add_filter("Imagem e GIF", IMAGE_EXTS)
+            .add_filter("Áudio / música", AUDIO_EXTS)
+            .pick_files()
+        {
+            self.add_files(paths);
+        }
+    }
+
     fn icon_rail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("rail")
             .resizable(false)
@@ -1055,9 +1262,10 @@ impl App {
             .frame(panel_frame(BG))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    let items: [(&str, &str); 5] = [
+                    let items: [(&str, &str); 6] = [
                         ("", "MÍDIA"),
                         ("", "PRESETS"),
+                        ("", "FERRAM."),
                         ("", "TEXTO"),
                         ("", "EFEITOS"),
                         ("", "CONFIG"),
@@ -1066,8 +1274,9 @@ impl App {
                         let active = match i {
                             0 => self.left_mode == 0,
                             1 => self.left_mode == 1,
-                            2 => self.right_tab == 0,
-                            3 => self.right_tab == 1,
+                            2 => self.left_mode == 2,
+                            3 => self.right_tab == 0,
+                            4 => self.right_tab == 1,
                             _ => self.settings_open,
                         };
                         let _ = icon;
@@ -1083,8 +1292,9 @@ impl App {
                             match i {
                                 0 => self.left_mode = 0,
                                 1 => self.left_mode = 1,
-                                2 => self.right_tab = 0,
-                                3 => self.right_tab = 1,
+                                2 => self.left_mode = 2,
+                                3 => self.right_tab = 0,
+                                4 => self.right_tab = 1,
                                 _ => self.settings_open = true,
                             }
                         }
@@ -1102,6 +1312,46 @@ impl App {
             .frame(panel_frame(PANEL))
             .show(ctx, |ui| {
               egui::ScrollArea::vertical().id_salt("left-scroll").show(ui, |ui| {
+                if self.left_mode == 2 {
+                    ui.label(egui::RichText::new("FERRAMENTAS").strong().color(accent()));
+                    ui.add_space(4.0);
+                    for (i, (name, desc)) in [
+                        ("Selecionar", "clica nos clipes e painéis"),
+                        ("Cortar", "corta o clipe no playhead (S)"),
+                        ("Crop", "recorte livre no inspector"),
+                        ("Texto", "legenda do clipe no inspector"),
+                        ("Mover / Transformar", "Ctrl+T: escala e posição"),
+                        ("Congelar frame", "frame parado vira clipe"),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let active = self.tool == i as u8;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("{name}\n{desc}"))
+                                .size(12.0)
+                                .color(if active { egui::Color32::WHITE } else { TEXT }),
+                        )
+                        .fill(if active { accent() } else { PANEL2 })
+                        .min_size(egui::vec2(ui.available_width(), 42.0));
+                        if ui.add(btn).clicked() {
+                            self.tool = i as u8;
+                            match i {
+                                1 => self.split_at_playhead(),
+                                2 => self.right_tab = 0,
+                                3 => self.right_tab = 0,
+                                4 => self.enter_transform(),
+                                5 => self.freeze_frame(),
+                                _ => {}
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.separator();
+                    ui.label("Duração do frame congelado");
+                    ui.add(egui::Slider::new(&mut self.freeze_secs, 0.5..=10.0).suffix("s"));
+                    return;
+                }
                 if self.left_mode == 0 {
                     // MEDIA LIBRARY (referência): categorias + grade
                     ui.horizontal(|ui| {
@@ -1384,7 +1634,7 @@ impl App {
                                 egui::ComboBox::from_id_salt("blend")
                                     .selected_text(clip.blend.label())
                                     .show_ui(ui, |ui| {
-                                        for b in BlendMode::all() {
+                                        for &b in BlendMode::all() {
                                             ui.selectable_value(&mut clip.blend, b, b.label());
                                         }
                                     });
@@ -1399,6 +1649,88 @@ impl App {
                                 ui.label("Contrast");
                                 ui.add(egui::Slider::new(&mut clip.contrast, -100.0..=100.0));
                             });
+                        }
+                        ui.separator();
+                        // ---------- TRILHA / CAMADA
+                        ui.label(egui::RichText::new("TRILHA / CAMADA").strong().color(MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            for (track, label) in [(0u8, "V1 base"), (1, "V2"), (2, "V3"), (3, "A2 áudio")] {
+                                let active = self.project.clips[sel].track == track;
+                                if ui.selectable_label(active, label).clicked() {
+                                    self.snapshot();
+                                    let start = self.project.clip_start(sel);
+                                    let clip = &mut self.project.clips[sel];
+                                    if track > 0 && clip.track == 0 {
+                                        clip.start_time = start;
+                                    }
+                                    clip.track = track;
+                                    self.status = format!("clipe movido pra {label}");
+                                }
+                            }
+                        });
+                        if self.project.clips[sel].track > 0 {
+                            ui.horizontal(|ui| {
+                                ui.label("Início na timeline");
+                                let total = self.project.total_duration().max(10.0);
+                                ui.add(
+                                    egui::Slider::new(&mut self.project.clips[sel].start_time, 0.0..=total)
+                                        .suffix("s"),
+                                );
+                            });
+                            ui.label("a mesclagem (BLEND MODE) e a opacidade valem sobre a trilha de baixo");
+                        }
+                        ui.separator();
+                        // ---------- KEYFRAMES
+                        ui.label(egui::RichText::new("KEYFRAMES").strong().color(MUTED));
+                        ui.label(format!("{} keyframe(s) — animam escala, posição e opacidade", self.project.clips[sel].keyframes.len()));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Adicionar keyframe no playhead").clicked() {
+                                let start = self.project.clip_start(sel);
+                                let local = (self.playhead - start).clamp(0.0, self.project.clips[sel].duration());
+                                let clip = &mut self.project.clips[sel];
+                                clip.keyframes.retain(|k| (k.t - local).abs() > 0.05);
+                                clip.keyframes.push(model::Keyframe {
+                                    t: local,
+                                    scale: clip.transform_scale,
+                                    x: clip.transform_x,
+                                    y: clip.transform_y,
+                                    opacity: clip.opacity,
+                                });
+                                self.status = format!("keyframe em {local:.1}s do clipe");
+                            }
+                            if ui.button("Limpar keyframes").clicked() {
+                                self.project.clips[sel].keyframes.clear();
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Rastrear movimento (centro)").clicked() {
+                                let clip = self.project.clips[sel].clone();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                media::spawn_track(clip, (0.5, 0.5), tx);
+                                self.track_rx = Some(rx);
+                                self.status = "rastreando movimento do centro do clipe...".into();
+                            }
+                            if self.track_rx.is_some() {
+                                ui.label("rastreando...");
+                            }
+                        });
+                        ui.separator();
+                        // ---------- CROP livre
+                        ui.label(egui::RichText::new("CROP — recorte livre").strong().color(MUTED));
+                        {
+                            let clip = &mut self.project.clips[sel];
+                            for (label, idx) in [("Esquerda", 0usize), ("Topo", 1), ("Direita", 2), ("Baixo", 3)] {
+                                ui.horizontal(|ui| {
+                                    ui.label(label);
+                                    let mut pct = clip.crop[idx] * 100.0;
+                                    if ui.add(egui::Slider::new(&mut pct, 0.0..=45.0).suffix("%")).changed() {
+                                        clip.crop[idx] = pct / 100.0;
+                                    }
+                                });
+                            }
+                            if ui.button("Zerar crop").clicked() {
+                                clip.crop = [0.0; 4];
+                            }
                         }
                         ui.separator();
                     }
@@ -1752,10 +2084,24 @@ impl App {
                                             action = Some((i, 0));
                                         }
                                     });
-                                    ui.add(
-                                        egui::Slider::new(&mut clip.effects[i].intensity, 0.0..=100.0)
-                                            .suffix("%"),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label("Intensidade");
+                                        ui.add(
+                                            egui::Slider::new(&mut clip.effects[i].intensity, 0.0..=100.0)
+                                                .suffix("%"),
+                                        );
+                                    });
+                                    // ajustes próprios do efeito
+                                    let names = clip.effects[i].kind.param_names();
+                                    for p in 0..3 {
+                                        ui.horizontal(|ui| {
+                                            ui.label(names[p]);
+                                            ui.add(
+                                                egui::Slider::new(&mut clip.effects[i].params[p], 0.0..=100.0)
+                                                    .suffix("%"),
+                                            );
+                                        });
+                                    }
                                 });
                             new_rects.push(row.response.rect);
                             ui.add_space(3.0);
@@ -2158,14 +2504,18 @@ impl App {
                 );
             }
 
-            // clipes (trilha V1)
-            let lane_y = origin.y + 80.0;
-            let lane_h = 62.0f32;
+            // clipes nas trilhas: V1 sequencial, V2/V3/A2 no start_time
             let mut clip_rects: Vec<egui::Rect> = Vec::new();
             let mut start = 0.0f64;
             for (i, clip) in self.project.clips.iter().enumerate() {
-                let x0 = x_of(start);
-                let x1 = x_of(start + clip.duration()).max(x0 + 26.0);
+                let (lane_y, lane_h, clip_start) = match clip.track {
+                    1 => (origin.y + 54.0, 24.0, clip.start_time),
+                    2 => (origin.y + 28.0, 24.0, clip.start_time),
+                    3 => (origin.y + 176.0, 18.0, clip.start_time),
+                    _ => (origin.y + 80.0, 62.0, start),
+                };
+                let x0 = x_of(clip_start);
+                let x1 = x_of(clip_start + clip.duration()).max(x0 + 26.0);
                 let crect = egui::Rect::from_min_max(
                     egui::pos2(x0 + 1.0, lane_y),
                     egui::pos2(x1 - 1.0, lane_y + lane_h),
@@ -2240,12 +2590,14 @@ impl App {
                         );
                     }
                 }
-                start += clip.duration();
+                if clip.track == 0 {
+                    start += clip.duration();
+                }
             }
             // forma de onda na trilha A1
             {
                 let mut start = 0.0f64;
-                for clip in self.project.clips.iter() {
+                for clip in self.project.clips.iter().filter(|c| c.track == 0) {
                     if clip.has_audio {
                         let x0 = x_of(start);
                         let x1 = x_of(start + clip.duration());
@@ -2931,12 +3283,28 @@ impl eframe::App for App {
         self.tick(ctx);
         self.keyboard(ctx);
         self.top_bar(ctx);
+        self.menu_bar(ctx);
         self.icon_rail(ctx);
         self.left_panel(ctx);
         self.right_panel(ctx);
         self.timeline(ctx);
         self.center(ctx);
         self.poll_cover();
+        if let Some(rx) = &self.track_rx {
+            if let Ok(media::TrackMsg::Done(result)) = rx.try_recv() {
+                self.track_rx = None;
+                match result {
+                    Ok(kfs) => {
+                        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                            self.snapshot();
+                            self.project.clips[sel].keyframes = kfs;
+                            self.status = "movimento rastreado — keyframes criados".into();
+                        }
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+        }
         self.export_window(ctx);
         self.cover_window(ctx);
         self.settings_window(ctx);

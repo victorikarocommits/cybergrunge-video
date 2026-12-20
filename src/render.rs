@@ -2,7 +2,7 @@
 //! com FFmpeg, aplica os efeitos em Rust frame a frame e manda pro
 //! encoder. Formatos: MP4, WebM, GIF animado e MP3 (só áudio).
 
-use crate::effects::{process_clip_frame, Frame, FxState};
+use crate::effects::{blend_frames, process_clip_frame, Frame, FxState};
 use crate::media::{atempo_chain, decode_command, hide_console, tool_path, DecodeSpec};
 use crate::model::{MediaKind, Project};
 use std::io::{Read, Write};
@@ -67,23 +67,51 @@ pub fn spawn_export(
 
 /// Filtro de áudio: corta, inverte se pedir, ajusta velocidade/volume
 /// e concatena os clipes. Retorna (filter_complex, label de saída).
+fn audio_chain(clip: &crate::model::Clip) -> Vec<String> {
+    let mut chain = vec![
+        format!("atrim=start={:.3}:end={:.3}", clip.in_sec, clip.out_sec),
+        "asetpts=PTS-STARTPTS".to_string(),
+    ];
+    if clip.reverse {
+        chain.push("areverse".to_string());
+    }
+    chain.extend(atempo_chain(clip.speed));
+    // ajuste de áudio: EQ 3 bandas, compressor, tirar ruído, normalizar
+    if clip.eq[0].abs() > 0.1 {
+        chain.push(format!("bass=g={:.1}", clip.eq[0]));
+    }
+    if clip.eq[1].abs() > 0.1 {
+        chain.push(format!("equalizer=f=1000:width_type=o:width=2:g={:.1}", clip.eq[1]));
+    }
+    if clip.eq[2].abs() > 0.1 {
+        chain.push(format!("treble=g={:.1}", clip.eq[2]));
+    }
+    if clip.denoise {
+        chain.push("afftdn=nf=-25".to_string());
+    }
+    if clip.compressor {
+        chain.push("acompressor=threshold=-18dB:ratio=4:attack=5:release=100".to_string());
+    }
+    if clip.normalize {
+        chain.push("dynaudnorm=f=150:g=15".to_string());
+    }
+    chain.push(format!("volume={:.2}", clip.volume));
+    chain.push("aresample=48000".to_string());
+    chain
+}
+
 fn audio_filter(project: &Project, first_input: usize) -> String {
     let mut filters: Vec<String> = Vec::new();
     let mut labels = String::new();
+    let mut base_count = 0usize;
     for (i, clip) in project.clips.iter().enumerate() {
+        if clip.track != 0 {
+            continue;
+        }
+        base_count += 1;
         let input = first_input + i;
         if clip.has_audio && clip.kind != MediaKind::Image && clip.kind != MediaKind::Gif {
-            let mut chain = vec![
-                format!("atrim=start={:.3}:end={:.3}", clip.in_sec, clip.out_sec),
-                "asetpts=PTS-STARTPTS".to_string(),
-            ];
-            if clip.reverse {
-                chain.push("areverse".to_string());
-            }
-            chain.extend(atempo_chain(clip.speed));
-            chain.push(format!("volume={:.2}", clip.volume));
-            chain.push("aresample=48000".to_string());
-            filters.push(format!("[{input}:a]{}[a{i}]", chain.join(",")));
+            filters.push(format!("[{input}:a]{}[a{i}]", audio_chain(clip).join(",")));
         } else {
             filters.push(format!(
                 "anullsrc=cl=stereo:r=48000,atrim=0:{:.3}[a{i}]",
@@ -92,7 +120,34 @@ fn audio_filter(project: &Project, first_input: usize) -> String {
         }
         labels.push_str(&format!("[a{i}]"));
     }
-    filters.push(format!("{labels}concat=n={}:v=0:a=1[aout]", project.clips.len()));
+    if base_count == 0 {
+        filters.push("anullsrc=cl=stereo:r=48000,atrim=0:1[abase]".to_string());
+    } else {
+        filters.push(format!("{labels}concat=n={base_count}:v=0:a=1[abase]"));
+    }
+    // trilhas extras (V2/V3 com áudio e A2): mixadas no tempo certo
+    let mut mix_labels = String::from("[abase]");
+    let mut mix_count = 1usize;
+    for (i, clip) in project.clips.iter().enumerate() {
+        if clip.track == 0 || !clip.has_audio || clip.kind == MediaKind::Image || clip.kind == MediaKind::Gif {
+            continue;
+        }
+        let input = first_input + i;
+        let delay_ms = (clip.start_time * 1000.0).round() as i64;
+        filters.push(format!(
+            "[{input}:a]{},adelay={delay_ms}|{delay_ms}[ax{i}]",
+            audio_chain(clip).join(",")
+        ));
+        mix_labels.push_str(&format!("[ax{i}]"));
+        mix_count += 1;
+    }
+    if mix_count > 1 {
+        filters.push(format!(
+            "{mix_labels}amix=inputs={mix_count}:duration=first:dropout_transition=0[aout]"
+        ));
+    } else {
+        filters.push("[abase]anull[aout]".to_string());
+    }
     filters.join(";")
 }
 
@@ -110,11 +165,7 @@ pub fn export(
     }
     let (w, h) = project.format.export_size(opts.hd && opts.format != ExportFormat::Gif);
     let fps = if opts.format == ExportFormat::Gif { 24 } else { opts.fps.max(1) };
-    let total_frames: u64 = project
-        .clips
-        .iter()
-        .map(|c| (c.duration() * fps as f64).round() as u64)
-        .sum();
+    let total_frames: u64 = (project.total_duration() * fps as f64).round() as u64;
 
     // ---- encoder
     let mut cmd = Command::new(tool_path("ffmpeg"));
@@ -181,7 +232,7 @@ pub fn export(
     let mut timeline_start = 0.0f64;
     let mut failure: Option<String> = None;
 
-    'clips: for clip in &project.clips {
+    'clips: for clip in project.clips.iter().filter(|c| c.track == 0) {
         let expected = ((clip.duration() * fps as f64).round() as u64).max(1);
         let spec = DecodeSpec {
             clip,
@@ -226,6 +277,7 @@ pub fn export(
             let local_t = k as f64 / fps as f64;
             let mut frame = Frame { w, h, data: buf };
             process_clip_frame(&mut frame, clip, local_t, timeline_start + local_t, &mut state);
+            composite_overlays(project, &mut frame, timeline_start + local_t, w, h);
             if enc_stdin.write_all(&frame.data).is_err() {
                 failure = Some("encoder fechou no meio da exportação".into());
                 let _ = decoder.kill();
@@ -241,6 +293,24 @@ pub fn export(
         timeline_start += clip.duration();
     }
 
+    // sobreposição além do fim da base: frames pretos com a camada
+    if failure.is_none() {
+        let base_frames = (project.base_duration() * fps as f64).round() as u64;
+        let mut k = base_frames;
+        while k < total_frames {
+            let t = k as f64 / fps as f64;
+            let mut frame = Frame { w, h, data: vec![0u8; frame_bytes] };
+            for i in (3..frame_bytes).step_by(4) {
+                frame.data[i] = 255;
+            }
+            composite_overlays(project, &mut frame, t, w, h);
+            if enc_stdin.write_all(&frame.data).is_err() {
+                break;
+            }
+            done += 1;
+            k += 1;
+        }
+    }
     drop(enc_stdin);
     let status = encoder.wait().map_err(|e| e.to_string())?;
     let stderr = stderr_thread.join().unwrap_or_default();
@@ -255,6 +325,19 @@ pub fn export(
         return Err(format!("FFmpeg falhou na exportação: {tail}"));
     }
     Ok(opts.output.clone())
+}
+
+/// Compõe as camadas V2/V3 ativas no tempo t sobre o frame base.
+fn composite_overlays(project: &Project, frame: &mut Frame, t: f64, w: u32, h: u32) {
+    for idx in project.overlays_at(t) {
+        let clip = &project.clips[idx];
+        let local = t - clip.start_time;
+        if let Some(mut over) = crate::media::extract_frame(clip, local, w, h) {
+            let mut st = FxState::default();
+            process_clip_frame(&mut over, clip, local, t, &mut st);
+            blend_frames(frame, &over, clip.blend, clip.opacity, (t * 24.0) as i64);
+        }
+    }
 }
 
 fn export_mp3(project: &Project, opts: &ExportOpts, tx: &Sender<ExportMsg>) -> Result<PathBuf, String> {

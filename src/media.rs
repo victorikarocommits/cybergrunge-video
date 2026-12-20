@@ -763,3 +763,108 @@ fn generate_cover3d(opts: &Cover3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf
     }
     Ok(out_path)
 }
+
+// ------------------------------------------------- frame solto / tracking
+
+/// Extrai um frame do clipe no tempo local (pra compor sobreposição
+/// na prévia). Imagem ignora o tempo; GIF/vídeo buscam o instante.
+pub fn extract_frame(clip: &Clip, local_t: f64, w: u32, h: u32) -> Option<Frame> {
+    let src_t = clip.in_sec + local_t * clip.speed;
+    let spec = DecodeSpec {
+        clip,
+        source_start: src_t,
+        source_len: Some(0.2),
+        w,
+        h,
+        fps_src: 5.0,
+        frames: Some(1),
+        reverse: false,
+    };
+    let out = decode_command(&spec).output().ok()?;
+    let need = (w * h * 4) as usize;
+    if out.stdout.len() < need {
+        return None;
+    }
+    Some(Frame { w, h, data: out.stdout[..need].to_vec() })
+}
+
+pub enum TrackMsg {
+    Done(Result<Vec<crate::model::Keyframe>, String>),
+}
+
+/// Rastreia um ponto do clipe (template matching) e devolve
+/// keyframes de posição seguindo o ponto.
+pub fn spawn_track(
+    clip: Clip,
+    point_uv: (f32, f32),
+    tx: Sender<TrackMsg>,
+) {
+    std::thread::spawn(move || {
+        let result = track_point(&clip, point_uv);
+        let _ = tx.send(TrackMsg::Done(result));
+    });
+}
+
+fn gray(frame: &Frame) -> Vec<f32> {
+    frame
+        .data
+        .chunks_exact(4)
+        .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+        .collect()
+}
+
+fn track_point(clip: &Clip, point_uv: (f32, f32)) -> Result<Vec<crate::model::Keyframe>, String> {
+    let (w, h) = (320u32, 180u32);
+    let dur = clip.duration();
+    let steps = ((dur * 4.0) as usize).clamp(4, 120);
+    let first = extract_frame(clip, 0.0, w, h).ok_or("não consegui ler o primeiro frame")?;
+    let g0 = gray(&first);
+    let (mut px, mut py) = (point_uv.0 * w as f32, point_uv.1 * h as f32);
+    let (start_x, start_y) = (px, py);
+    let patch = 14i32;
+    let mut keyframes = Vec::new();
+    let mut prev = g0;
+    for i in 0..=steps {
+        let t = dur * i as f64 / steps as f64;
+        if i > 0 {
+            let frame = extract_frame(clip, t, w, h).ok_or("não consegui ler frame do rastreio")?;
+            let g = gray(&frame);
+            // procura o patch do frame anterior numa janela ao redor
+            let (cx, cy) = (px as i32, py as i32);
+            let mut best = (f32::INFINITY, cx, cy);
+            for dy in -24..=24i32 {
+                for dx in -24..=24i32 {
+                    let (nx, ny) = (cx + dx, cy + dy);
+                    if nx - patch < 0 || ny - patch < 0 || nx + patch >= w as i32 || ny + patch >= h as i32 {
+                        continue;
+                    }
+                    let mut err = 0f32;
+                    let mut n = 0f32;
+                    for yy in -patch..=patch {
+                        for xx in -patch..=patch {
+                            let a = prev[((cy + yy) * w as i32 + (cx + xx)) as usize];
+                            let b = g[((ny + yy) * w as i32 + (nx + xx)) as usize];
+                            err += (a - b).abs();
+                            n += 1.0;
+                        }
+                    }
+                    err /= n;
+                    if err < best.0 {
+                        best = (err, nx, ny);
+                    }
+                }
+            }
+            px = best.1 as f32;
+            py = best.2 as f32;
+            prev = g;
+        }
+        keyframes.push(crate::model::Keyframe {
+            t,
+            scale: clip.transform_scale,
+            x: clip.transform_x + (px - start_x) / w as f32,
+            y: clip.transform_y + (py - start_y) / h as f32,
+            opacity: clip.opacity,
+        });
+    }
+    Ok(keyframes)
+}
