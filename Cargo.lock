@@ -739,7 +739,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "cybergrunge-video"
-version = "0.31.0"
+version = "0.31.1"
 dependencies = [
  "arboard",
  "eframe",

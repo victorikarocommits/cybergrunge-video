@@ -1200,6 +1200,58 @@ impl App {
                             ui.close_menu();
                         }
                     });
+                    ui.menu_button("Janela", |ui| {
+                        if ui.button("Mídia").clicked() { self.left_mode = 0; ui.close_menu(); }
+                        if ui.button("Presets").clicked() { self.left_mode = 1; ui.close_menu(); }
+                        if ui.button("Ferramentas").clicked() { self.left_mode = 2; ui.close_menu(); }
+                        ui.separator();
+                        if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close_menu(); }
+                        if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close_menu(); }
+                        if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close_menu(); }
+                        ui.separator();
+                        if ui.button("Configurações").clicked() {
+                            self.settings_open = true;
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Vídeo", |ui| {
+                        if ui.button("Transformar mídia (Ctrl+T)").clicked() {
+                            self.enter_transform();
+                            ui.close_menu();
+                        }
+                        if ui.button("Congelar frame").clicked() {
+                            self.freeze_frame();
+                            ui.close_menu();
+                        }
+                        if ui.button("Cortar no playhead (S)").clicked() {
+                            self.split_at_playhead();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        for (track, label) in [(0u8, "Mover clipe pra V1 base"), (1, "Mover clipe pra V2"), (2, "Mover clipe pra V3"), (3, "Mover clipe pra A2 áudio")] {
+                            if ui.button(label).clicked() {
+                                if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                                    self.snapshot();
+                                    let start = self.project.clip_start(sel);
+                                    let clip = &mut self.project.clips[sel];
+                                    if track > 0 && clip.track == 0 {
+                                        clip.start_time = start;
+                                    }
+                                    clip.track = track;
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Loop ligado/desligado").clicked() {
+                            self.loop_playback = !self.loop_playback;
+                            ui.close_menu();
+                        }
+                        if ui.button("Capa 3D (frente e verso)...").clicked() {
+                            self.cover_open = true;
+                            ui.close_menu();
+                        }
+                    });
                     ui.menu_button("Efeitos", |ui| {
                         if ui.button("Aleatório").clicked() {
                             self.random_effects();
@@ -1217,6 +1269,32 @@ impl App {
                                 let stack = self.project.clips[sel].effects.clone();
                                 self.snapshot();
                                 for c in &mut self.project.clips { c.effects = stack.clone(); }
+                            }
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Ajustes", |ui| {
+                        if ui.button("Cor e exposição (inspector)").clicked() {
+                            self.right_tab = 0;
+                            ui.close_menu();
+                        }
+                        if ui.button("Áudio: EQ, compressor, ruído").clicked() {
+                            self.right_tab = 2;
+                            ui.close_menu();
+                        }
+                        if ui.button("Crop — recorte livre").clicked() {
+                            self.right_tab = 0;
+                            ui.close_menu();
+                        }
+                        if ui.button("Keyframes").clicked() {
+                            self.right_tab = 0;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Zerar ajustes de cor do clipe").clicked() {
+                            if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                                self.snapshot();
+                                self.project.clips[sel].reset_adjustments();
                             }
                             ui.close_menu();
                         }
