@@ -47,6 +47,20 @@ pub struct ExportOpts {
     pub hd: bool,
     pub fps: u32,
     pub crf: u32,
+    /// Qualidade "2007 (super péssima)": vídeo degradado de
+    /// propósito, estética 2005/2007 (240p, 15 fps, bitrate
+    /// baixíssimo, artefato de compressão), mas o ÁUDIO sai em
+    /// qualidade cheia, igual às outras qualidades.
+    pub potato_2007: bool,
+}
+
+/// Tamanho do vídeo no modo 2007: cabe numa caixa 426×320
+/// mantendo a proporção do formato (16:9 vira 426×240, 9:16
+/// vira 180×320, quadrado 320×320...), dimensões pares.
+pub fn potato_size(w: u32, h: u32) -> (u32, u32) {
+    let scale = (426.0 / w.max(1) as f64).min(320.0 / h.max(1) as f64).min(1.0);
+    let even = |v: f64| ((v.round() as u32) / 2 * 2).max(2);
+    (even(w as f64 * scale), even(h as f64 * scale))
 }
 
 pub enum ExportMsg {
@@ -221,8 +235,18 @@ pub fn export(
     if opts.format == ExportFormat::Mp3 {
         return export_mp3(project, opts, tx);
     }
+    // 2007 só degrada MP4/WebM; GIF e MP3 saem como sempre
+    let potato = opts.potato_2007 && matches!(opts.format, ExportFormat::Mp4 | ExportFormat::WebM);
     let (w, h) = project.format.export_size(opts.hd && opts.format != ExportFormat::Gif);
-    let fps = if opts.format == ExportFormat::Gif { 24 } else { opts.fps.max(1) };
+    let (w, h) = if potato { potato_size(w, h) } else { (w, h) };
+    let fps = if opts.format == ExportFormat::Gif {
+        24
+    } else if potato {
+        // vídeo de 2007 travadão: 15 fps no máximo
+        opts.fps.clamp(1, 15)
+    } else {
+        opts.fps.max(1)
+    };
     let total_frames: u64 = (project.total_duration() * fps as f64).round() as u64;
 
     // ---- encoder
@@ -249,6 +273,19 @@ pub fn export(
             cmd.args(["-filter_complex", &audio_filter(project, 1)])
                 .args(["-map", "0:v", "-map", "[aout]"]);
             if opts.format == ExportFormat::Mp4 {
+                if potato {
+                    // 2007: x264 forçado (GPU não degrada igual),
+                    // CRF altíssimo + teto de 80k de vídeo = bloco
+                    // de compressão visível. Áudio AAC 160k intacto.
+                    cmd.args([
+                        "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "42",
+                        "-b:v", "80k", "-maxrate", "80k", "-bufsize", "160k",
+                        "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "160k",
+                        "-movflags", "+faststart",
+                    ]);
+                } else {
                 // GPU quando tiver (NVENC/AMF/QSV), senão x264 rápido
                 match gpu_encoder() {
                     Some(enc) => {
@@ -276,6 +313,17 @@ pub fn export(
                         ]);
                     }
                 }
+                }
+            } else if potato {
+                // WebM 2007: mesmo teto de 80k no vídeo, Opus
+                // continua em qualidade cheia
+                cmd.args([
+                    "-c:v", "libvpx-vp9", "-b:v", "80k",
+                    "-crf", "48",
+                    "-cpu-used", "4", "-row-mt", "1",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "libopus", "-b:a", "128k",
+                ]);
             } else {
                 cmd.args([
                     "-c:v", "libvpx-vp9", "-b:v", "0",
@@ -749,4 +797,22 @@ fn export_mp3(project: &Project, opts: &ExportOpts, tx: &Sender<ExportMsg>) -> R
     }
     let _ = tx.send(ExportMsg::Progress { done: 1, total: 1 });
     Ok(opts.output.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::potato_size;
+
+    #[test]
+    fn tamanho_2007_mantem_proporcao_e_cabe_na_caixa() {
+        assert_eq!(potato_size(1920, 1080), (426, 240)); // 16:9
+        assert_eq!(potato_size(1280, 720), (426, 240));
+        assert_eq!(potato_size(1080, 1920), (180, 320)); // 9:16
+        assert_eq!(potato_size(1080, 1080), (320, 320)); // quadrado
+        assert_eq!(potato_size(1080, 1350), (256, 320)); // 4:5
+        // já pequeno não cresce, e dimensão sai par
+        assert_eq!(potato_size(320, 240), (320, 240));
+        let (w, h) = potato_size(641, 479);
+        assert!(w % 2 == 0 && h % 2 == 0 && w <= 426 && h <= 320);
+    }
 }

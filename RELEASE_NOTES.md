@@ -6,7 +6,14 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Interlude: 0.38.55 — atual
+## Interlude: 0.38.56 — atual
+
+[ EXPORTAÇÃO ]
+
+- Adicionada qualidade 2007 (super péssima): vídeo degradado
+  estilo 2005/2007, áudio em qualidade cheia
+
+### Interlude: 0.38.55
 
 [ TEXTO ]
 

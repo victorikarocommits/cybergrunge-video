@@ -23,7 +23,7 @@ use model::{
 use render::{ExportFormat, ExportMsg, ExportOpts};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,22 +40,9 @@ const RELEASE_NAME: &str = "Interlude";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "TEXTO",
+        "EXPORTAÇÃO",
         &[
-            "Corrigidos textos infinitos ao tentar preview do gerador",
-            "Preview do gerador agora é passando o mouse, sem criar clipe",
-        ],
-    ),
-    (
-        "TIMELINE",
-        &[
-            "Adicionado menu do botão direito com Cobrir toda a timeline e Adicionar mídia",
-        ],
-    ),
-    (
-        "BRAT",
-        &[
-            "Texto do Brat agora quebra de linha centralizado, sem descer",
+            "Adicionada qualidade 2007 (super péssima): vídeo degradado estilo 2005/2007, áudio em qualidade cheia",
         ],
     ),
 ];
@@ -94,6 +81,10 @@ struct Prefs {
     anim_sidebar: bool,
     #[serde(default = "default_animations")]
     anim_tabs: bool,
+    /// Qualidade de exportação: 0 alta, 1 normal, 2 leve,
+    /// 3 = 2007 (super péssima). Ausente em prefs antigas = normal.
+    #[serde(default = "default_export_quality")]
+    export_quality: usize,
 }
 /// Espelho do `right_collapsed` do App, no mesmo padrão do tema e
 /// do destaque: é daqui que o `save_prefs` lê, então qualquer
@@ -102,6 +93,21 @@ static RIGHT_COLLAPSED: AtomicBool = AtomicBool::new(false);
 /// Espelho do `export_sound` das prefs, mesmo padrão acima.
 static EXPORT_SOUND: AtomicBool = AtomicBool::new(true);
 fn default_export_sound() -> bool { true }
+/// Espelho da qualidade de exportação das prefs, mesmo padrão.
+/// 3 = 2007 (super péssima): vídeo degradado, áudio cheio.
+static EXPORT_QUALITY: AtomicUsize = AtomicUsize::new(1);
+fn default_export_quality() -> usize { 1 }
+const EXPORT_QUALITY_NAMES: [&str; 4] =
+    ["Alta", "Normal", "Leve", "2007 (super péssima)"];
+fn export_crf(quality: usize) -> u32 {
+    [18, 21, 26, 42][quality.min(3)]
+}
+/// Troca a qualidade e persiste na hora (janela de exportação
+/// e Configurações passam por aqui).
+fn set_export_quality(quality: usize) {
+    EXPORT_QUALITY.store(quality.min(3), Ordering::Relaxed);
+    save_prefs(ui_zoom());
+}
 static ANIMATIONS: AtomicBool = AtomicBool::new(true);
 static ANIM_WINDOW: AtomicBool = AtomicBool::new(true);
 static ANIM_CLICK: AtomicBool = AtomicBool::new(true);
@@ -147,6 +153,7 @@ impl Default for Prefs {
             anim_click: true,
             anim_sidebar: true,
             anim_tabs: true,
+            export_quality: 1,
         }
     }
 }
@@ -182,6 +189,7 @@ fn load_prefs() -> f32 {
     ANIM_CLICK.store(prefs.anim_click, Ordering::Relaxed);
     ANIM_SIDEBAR.store(prefs.anim_sidebar, Ordering::Relaxed);
     ANIM_TABS.store(prefs.anim_tabs, Ordering::Relaxed);
+    EXPORT_QUALITY.store(prefs.export_quality.min(3), Ordering::Relaxed);
     let zoom = clamp_ui_zoom(prefs.zoom);
     UI_ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
     // Atualização grande (linha nova, ex. Violetcut -> Interlude)
@@ -203,6 +211,7 @@ fn save_prefs(zoom: f32) {
         anim_click: ANIM_CLICK.load(Ordering::Relaxed),
         anim_sidebar: ANIM_SIDEBAR.load(Ordering::Relaxed),
         anim_tabs: ANIM_TABS.load(Ordering::Relaxed),
+        export_quality: EXPORT_QUALITY.load(Ordering::Relaxed).min(3),
     };
     if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
         let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
@@ -662,7 +671,7 @@ struct App {
     export_open: bool,
     export_hd: bool,
     export_fps60: bool,
-    export_quality: usize, // 0 alta 1 normal 2 leve
+    export_quality: usize, // 0 alta 1 normal 2 leve 3 = 2007 super péssima
     exporting: bool,
     export_progress: (u64, u64),
     export_rx: Option<Receiver<ExportMsg>>,
@@ -872,7 +881,7 @@ impl App {
             export_open: false,
             export_hd: true,
             export_fps60: false,
-            export_quality: 1,
+            export_quality: EXPORT_QUALITY.load(Ordering::Relaxed).min(3),
             exporting: false,
             export_progress: (0, 0),
             export_rx: None,
@@ -6782,6 +6791,13 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 let (w, h) = self.project.format.export_size(self.export_hd);
+                let (w, h) = if self.export_quality == 3
+                    && matches!(self.export_format, ExportFormat::Mp4 | ExportFormat::WebM)
+                {
+                    render::potato_size(w, h)
+                } else {
+                    (w, h)
+                };
                 ui.label(format!(
                     "{} · {}x{} · {} clipe(s) · {}",
                     self.project.format.label(),
@@ -6806,12 +6822,28 @@ impl App {
                     ui.selectable_value(&mut self.export_fps60, false, "30");
                     ui.selectable_value(&mut self.export_fps60, true, "60");
                 });
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Qualidade");
-                    ui.selectable_value(&mut self.export_quality, 0, "alta");
-                    ui.selectable_value(&mut self.export_quality, 1, "normal");
-                    ui.selectable_value(&mut self.export_quality, 2, "arquivo leve");
+                    for (i, name) in
+                        ["alta", "normal", "arquivo leve", "2007 (super péssima)"]
+                            .iter()
+                            .enumerate()
+                    {
+                        if ui.selectable_label(self.export_quality == i, *name).clicked() {
+                            self.export_quality = i;
+                            set_export_quality(i);
+                        }
+                    }
                 });
+                if self.export_quality == 3 {
+                    ui.label(
+                        egui::RichText::new(
+                            "vídeo 240p travadão estilo 2007, áudio em qualidade cheia",
+                        )
+                        .small()
+                        .color(muted()),
+                    );
+                }
                 ui.add_space(6.0);
                 if self.exporting {
                     let (done, total) = self.export_progress;
@@ -6856,7 +6888,7 @@ impl App {
                             .set_file_name("cybergrunge-video.mp4")
                             .save_file()
                         {
-                            let crf = [18, 21, 26][self.export_quality];
+                            let crf = export_crf(self.export_quality);
                             for (format, suffix) in [
                                 (CanvasFormat::Vertical, "9x16"),
                                 (CanvasFormat::Square, "1x1"),
@@ -6877,6 +6909,7 @@ impl App {
                                         hd: self.export_hd,
                                         fps: if self.export_fps60 { 60 } else { 30 },
                                         crf,
+                                        potato_2007: self.export_quality == 3,
                                     },
                                 ));
                             }
@@ -6898,13 +6931,14 @@ impl App {
                             .save_file()
                         {
                             path.set_extension(ext);
-                            let crf = [18, 21, 26][self.export_quality];
+                            let crf = export_crf(self.export_quality);
                             let opts = ExportOpts {
                                 output: path,
                                 format: self.export_format,
                                 hd: self.export_hd,
                                 fps: if self.export_fps60 { 60 } else { 30 },
                                 crf,
+                                potato_2007: self.export_quality == 3,
                             };
                             let (tx, rx) = std::sync::mpsc::channel();
                             self.export_cancel = Arc::new(AtomicBool::new(false));
@@ -7363,10 +7397,10 @@ impl App {
                                             EXPORT_SOUND.store(som_export, Ordering::Relaxed);
                                             save_prefs(ui_zoom());
                                         }
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             ui.label("Qualidade");
                                             for (i, name) in
-                                                ["Alta", "Normal", "Leve"].iter().enumerate()
+                                                EXPORT_QUALITY_NAMES.iter().enumerate()
                                             {
                                                 if ui
                                                     .selectable_label(
@@ -7376,6 +7410,7 @@ impl App {
                                                     .clicked()
                                                 {
                                                     self.export_quality = i;
+                                                    set_export_quality(i);
                                                 }
                                             }
                                         });
@@ -7444,6 +7479,7 @@ impl App {
                     self.export_hd = b.export_hd;
                     self.export_fps60 = b.export_fps60;
                     self.export_quality = b.export_quality;
+                    EXPORT_QUALITY.store(b.export_quality.min(3), Ordering::Relaxed);
                     set_ui_zoom(ctx, b.zoom);
                     style(ctx);
                     save_prefs(b.zoom);
@@ -8336,7 +8372,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--render") {
-        // --render projeto.json saida.mp4 [720]
+        // --render projeto.json saida.mp4 [720] [2007]
         let project: Project =
             serde_json::from_str(&std::fs::read_to_string(&args[pos + 1]).unwrap()).unwrap();
         let out_path = PathBuf::from(&args[pos + 2]);
@@ -8352,6 +8388,7 @@ fn main() -> eframe::Result<()> {
             hd: args.get(pos + 3).map(|s| s != "720").unwrap_or(true),
             fps: 30,
             crf: 21,
+            potato_2007: args.iter().skip(pos + 3).any(|s| s == "2007"),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = AtomicBool::new(false);
@@ -8438,6 +8475,7 @@ mod prefs_tests {
         assert!(prefs.animations);
         assert!(prefs.anim_window && prefs.anim_click);
         assert!(prefs.anim_sidebar && prefs.anim_tabs);
+        assert_eq!(prefs.export_quality, 1);
         assert_eq!(prefs.theme, 5);
     }
 
@@ -8463,6 +8501,16 @@ mod prefs_tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
         assert!(!back.animations);
+    }
+
+    #[test]
+    fn qualidade_2007_sobrevive_ao_roundtrip_das_prefs() {
+        let prefs = Prefs { export_quality: 3, ..Prefs::default() };
+        let text = serde_json::to_string(&prefs).unwrap();
+        let back: Prefs = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.export_quality, 3);
+        assert_eq!(super::export_crf(3), 42);
+        assert_eq!(super::EXPORT_QUALITY_NAMES[3], "2007 (super péssima)");
     }
 
     #[test]
