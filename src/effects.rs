@@ -465,6 +465,58 @@ fn brat_font_path() -> Option<String> {
     None
 }
 
+/// Brat: texto CENTRALIZADO com quebra de linha. Conforme as
+/// palavras entram, a fonte diminui um pouco (gradual, até
+/// ~62% do tamanho) pra continuar cabendo numa linha; quando
+/// nem assim cabe, quebra pra linha de baixo (wrap) em vez de
+/// ficar minúsculo. Devolve (texto com \n, tamanho ajustado).
+/// O bloco continua centralizado: quem desenha centraliza cada
+/// linha e a altura total entra no cálculo do y.
+fn brat_wrap(text: &str, frame_w: u32, size: f32) -> (String, f32) {
+    let max_w = frame_w as f32 * 0.86;
+    // largura estimada por caractere na fonte narrow do Brat
+    let char_w = |sz: f32| sz * 0.5;
+    let width = |t: &str, sz: f32| t.chars().count() as f32 * char_w(sz);
+    // redução gradual: maior tamanho (de 100% até 62%) em que
+    // a frase ainda cabe numa linha só
+    let mut factor = 1.0f32;
+    while factor > 0.62 && width(text, size * factor) > max_w {
+        factor -= 0.02;
+    }
+    if width(text, size * factor) <= max_w {
+        return (text.to_string(), size * factor);
+    }
+    // não cabe nem reduzido: quebra em linhas nesse tamanho
+    // legível, palavra a palavra
+    let sz = size * factor.max(0.62);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if width(&candidate, sz) <= max_w || line.is_empty() {
+            line = candidate;
+        } else {
+            lines.push(std::mem::take(&mut line));
+            line = word.to_string();
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    // palavra única gigante: reduz mais um pouco pra caber
+    let longest = lines.iter().map(|l| width(l, sz)).fold(0.0f32, f32::max);
+    let sz = if longest > max_w {
+        (sz * max_w / longest).max(size * 0.4)
+    } else {
+        sz
+    };
+    (lines.join("\n"), sz)
+}
+
 pub fn process_clip_frame(
     frame: &mut Frame,
     clip: &Clip,
@@ -740,10 +792,6 @@ pub fn process_clip_frame(
                     let n = crate::model::brat_words_shown(
                         &clip.brat_curve, progress, words.len(),
                     );
-                    // o bloco vai descendo conforme as palavras
-                    // entram, sem sair da tela
-                    y_off = ((n - 1) as f32 * size * 0.45)
-                        .min(frame.h as f32 * 0.28);
                     match clip.brat_mode {
                         // acumula uma a uma, recentrando
                         crate::model::BratMode::WordByWord => {
@@ -760,6 +808,12 @@ pub fn process_clip_frame(
                         }
                     }
                 };
+                // centralizado sempre: fonte diminui um pouco
+                // conforme as palavras entram e quebra de linha
+                // quando não cabe — nada de bloco descendo
+                let (wrapped, wrapped_size) = brat_wrap(&text, frame.w, size);
+                text = wrapped;
+                size = wrapped_size;
                 color = [0, 0, 0];
                 bg = false;
                 if font_path.trim().is_empty() {
@@ -3676,7 +3730,9 @@ mod tests {
         let (inicio, meio, fim) = (dark_at(0.1), dark_at(2.0), dark_at(3.9));
         assert!(inicio > 0, "primeira palavra não apareceu");
         assert!(meio > inicio, "palavras não acumularam: {inicio} -> {meio}");
-        assert!(fim > meio, "palavras não acumularam: {meio} -> {fim}");
+        // no fim a fonte diminui pra caber/quebrar linha, então
+        // pixel escuro pode cair mesmo com mais palavras
+        assert!(fim > inicio, "palavras não acumularam: {inicio} -> {fim}");
         // modo "palavra que se junta": no meio só a palavra atual
         // (menos texto que acumulando), no fim a frase inteira
         let dark_mode = |mode: crate::model::BratMode, t: f64| {
@@ -3690,10 +3746,22 @@ mod tests {
         let junta_meio = dark_mode(crate::model::BratMode::Joining, 2.0);
         assert!(junta_meio > 0 && junta_meio < meio, "joining no meio: {junta_meio} vs {meio}");
         assert!(dark_mode(crate::model::BratMode::Joining, 3.9) > junta_meio);
-        // o bloco desce conforme as palavras entram
+        // frase longa: quebra em 2+ linhas, bloco centralizado
+        // (centroide perto do meio vertical, não descendo)
+        let (wrapped, sz) = brat_wrap(
+            "brat summer palavra por palavra quebrando a linha de baixo",
+            320,
+            48.0,
+        );
+        assert!(wrapped.lines().count() >= 2, "não quebrou: {wrapped:?}");
+        assert!(sz >= 48.0 * 0.6, "fonte minúscula: {sz}");
+        // frase curta: uma linha só, tamanho cheio
+        let (one, sz1) = brat_wrap("brat", 320, 48.0);
+        assert_eq!(one, "brat");
+        assert_eq!(sz1, 48.0);
         let centroid_y = |t: f64| {
             let mut clip = Clip::new_text(1, TextPreset::Brat, 1, 0.0, false);
-            clip.text = "um dois tres quatro cinco seis".into();
+            clip.text = "um dois tres quatro cinco seis sete oito nove dez".into();
             let mut f = Frame::new(320, 180);
             process_clip_frame(&mut f, &clip, t, t, &mut FxState::default());
             let (mut sum, mut n) = (0f64, 0f64);
@@ -3705,7 +3773,8 @@ mod tests {
             }
             sum / n.max(1.0)
         };
-        assert!(centroid_y(3.9) > centroid_y(0.1) + 5.0, "brat não desceu");
+        let cy = centroid_y(3.9);
+        assert!((cy - 90.0).abs() < 25.0, "bloco fora do centro: {cy}");
     }
 
     #[test]

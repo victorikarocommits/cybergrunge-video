@@ -6,7 +6,23 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Interlude: 0.38.54 — atual
+## Interlude: 0.38.55 — atual
+
+[ TEXTO ]
+
+- Corrigidos textos infinitos ao tentar preview do gerador
+- Preview do gerador agora é passando o mouse, sem criar clipe
+
+[ TIMELINE ]
+
+- Adicionado menu do botão direito com Cobrir toda a timeline e
+  Adicionar mídia
+
+[ BRAT ]
+
+- Texto do Brat agora quebra de linha centralizado, sem descer
+
+### Interlude: 0.38.54
 
 [ BRAT ]
 

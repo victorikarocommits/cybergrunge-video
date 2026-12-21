@@ -40,12 +40,22 @@ const RELEASE_NAME: &str = "Interlude";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
+        "TEXTO",
+        &[
+            "Corrigidos textos infinitos ao tentar preview do gerador",
+            "Preview do gerador agora é passando o mouse, sem criar clipe",
+        ],
+    ),
+    (
+        "TIMELINE",
+        &[
+            "Adicionado menu do botão direito com Cobrir toda a timeline e Adicionar mídia",
+        ],
+    ),
+    (
         "BRAT",
         &[
-            "Adicionada janela de opções do Brat, igual à da Capa 3D",
-            "Adicionado editor de velocidade das palavras com linha de automação estilo FL Studio",
-            "Adicionados modos palavra por palavra e palavra que se junta",
-            "Texto do Brat agora desce verticalmente conforme as palavras entram",
+            "Texto do Brat agora quebra de linha centralizado, sem descer",
         ],
     ),
 ];
@@ -756,6 +766,15 @@ struct App {
     /// Menu de contexto aberto pelo marcador de transição na
     /// junção: mostra duração/tirar transição no topo do menu.
     context_join: bool,
+    /// Ponto do botão direito na timeline: (tempo, trilha) —
+    /// menu em espaço vazio adiciona mídia ali.
+    context_pos: Option<(f64, u8)>,
+    /// Preview de gerador de texto no hover: só visual na
+    /// prévia, NÃO cria clipe nenhum.
+    text_preset_preview: Option<TextPreset>,
+    /// Última criação de clipe de texto (preset, playhead,
+    /// quando): trava clique repetido/duplo de gerar infinitos.
+    last_text_create: Option<(TextPreset, f64, Instant)>,
     /// Toggle "fundo transparente" do painel TEXTO: decide se o
     /// próximo gerador nasce transparente ou com fundo escuro.
     /// Com um clipe de texto selecionado, o mesmo toggle edita ele.
@@ -956,6 +975,9 @@ impl App {
             versions_open: false,
             context_clip: None,
             context_join: false,
+            context_pos: None,
+            text_preset_preview: None,
+            last_text_create: None,
             text_transparent_next: true,
             track_heights: [24.0, 24.0, 62.0, 30.0, 24.0, 24.0],
             beat_music_clip: None,
@@ -1600,6 +1622,14 @@ impl App {
     }
 
     fn add_files(&mut self, paths: Vec<PathBuf>) {
+        self.add_files_at(paths, None);
+    }
+
+    /// Adiciona mídia; com `at = (tempo, trilha)` (botão direito
+    /// na timeline), o clipe nasce naquele ponto/trilha: V2/V3/
+    /// A2/A3 no tempo clicado, V1 inserido na sequência naquele
+    /// tempo. Sem `at`, comportamento de sempre (fim da V1).
+    fn add_files_at(&mut self, paths: Vec<PathBuf>, at: Option<(f64, u8)>) {
         if paths.is_empty() {
             return;
         }
@@ -1608,8 +1638,9 @@ impl App {
             return;
         }
         self.snapshot();
-        let first_new = self.project.clips.len();
+        let mut first_new: Option<usize> = None;
         let mut added = 0;
+        let mut insert_at = at.map(|(t, _)| t.max(0.0)).unwrap_or(0.0);
         for path in paths {
             match media::probe(&path) {
                 Ok(info) => {
@@ -1627,13 +1658,48 @@ impl App {
                         clip.effects = self.demo_effects.clone();
                     }
                     self.spawn_thumb(&clip);
-                    self.project.clips.push(clip);
+                    let idx = match at {
+                        Some((_, track)) if track > 0 => {
+                            clip.track = track;
+                            clip.start_time = insert_at;
+                            insert_at += clip.duration();
+                            self.project.clips.push(clip);
+                            self.project.clips.len() - 1
+                        }
+                        Some((t, _)) => {
+                            // V1: insere na sequência no tempo
+                            // clicado (antes do primeiro clipe da
+                            // base que começa depois dele)
+                            let mut start = 0.0;
+                            let mut pos = self.project.clips.len();
+                            for (i, c) in self.project.clips.iter().enumerate() {
+                                if c.track != 0 {
+                                    continue;
+                                }
+                                if start + c.duration() > t + 0.001 {
+                                    pos = i;
+                                    break;
+                                }
+                                start += c.duration();
+                            }
+                            self.project.clips.insert(pos, clip);
+                            pos
+                        }
+                        None => {
+                            self.project.clips.push(clip);
+                            self.project.clips.len() - 1
+                        }
+                    };
+                    if first_new.is_none() {
+                        first_new = Some(idx);
+                    }
                     added += 1;
                 }
                 Err(e) => self.status = e,
             }
         }
         if added > 0 {
+            let first_new = first_new.unwrap_or(0);
             self.selected = Some(first_new);
             let start = self.project.clip_start(first_new);
             self.seek(start);
@@ -1687,6 +1753,31 @@ impl App {
     /// selecionado pra editar o texto aqui no painel.
     fn create_text_clip(&mut self, preset: TextPreset) {
         let start = self.playhead;
+        // um clipe por ação: clique repetido no mesmo gerador,
+        // no mesmo playhead, em menos de 1s não gera outro —
+        // era isso que enchia a playlist de textos infinitos
+        // quando ele clicava tentando ver o preview
+        if let Some((p, at, when)) = self.last_text_create {
+            if p == preset && (at - start).abs() < 0.01 && when.elapsed() < Duration::from_secs(1) {
+                self.status =
+                    "clipe de texto já criado aqui — passa o mouse pra preview, clica uma vez pra criar".into();
+                return;
+            }
+        }
+        // já existe clipe desse gerador cobrindo o playhead e
+        // selecionado: clicar de novo só mantém ele
+        if let Some(i) = self.selected.filter(|&i| i < self.project.clips.len()) {
+            let c = &self.project.clips[i];
+            if c.kind == MediaKind::Text
+                && c.text_preset == preset
+                && start >= c.start_time
+                && start < c.start_time + c.duration()
+            {
+                self.status =
+                    "esse gerador já tá criado e selecionado aqui — edita o texto no painel".into();
+                return;
+            }
+        }
         let Some(track) = self.project.free_overlay_track(start, 4.0) else {
             self.status =
                 "V2 e V3 ocupadas nesse trecho — move o playhead ou libera uma trilha".into();
@@ -1703,6 +1794,7 @@ impl App {
         self.next_id += 1;
         self.spawn_thumb(&clip);
         self.project.clips.push(clip);
+        self.last_text_create = Some((preset, start, Instant::now()));
         self.selected = Some(self.project.clips.len() - 1);
         self.extra_selected.clear();
         self.last_sig.clear();
@@ -2236,6 +2328,8 @@ impl App {
             }
             format!("{:?}", self.blend_preview).hash(&mut hasher);
             format!("{:?}", self.fx_blend_preview).hash(&mut hasher);
+            format!("{:?}", self.text_preset_preview).hash(&mut hasher);
+            self.text_transparent_next.hash(&mut hasher);
             format!("{:x}", hasher.finish())
         };
         if sig == self.last_sig {
@@ -2339,6 +2433,23 @@ impl App {
                     .unwrap_or(1.0);
                 effects::blend_frames(&mut frame, &over, mode, op, (t * 24.0) as i64);
             }
+        }
+        // preview de gerador no hover: desenha um clipe de texto
+        // sintético sobre a prévia, sem criar clipe nenhum
+        if let Some(preset) = self.text_preset_preview {
+            let mut ghost = Clip::new_text(0, preset, 1, t, self.text_transparent_next);
+            if let Some(i) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                let sel = &self.project.clips[i];
+                if !sel.text.trim().is_empty() {
+                    ghost.text = sel.text.clone();
+                }
+                ghost.text_font = sel.text_font.clone();
+            }
+            let mut over = Frame::new(frame.w, frame.h);
+            let mut st = effects::FxState::default();
+            // meio do gerador, pra animação aparecer no hover
+            effects::process_clip_frame(&mut over, &ghost, 2.0, t, &mut st);
+            effects::blend_frames(&mut frame, &over, BlendMode::Normal, 1.0, (t * 24.0) as i64);
         }
         self.set_texture(ctx, frame);
     }
@@ -2760,7 +2871,25 @@ impl App {
                             self.delete_selected();
                             ui.close();
                         }
-                        if ui.button("Congelar frame").clicked() {
+                        if ui
+                        .button("Cobrir toda a timeline")
+                        .on_hover_text("estica este clipe até o fim do último conteúdo da timeline")
+                        .clicked()
+                    {
+                        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                            self.snapshot();
+                            if self.project.cover_timeline(sel) {
+                                self.last_sig.clear();
+                                self.status = "clipe esticado cobrindo toda a timeline".into();
+                            } else { self.undo.pop(); }
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Adicionar mídia").clicked() {
+                        self.pick_media();
+                        ui.close();
+                    }
+                    if ui.button("Congelar frame").clicked() {
                             self.freeze_frame();
                             ui.close();
                         }
@@ -2828,7 +2957,25 @@ impl App {
                             self.enter_transform();
                             ui.close();
                         }
-                        if ui.button("Congelar frame").clicked() {
+                        if ui
+                        .button("Cobrir toda a timeline")
+                        .on_hover_text("estica este clipe até o fim do último conteúdo da timeline")
+                        .clicked()
+                    {
+                        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                            self.snapshot();
+                            if self.project.cover_timeline(sel) {
+                                self.last_sig.clear();
+                                self.status = "clipe esticado cobrindo toda a timeline".into();
+                            } else { self.undo.pop(); }
+                        }
+                        ui.close();
+                    }
+                    if ui.button("Adicionar mídia").clicked() {
+                        self.pick_media();
+                        ui.close();
+                    }
+                    if ui.button("Congelar frame").clicked() {
                             self.freeze_frame();
                             ui.close();
                         }
@@ -3138,6 +3285,25 @@ impl App {
         }
     }
 
+    /// "Adicionar mídia" do botão direito: seletor de arquivo
+    /// e o clipe nasce no ponto/trilha clicados.
+    fn pick_media_at(&mut self, at: (f64, u8)) {
+        let mut all: Vec<&str> = Vec::new();
+        all.extend(VIDEO_EXTS);
+        all.extend(IMAGE_EXTS);
+        all.extend(AUDIO_EXTS);
+        all.push("gif");
+        if let Some(paths) = rfd::FileDialog::new()
+            .add_filter("Tudo (vídeo/imagem/GIF/áudio)", &all)
+            .add_filter("Vídeo", VIDEO_EXTS)
+            .add_filter("Imagem e GIF", IMAGE_EXTS)
+            .add_filter("Áudio / música", AUDIO_EXTS)
+            .pick_files()
+        {
+            self.add_files_at(paths, Some(at));
+        }
+    }
+
     fn icon_rail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("rail")
             .resizable(false)
@@ -3198,6 +3364,10 @@ impl App {
     fn left_panel(&mut self, ctx: &egui::Context) {
         // trocar de painel no rail desliza a largura e faz fade do
         // conteúdo (toggle "barra lateral"/"painel e abas")
+        if self.left_mode != 5 && self.text_preset_preview.is_some() {
+            self.text_preset_preview = None;
+            self.last_sig.clear();
+        }
         if self.left_mode != self.left_prev_mode {
             self.left_prev_mode = self.left_mode;
             self.left_switch_at = if anim_sidebar_on() || anim_tabs_on() {
@@ -3372,7 +3542,7 @@ impl App {
                     }
                     ui.add_space(8.0);
                     section(ui, "GERADORES DE TEXTO");
-                    ui.label(egui::RichText::new("estilo Movie Maker — clica e cria um clipe de texto novo no playhead, na V2/V3 livre").small().color(muted()));
+                    ui.label(egui::RichText::new("estilo Movie Maker — passa o mouse pra preview (não cria nada), clica uma vez pra criar o clipe no playhead, na V2/V3 livre").small().color(muted()));
                     ui.add_space(4.0);
                     // toggle do fundo: decide o nascimento do próximo
                     // gerador e edita o clipe de texto selecionado
@@ -3402,6 +3572,7 @@ impl App {
                     ui.add_space(4.0);
                     let current_preset = sel.map(|i| self.project.clips[i].text_preset);
                     let mut create_preset: Option<TextPreset> = None;
+                    let mut hover_preset: Option<TextPreset> = None;
                     for &preset in TextPreset::all() {
                         let active = current_preset == Some(preset)
                             && sel_text.is_some();
@@ -3419,7 +3590,13 @@ impl App {
                         )
                         .fill(fill)
                         .min_size(egui::vec2(ui.available_width(), 46.0));
-                        if ui.add(btn).clicked() {
+                        let resp = ui.add(btn);
+                        if resp.hovered() {
+                            // preview só visual na prévia:
+                            // hover NUNCA cria clipe
+                            hover_preset = Some(preset);
+                        }
+                        if resp.clicked() {
                             create_preset = Some(preset);
                         }
                         ui.add_space(4.0);
@@ -3433,6 +3610,10 @@ impl App {
                             self.last_sig.clear();
                             self.status = "gerador removido — texto normal".into();
                         }
+                    }
+                    if self.text_preset_preview != hover_preset {
+                        self.text_preset_preview = hover_preset;
+                        self.last_sig.clear();
                     }
                     if let Some(preset) = create_preset {
                         self.create_text_clip(preset);
@@ -6276,12 +6457,16 @@ impl App {
                         clip_rects.iter().position(|r| r.contains(pos))
                     })
                 });
+                self.context_pos = pointer.map(|pos| {
+                    (t_of(pos.x).max(0.0), track_at_y(pos.y - origin.y))
+                });
                 if let Some(i) = self.context_clip {
                     self.selected = Some(i);
                 }
             }
             let mut context_action: Option<&str> = None;
             let mut context_idx: Option<usize> = None;
+            let mut timeline_action: Option<&str> = None;
             response.context_menu(|ui| {
                 context_idx = self
                     .context_clip
@@ -6359,6 +6544,18 @@ impl App {
                         context_action = Some("unlink_copy");
                         ui.close();
                     }
+                    if ui
+                        .button("Cobrir toda a timeline")
+                        .on_hover_text("estica este clipe até o fim do último conteúdo da timeline")
+                        .clicked()
+                    {
+                        context_action = Some("cover");
+                        ui.close();
+                    }
+                    if ui.button("Adicionar mídia").clicked() {
+                        timeline_action = Some("add_media");
+                        ui.close();
+                    }
                     if ui.button("Congelar frame").clicked() {
                         context_action = Some("freeze");
                         ui.close();
@@ -6393,7 +6590,29 @@ impl App {
                         ui.close();
                     }
                 } else {
-                    ui.label("botão direito em cima de um clipe");
+                    // botão direito em espaço vazio da timeline
+                    if ui.button("Adicionar mídia").clicked() {
+                        timeline_action = Some("add_media");
+                        ui.close();
+                    }
+                    if ui.button("Colar (Ctrl+V)").clicked() {
+                        timeline_action = Some("paste");
+                        ui.close();
+                    }
+                    if ui.button("Mover playhead pra cá").clicked() {
+                        timeline_action = Some("playhead_here");
+                        ui.close();
+                    }
+                    if self.selected.map_or(false, |i| i < self.project.clips.len())
+                        && ui.button("Cobrir toda a timeline (clipe selecionado)").clicked()
+                    {
+                        timeline_action = Some("cover_selected");
+                        ui.close();
+                    }
+                    if ui.button("Cortar no playhead").clicked() {
+                        timeline_action = Some("split");
+                        ui.close();
+                    }
                 }
             });
             if let (Some(action), Some(i)) = (context_action, context_idx) {
@@ -6408,6 +6627,18 @@ impl App {
                         self.snapshot();
                         self.project.clips[i].link_id = 0;
                         self.status = "cópia desvinculada — agora edita sozinha".into();
+                    }
+                    "cover" => {
+                        self.snapshot();
+                        if self.project.cover_timeline(i) {
+                            self.last_sig.clear();
+                            self.status =
+                                "clipe esticado cobrindo toda a timeline".into();
+                        } else {
+                            self.undo.pop();
+                            self.status =
+                                "esse clipe já cobre até o fim do conteúdo".into();
+                        }
                     }
                     "freeze" => self.freeze_frame(),
                     "mute" => {
@@ -6436,6 +6667,38 @@ impl App {
                     "join_remove" => {
                         self.apply_join_transition(i, Transition::None);
                     }
+                    _ => {}
+                }
+            }
+            if let Some(action) = timeline_action {
+                match action {
+                    "add_media" => {
+                        let at = self.context_pos.unwrap_or((self.playhead, 0));
+                        self.pick_media_at(at);
+                    }
+                    "paste" => self.paste_from_clipboard(),
+                    "playhead_here" => {
+                        if let Some((t, _)) = self.context_pos {
+                            self.seek(t.min(total));
+                        }
+                    }
+                    "cover_selected" => {
+                        if let Some(i) =
+                            self.selected.filter(|&i| i < self.project.clips.len())
+                        {
+                            self.snapshot();
+                            if self.project.cover_timeline(i) {
+                                self.last_sig.clear();
+                                self.status =
+                                    "clipe esticado cobrindo toda a timeline".into();
+                            } else {
+                                self.undo.pop();
+                                self.status =
+                                    "esse clipe já cobre até o fim do conteúdo".into();
+                            }
+                        }
+                    }
+                    "split" => self.split_at_playhead(),
                     _ => {}
                 }
             }

@@ -1498,6 +1498,32 @@ impl Project {
             })
         })
     }
+    /// "Cobrir toda a timeline": estica o clipe `idx` até o fim
+    /// do último conteúdo das OUTRAS trilhas/clipes (onde ainda
+    /// tem informação), a partir do início dele. Não encolhe:
+    /// se ele já passa desse fim, ou não há outro conteúdo,
+    /// devolve false sem mexer. Respeita velocidade e o teto de
+    /// esticar (loop/fonte longa).
+    pub fn cover_timeline(&mut self, idx: usize) -> bool {
+        if idx >= self.clips.len() {
+            return false;
+        }
+        let start = self.clip_start(idx);
+        let target_end = (0..self.clips.len())
+            .filter(|&j| j != idx)
+            .map(|j| self.clip_start(j) + self.clips[j].duration())
+            .fold(0.0f64, f64::max);
+        if target_end <= start + 0.05 {
+            return false;
+        }
+        let clip = &mut self.clips[idx];
+        if start + clip.duration() >= target_end - 0.001 {
+            return false;
+        }
+        let want_out = clip.in_sec + (target_end - start) * clip.speed.max(0.05);
+        clip.out_sec = want_out.min(clip.max_out_sec());
+        true
+    }
     /// Clipes sobrepostos (V2/V3) ativos no tempo t, em ordem de trilha.
     pub fn overlays_at(&self, t: f64) -> Vec<usize> {
         let mut v: Vec<usize> = self
@@ -2211,6 +2237,32 @@ mod tests {
         let mut p = Project::default();
         p.clips = vec![clip(1, 5.0), Clip::new_text(2, TextPreset::Scroll, 1, 0.0, true)];
         assert_eq!(p.media_library_indices(), vec![0]);
+    }
+
+    #[test]
+    fn cover_timeline_stretches_to_last_content() {
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 10.0)];
+        // texto na V2 começando em 2s com 4s: cobre até 10s
+        p.clips.push(Clip::new_text(2, TextPreset::Scroll, 1, 2.0, true));
+        assert!(p.cover_timeline(1));
+        assert_eq!(p.clips[1].duration(), 8.0);
+        // já cobrindo: não mexe de novo
+        assert!(!p.cover_timeline(1));
+        // overlay mais longo que a base manda no fim
+        let mut v3 = clip(3, 4.0);
+        v3.track = 2;
+        v3.start_time = 9.0;
+        p.clips.push(v3);
+        assert!(p.cover_timeline(1));
+        assert_eq!(p.clips[1].duration(), 11.0);
+        // sozinho na timeline: nada pra cobrir
+        let mut solo = Project::default();
+        solo.clips = vec![Clip::new_text(1, TextPreset::Scroll, 1, 0.0, true)];
+        assert!(!solo.cover_timeline(0));
+        assert_eq!(solo.clips[0].duration(), 4.0);
+        // índice inválido
+        assert!(!p.cover_timeline(99));
     }
 
     #[test]

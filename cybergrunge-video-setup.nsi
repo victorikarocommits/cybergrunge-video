@@ -1,6 +1,6 @@
-; cybergrunge video — instalador Windows (NSIS, v0.38.54)
+; cybergrunge video — instalador Windows (NSIS, v0.38.55)
 ; ======================================================
-; Gera o CybergrungeVideo-Setup-v0.38.54.exe: assistente de instalação,
+; Gera o CybergrungeVideo-Setup-v0.38.55.exe: assistente de instalação,
 ; pasta padrão %LOCALAPPDATA%\Programs\cybergrunge-video, atalhos no Menu Iniciar
 ; e na Área de Trabalho, e desinstalador (Painel de Controle).
 ;
@@ -12,7 +12,7 @@
 ;   1. Compile o app p/ Windows: cargo build --release --target x86_64-pc-windows-gnu
 ;      (gera target\x86_64-pc-windows-gnu\release\cybergrunge-video.exe e cybergrunge-video-updater.exe)
 ;   2. Rode: makensis cybergrunge-setup.nsi
-;   3. O instalador sai em installer\CybergrungeVideo-Setup-v0.38.54.exe
+;   3. O instalador sai em installer\CybergrungeVideo-Setup-v0.38.55.exe
 ;
 ; Instala na pasta do usuário (sem pedir admin), igual ao VS Code:
 ; é o que permite a atualização automática trocar o .exe sozinha e
@@ -23,7 +23,7 @@
 ; traz Cargo.toml + todos os src/*.rs.
 
 !define APP_NAME "cybergrunge video"
-!define APP_VERSION "0.38.54"
+!define APP_VERSION "0.38.55"
 !define APP_PUBLISHER "Victor Ícaro"
 !define APP_URL "https://github.com/victorikarocommits/cybergrunge-video"
 !define APP_EXE "cybergrunge-video.exe"
@@ -35,7 +35,7 @@
 ${StrStr}
 
 Name "${APP_NAME} v${APP_VERSION}"
-OutFile "installer\CybergrungeVideo-Setup-v0.38.54.exe"
+OutFile "installer\CybergrungeVideo-Setup-v0.38.55.exe"
 InstallDir "$LOCALAPPDATA\Programs\cybergrunge-video"
 InstallDirRegKey HKCU "Software\cybergrunge-video" "InstallDir"
 RequestExecutionLevel user
