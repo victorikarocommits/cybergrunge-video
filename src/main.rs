@@ -40,31 +40,9 @@ const RELEASE_NAME: &str = "Keylight";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "TIMELINE",
+        "INTERFACE",
         &[
-            "Adicionado overlap com crossfade em X estilo FL Studio",
-            "Adicionado modo Encaixar ou Overlapar ao arrastar clipes",
-            "Adicionada barra esquerda recolhível",
-        ],
-    ),
-    (
-        "EXPORTAÇÃO",
-        &[
-            "Adicionadas 5 qualidades: Cinema, YouTube, Reels/TikTok, WhatsApp e 144p",
-        ],
-    ),
-    (
-        "ÁUDIO",
-        &[
-            "Adicionado gravar e escolher microfone no botão direito, no menu e nas Configurações",
-            "Adicionada escolha do dispositivo de reprodução",
-        ],
-    ),
-    (
-        "TEMAS",
-        &[
-            "Temas antigos renomeados por era: Eyesync, Violetcut e Interlude",
-            "Temas de volta nas Configurações, na aba Temas",
+            "Corrigido painel esquerdo vazio sem botões",
         ],
     ),
 ];
@@ -135,6 +113,14 @@ struct Prefs {
 static RIGHT_COLLAPSED: AtomicBool = AtomicBool::new(false);
 /// Espelho do `left_collapsed`, mesmo padrão do direito.
 static LEFT_COLLAPSED: AtomicBool = AtomicBool::new(false);
+/// Largura do rail de ícones: SEMPRE visível, recolhido ou não.
+const RAIL_WIDTH: f32 = 84.0;
+/// Faixa do painel esquerdo recolhido: larga o bastante pro botão
+/// de reabrir caber inteiro (antes 36 com margem 10 cortava o botão).
+const LEFT_COLLAPSED_WIDTH: f32 = 52.0;
+fn left_panel_target_width(collapsed: bool, panel_w: f32) -> f32 {
+    if collapsed { LEFT_COLLAPSED_WIDTH } else { panel_w.clamp(180.0, 520.0) }
+}
 /// Espelho do modo Overlapar das prefs.
 static OVERLAP_MODE: AtomicBool = AtomicBool::new(false);
 /// Overlap permitido pelo modo: Encaixar nunca aumenta o
@@ -296,7 +282,9 @@ fn load_prefs() -> f32 {
     THEME.store(prefs.theme.min((THEME_NAMES.len() - 1) as u8), Ordering::Relaxed);
     ACCENT_RGB.store(prefs.accent_rgb & 0xFF_FFFF, Ordering::Relaxed);
     RIGHT_COLLAPSED.store(prefs.right_collapsed, Ordering::Relaxed);
-    LEFT_COLLAPSED.store(prefs.left_collapsed, Ordering::Relaxed);
+    // Resgate 0.39.02: ignora left_collapsed salvo — quem ficou preso
+    // recolhido (botões "sumidos") abre expandido de novo.
+    LEFT_COLLAPSED.store(false, Ordering::Relaxed);
     OVERLAP_MODE.store(prefs.overlap_mode, Ordering::Relaxed);
     EXPORT_SOUND.store(prefs.export_sound, Ordering::Relaxed);
     ANIMATIONS.store(prefs.animations, Ordering::Relaxed);
@@ -1221,7 +1209,7 @@ impl App {
             right_slide: None,
             left_slide: None,
             left_current_w: if LEFT_COLLAPSED.load(Ordering::Relaxed) {
-                36.0
+                LEFT_COLLAPSED_WIDTH
             } else {
                 252.0
             },
@@ -3641,8 +3629,8 @@ impl App {
     fn icon_rail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("rail")
             .resizable(false)
-            .exact_width(72.0)
-            .frame(panel_frame(bg()))
+            .exact_width(RAIL_WIDTH)
+            .frame(egui::Frame::default().fill(bg()).inner_margin(egui::Margin::same(6)))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     let items: [(&str, &str); 8] = [
@@ -3673,10 +3661,11 @@ impl App {
                             egui::RichText::new(*tip)
                                 .size(10.0)
                                 .strong()
-                                .color(if active { on_accent() } else { muted() }),
+                                .color(if active { on_accent() } else { text() }),
                         )
-                        .fill(if active { accent() } else { bg() })
-                        .min_size(egui::vec2(62.0, 40.0));
+                        .fill(if active { accent() } else { panel2() })
+                        .stroke(egui::Stroke::new(1.0_f32, muted()))
+                        .min_size(egui::vec2(70.0, 40.0));
                         if ui.add(btn).on_hover_text(*tip).clicked() {
                             match i {
                                 // clicar no rail reabre o painel
@@ -3771,7 +3760,7 @@ impl App {
         };
         // recolher/expandir desliza entre a faixa fina (36) e a
         // largura expandida, igual ao painel direito
-        let target = if self.left_collapsed { 36.0 } else { self.left_panel_w };
+        let target = left_panel_target_width(self.left_collapsed, self.left_panel_w);
         let (slide_w, slide_settled) = match self.left_slide {
             Some((from, at)) if anim_sidebar_on() => {
                 let k = at.elapsed().as_secs_f32() / 0.22;
@@ -3792,7 +3781,7 @@ impl App {
         let width = if self.left_collapsed || !slide_settled {
             slide_w
         } else if anim_sidebar_on() {
-            slide_width((self.left_panel_w - 36.0).max(120.0), self.left_panel_w, progress)
+            slide_width((self.left_panel_w - LEFT_COLLAPSED_WIDTH).max(120.0), self.left_panel_w, progress)
         } else {
             self.left_panel_w
         };
@@ -3802,7 +3791,9 @@ impl App {
         } else {
             1.0
         };
-        let panel = egui::SidePanel::left("left").frame(panel_frame(panel()));
+        let panel = egui::SidePanel::left("left").frame(
+            egui::Frame::default().fill(panel()).inner_margin(egui::Margin::same(4)),
+        );
         let panel = if settled && !self.left_collapsed {
             panel
                 .resizable(true)
@@ -3815,11 +3806,11 @@ impl App {
               if width < 120.0 {
                   // faixa fina: só o botão de mostrar
                   let btn = egui::Button::new(
-                      egui::RichText::new("▶").strong().color(text()),
+                      egui::RichText::new(">>").size(16.0).strong().color(on_accent()),
                   )
-                  .fill(panel2())
+                  .fill(accent())
                   .corner_radius(egui::CornerRadius::ZERO)
-                  .min_size(egui::vec2(28.0, 36.0));
+                  .min_size(egui::vec2(42.0, 48.0));
                   if ui
                       .add(btn)
                       .on_hover_text("Mostrar painel esquerdo (mídia, presets, gerar...) — Ctrl+B")
@@ -3829,13 +3820,19 @@ impl App {
                   }
                   return;
               }
-              ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+              // altura FIXA: with_layout sem limite ocupava o painel
+              // inteiro e empurrava o conteúdo pra fora (painel vazio)
+              ui.allocate_ui_with_layout(
+                  egui::vec2(ui.available_width(), 26.0),
+                  egui::Layout::right_to_left(egui::Align::Center),
+                  |ui| {
                   let btn = egui::Button::new(
-                      egui::RichText::new("◀").strong().color(muted()),
+                      egui::RichText::new("<<").strong().color(text()),
                   )
                   .fill(panel2())
+                  .stroke(egui::Stroke::new(1.0_f32, muted()))
                   .corner_radius(egui::CornerRadius::ZERO)
-                  .min_size(egui::vec2(28.0, 26.0));
+                  .min_size(egui::vec2(36.0, 26.0));
                   if ui
                       .add(btn)
                       .on_hover_text("Recolher painel esquerdo — a prévia ganha largura (Ctrl+B)")
@@ -9690,6 +9687,20 @@ mod prefs_tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
         assert!(back.left_collapsed);
+    }
+
+    #[test]
+    fn lateral_esquerda_recolhida_nunca_esconde_rail_nem_botao() {
+        // recolhido: faixa larga o bastante pro botão ">>" (42px)
+        // caber inteiro com a margem de 4 de cada lado
+        assert!(super::LEFT_COLLAPSED_WIDTH >= 42.0 + 8.0);
+        assert_eq!(super::left_panel_target_width(true, 252.0), super::LEFT_COLLAPSED_WIDTH);
+        // expandido: largura do usuário, limitada à faixa sã
+        assert_eq!(super::left_panel_target_width(false, 252.0), 252.0);
+        assert_eq!(super::left_panel_target_width(false, 10.0), 180.0);
+        assert_eq!(super::left_panel_target_width(false, 9999.0), 520.0);
+        // rail sempre visível e mais largo que os botões (70px)
+        assert!(super::RAIL_WIDTH >= 70.0 + 12.0);
     }
 
     #[test]
