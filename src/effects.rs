@@ -541,9 +541,11 @@ pub fn process_clip_frame(
         apply_effects(frame, &clip.effects, timeline_t, state);
     }
 
-    // transição de entrada (primeiros 0,45s do clipe)
-    if !is_text && clip.transition != Transition::None && local_t < 0.45 {
-        let k = (1.0 - local_t / 0.45) as f32; // 1 -> 0
+    // transição de entrada (início do clipe, duração ajustável;
+    // no primeiro da V1 revela a partir do preto)
+    let entry_dur = clip.transition_dur.clamp(0.05, 3.0);
+    if !is_text && clip.transition != Transition::None && local_t < entry_dur {
+        let k = (1.0 - local_t / entry_dur) as f32; // 1 -> 0
         match clip.transition {
             Transition::Fade => fade_to_black(frame, 1.0 - k),
             Transition::Flash => {
@@ -3536,6 +3538,29 @@ mod tests {
             let blue2 = f2.data.chunks_exact(4).filter(|p| p[2] > 150 && p[0] < 80).count();
             assert!(blue2 > blue, "{kind:?}: não avança ({blue} -> {blue2})");
         }
+    }
+
+    #[test]
+    fn transicao_de_entrada_respeita_duracao() {
+        // primeiro clipe: Fade de entrada de 2s revela do preto
+        let mut clip = Clip::new(1, "x.mp4".into(), crate::model::MediaKind::Video, 4.0, 64, 64, false);
+        clip.transition = Transition::Fade;
+        clip.transition_dur = 2.0;
+        let render = |t: f64| {
+            let mut f = Frame::new(64, 64);
+            for px in f.data.chunks_exact_mut(4) {
+                px[0] = 255;
+                px[1] = 255;
+                px[2] = 255;
+                px[3] = 255;
+            }
+            process_clip_frame(&mut f, &clip, t, t, &mut FxState::default());
+            f.data[0]
+        };
+        assert!(render(0.0) < 10, "começo tinha que estar preto");
+        let meio = render(1.0);
+        assert!((100..=155).contains(&meio), "meio da entrada: {meio}");
+        assert_eq!(render(2.5), 255, "depois da duração, frame cheio");
     }
 
     #[test]

@@ -6,7 +6,16 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Interlude: 0.38.51 — atual
+## Interlude: 0.38.53 — atual
+
+[ TRANSIÇÕES ]
+
+- Corrigido arrastar transição para entre os clipes
+- Adicionada transição no início do vídeo
+- Clicar na transição agora arma ela para aplicar com um clique
+  na timeline
+
+### Interlude: 0.38.51
 
 [ TRANSIÇÕES ]
 

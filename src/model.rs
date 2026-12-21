@@ -688,6 +688,9 @@ fn default_text_size() -> f32 {
 fn default_join_transition_dur() -> f64 {
     0.5
 }
+fn default_transition_dur() -> f64 {
+    0.45
+}
 fn default_volume() -> f32 {
     1.0
 }
@@ -862,6 +865,10 @@ pub struct Clip {
     pub fade_out: f64,
     #[serde(default)]
     pub transition: Transition,
+    /// Duração da transição de entrada (início do clipe; no
+    /// primeiro da V1 é a transição do início da timeline).
+    #[serde(default = "default_transition_dur")]
+    pub transition_dur: f64,
     /// Transição na junção com o clipe anterior da V1 (0.38):
     /// fica no clipe que entra; durante `join_transition_dur`
     /// segundos a partir do início dele, os dois clipes se
@@ -1008,6 +1015,7 @@ impl Clip {
             fade_in: 0.0,
             fade_out: 0.0,
             transition: Transition::None,
+            transition_dur: default_transition_dur(),
             join_transition: Transition::None,
             join_transition_dur: default_join_transition_dur(),
             fit: FitMode::Fill,
@@ -1175,6 +1183,7 @@ impl Clip {
         other.fade_in = self.fade_in;
         other.fade_out = self.fade_out;
         other.transition = self.transition;
+        other.transition_dur = self.transition_dur;
         other.join_transition = self.join_transition;
         other.join_transition_dur = self.join_transition_dur;
         other.fit = self.fit;
@@ -1360,39 +1369,46 @@ impl Project {
         }
         Some((local_t / dur).clamp(0.0, 1.0) as f32)
     }
-    /// Aplica (ou tira, com None) a transição de junção no clipe
-    /// `idx`. Devolve false se não há junção (primeiro da V1 ou
-    /// fora da base) — transição precisa de dois clipes.
+    /// Aplica (ou tira, com None) a transição no clipe `idx` da
+    /// V1: se ele tem anterior, é a transição de junção; se é o
+    /// primeiro da V1, vira transição de entrada (início da
+    /// timeline, revela a partir do preto). Devolve false só
+    /// fora da base ou índice inválido.
     pub fn set_join_transition(&mut self, idx: usize, kind: Transition, dur: f64) -> bool {
-        if kind != Transition::None && self.prev_base_clip(idx).is_none() {
+        if self.clips.get(idx).map(|c| c.track) != Some(0) {
             return false;
         }
-        let Some(clip) = self.clips.get_mut(idx) else {
-            return false;
-        };
-        clip.join_transition = kind;
-        clip.join_transition_dur = dur.clamp(0.1, 3.0);
+        let is_first = self.prev_base_clip(idx).is_none();
+        let clip = &mut self.clips[idx];
+        if kind == Transition::None {
+            clip.join_transition = Transition::None;
+            clip.transition = Transition::None;
+        } else if is_first {
+            clip.transition = kind;
+            clip.transition_dur = dur.clamp(0.1, 3.0);
+            clip.join_transition = Transition::None;
+        } else {
+            clip.join_transition = kind;
+            clip.join_transition_dur = dur.clamp(0.1, 3.0);
+        }
         true
     }
-    /// Junção da V1 mais perto do tempo `t` (soltar a transição
-    /// arrastada entre dois clipes): devolve o índice do clipe
-    /// que entra na junção, se a distância for <= `tol` segundos.
-    /// O primeiro clipe da base não é junção; overlays não contam.
-    pub fn nearest_join(&self, t: f64, tol: f64) -> Option<usize> {
+    /// Alvo de transição mais perto do tempo `t`, SEM tolerância:
+    /// o início da timeline (primeiro clipe da V1, em 0) e cada
+    /// junção entre dois clipes da V1. Soltar/clicar em qualquer
+    /// ponto da timeline cai no alvo mais próximo. None só sem
+    /// nenhum clipe na V1. Overlays não contam.
+    pub fn nearest_transition_target(&self, t: f64) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         let mut start = 0.0f64;
-        let mut seen_base = false;
         for (i, clip) in self.clips.iter().enumerate() {
             if clip.track != 0 {
                 continue;
             }
-            if seen_base {
-                let dist = (start - t).abs();
-                if dist <= tol && best.map_or(true, |(_, d)| dist < d) {
-                    best = Some((i, dist));
-                }
+            let dist = (start - t).abs();
+            if best.map_or(true, |(_, d)| dist < d) {
+                best = Some((i, dist));
             }
-            seen_base = true;
             start += clip.duration();
         }
         best.map(|(i, _)| i)
@@ -1984,8 +2000,13 @@ mod tests {
     fn join_transition_needs_previous_and_progresses() {
         let mut p = Project::default();
         p.clips = vec![clip(1, 4.0), clip(2, 4.0)];
-        // primeiro da V1 não tem junção
-        assert!(!p.set_join_transition(0, Transition::Fade, 0.5));
+        // primeiro da V1: vira transição de entrada (início)
+        assert!(p.set_join_transition(0, Transition::Fade, 0.5));
+        assert_eq!(p.clips[0].transition, Transition::Fade);
+        assert_eq!(p.clips[0].transition_dur, 0.5);
+        assert_eq!(p.clips[0].join_transition, Transition::None);
+        assert!(p.set_join_transition(0, Transition::None, 0.5));
+        assert_eq!(p.clips[0].transition, Transition::None);
         assert!(p.set_join_transition(1, Transition::Wipe, 1.0));
         assert_eq!(p.prev_base_clip(1), Some(0));
         assert_eq!(p.join_transition_progress(1, 0.0), Some(0.0));
@@ -2010,6 +2031,7 @@ mod tests {
             let o = c.as_object_mut().unwrap();
             o.remove("join_transition");
             o.remove("join_transition_dur");
+            o.remove("transition_dur");
             o.remove("text_font");
             o.remove("text_preset");
             o.remove("text_transparent_bg");
@@ -2017,34 +2039,40 @@ mod tests {
         let back: Project = serde_json::from_value(v).unwrap();
         assert_eq!(back.clips[1].join_transition, Transition::None);
         assert_eq!(back.clips[1].join_transition_dur, 0.5);
+        assert_eq!(back.clips[1].transition_dur, 0.45);
         assert!(back.clips[1].text_font.is_empty());
         assert_eq!(back.clips[1].text_preset, TextPreset::None);
         assert!(!back.clips[1].text_transparent_bg);
     }
 
     #[test]
-    fn nearest_join_picks_closest_junction_within_tolerance() {
+    fn nearest_transition_target_includes_start_without_tolerance() {
         let mut p = Project::default();
-        // V1: [0..4) [4..8) [8..12); overlay no meio não é junção
+        // V1: [0..4) [4..8) [8..12); overlay não é alvo
         p.clips = vec![clip(1, 4.0), clip(2, 4.0), clip(3, 4.0)];
         let mut over = clip(4, 4.0);
         over.track = 1;
         over.start_time = 6.0;
         p.clips.push(over);
-        // soltou em cima da junção
-        assert_eq!(p.nearest_join(4.0, 0.8), Some(1));
-        assert_eq!(p.nearest_join(8.0, 0.8), Some(2));
-        // perto o bastante pega a mais próxima
-        assert_eq!(p.nearest_join(4.6, 0.8), Some(1));
-        assert_eq!(p.nearest_join(7.5, 0.8), Some(2));
-        // longe de qualquer junção: nada
-        assert_eq!(p.nearest_join(6.0, 0.8), None);
-        // começo da timeline não é junção (primeiro clipe)
-        assert_eq!(p.nearest_join(0.0, 0.8), None);
-        // um clipe só: sem junção
+        // início (e antes dele) cai no primeiro clipe
+        assert_eq!(p.nearest_transition_target(0.0), Some(0));
+        assert_eq!(p.nearest_transition_target(-3.0), Some(0));
+        assert_eq!(p.nearest_transition_target(1.9), Some(0));
+        // junções, sem limite de distância
+        assert_eq!(p.nearest_transition_target(2.1), Some(1));
+        assert_eq!(p.nearest_transition_target(6.0), Some(1));
+        assert_eq!(p.nearest_transition_target(6.1), Some(2));
+        assert_eq!(p.nearest_transition_target(100.0), Some(2));
+        // um clipe só: alvo é o início dele
         let mut solo = Project::default();
         solo.clips = vec![clip(1, 4.0)];
-        assert_eq!(solo.nearest_join(4.0, 2.0), None);
+        assert_eq!(solo.nearest_transition_target(9.0), Some(0));
+        // sem V1: nada
+        let mut empty = Project::default();
+        let mut o = clip(1, 4.0);
+        o.track = 1;
+        empty.clips = vec![o];
+        assert_eq!(empty.nearest_transition_target(0.0), None);
     }
 
     #[test]

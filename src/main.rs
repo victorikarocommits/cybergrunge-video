@@ -40,8 +40,12 @@ const RELEASE_NAME: &str = "Interlude";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "ATUALIZAÇÃO",
-        &["Corrigida falha de compilação ao atualizar"],
+        "TRANSIÇÕES",
+        &[
+            "Corrigido arrastar transição para entre os clipes",
+            "Adicionada transição no início do vídeo",
+            "Clicar na transição agora arma ela para aplicar com um clique na timeline",
+        ],
     ),
 ];
 
@@ -762,6 +766,9 @@ struct App {
     settings_backup: Option<SettingsBackup>,
     /// Duração padrão ao aplicar transição pelo painel TRANSIÇÕES.
     join_dur: f64,
+    /// Transição armada pelo clique no painel: o próximo clique
+    /// na timeline aplica ela no início/junção mais próxima.
+    armed_transition: Option<Transition>,
     /// Feedback de clique: (posição, quando) do último clique.
     click_anim: Option<(egui::Pos2, Instant)>,
     /// Larguras expandidas lembradas dos painéis laterais (a que o
@@ -943,6 +950,7 @@ impl App {
             settings_search: String::new(),
             settings_backup: None,
             join_dur: 0.5,
+            armed_transition: None,
             click_anim: None,
             left_panel_w: 252.0,
             right_panel_w: 320.0,
@@ -1626,29 +1634,33 @@ impl App {
         self.snapshot();
         if !self.project.set_join_transition(idx, kind, self.join_dur) {
             self.undo.pop();
-            self.status = if self.project.clips.get(idx).map(|c| c.track) != Some(0) {
-                "transição de junção é entre dois clipes da V1 — arrasta pra junção na V1".into()
-            } else {
-                "esse é o primeiro clipe da V1, não tem junção antes dele — \
-                 seleciona o clipe que entra depois da junção ou arrasta a transição pra entre os dois"
-                    .into()
-            };
+            self.status =
+                "transição é no início ou entre dois clipes da V1 — solta/clica na timeline".into();
             return false;
         }
         self.selected = Some(idx);
         self.extra_selected.clear();
+        let is_first = self.project.prev_base_clip(idx).is_none();
         let start = self.project.clip_start(idx);
         if kind == Transition::None {
             self.seek(start);
             self.status = "transição removida — corte seco".into();
         } else {
-            // meio da transição: a prévia já mostra os dois misturando
+            // meio da transição: a prévia já mostra ela acontecendo
             self.seek(start + self.join_dur * 0.5);
-            self.status = format!(
-                "transição {} de {:.1}s na junção — play pra ver",
-                kind.label(),
-                self.join_dur
-            );
+            self.status = if is_first {
+                format!(
+                    "transição {} de {:.1}s no início — play pra ver",
+                    kind.label(),
+                    self.join_dur
+                )
+            } else {
+                format!(
+                    "transição {} de {:.1}s na junção — play pra ver",
+                    kind.label(),
+                    self.join_dur
+                )
+            };
         }
         true
     }
@@ -2137,6 +2149,8 @@ impl App {
             format!("{:?}", clip.text_preset).hash(&mut hasher);
             format!("{:?}", clip.join_transition).hash(&mut hasher);
             ((clip.join_transition_dur * 100.0) as i32).hash(&mut hasher);
+            format!("{:?}", clip.transition).hash(&mut hasher);
+            ((clip.transition_dur * 100.0) as i32).hash(&mut hasher);
             clip.text_transparent_bg.hash(&mut hasher);
             // camadas V2/V3 ativas: editar o clipe de texto (ou
             // qualquer overlay) com o vídeo pausado tem que
@@ -3351,7 +3365,7 @@ impl App {
                 }
                 if self.left_mode == 4 {
                     section(ui, "TRANSIÇÕES");
-                    ui.label(egui::RichText::new("arrasta a transição pra timeline, entre dois clipes da V1 — ou clica com o clipe que entra selecionado").small().color(muted()));
+                    ui.label(egui::RichText::new("arrasta a transição pra timeline (no início ou entre dois clipes da V1) — ou clica nela e depois clica na timeline onde quer aplicar").small().color(muted()));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Duração");
@@ -3359,7 +3373,25 @@ impl App {
                     });
                     ui.add_space(6.0);
                     let sel = self.selected.filter(|&i| i < self.project.clips.len());
-                    let current = sel.map(|i| self.project.clips[i].join_transition);
+                    let current = sel.map(|i| {
+                        let c = &self.project.clips[i];
+                        if c.join_transition != Transition::None {
+                            c.join_transition
+                        } else {
+                            c.transition
+                        }
+                    });
+                    if let Some(kind) = self.armed_transition {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} armada — clica na timeline no início ou entre dois clipes pra aplicar (clica nela de novo pra cancelar)",
+                                kind.label()
+                            ))
+                            .small()
+                            .color(accent_light()),
+                        );
+                        ui.add_space(4.0);
+                    }
                     let mut apply: Option<Transition> = None;
                     for (kind, desc) in [
                         (Transition::Fade, "crossfade: os dois clipes se misturam"),
@@ -3379,7 +3411,7 @@ impl App {
                         (Transition::Spiral, "espiral girando e abrindo"),
                         (Transition::Iris, "círculo abrindo igual lente de câmera"),
                     ] {
-                        let active = current == Some(kind);
+                        let active = current == Some(kind) || self.armed_transition == Some(kind);
                         // item arrastável: solta na timeline entre
                         // dois clipes da V1 (payload Transition);
                         // clique continua aplicando no selecionado
@@ -3430,18 +3462,21 @@ impl App {
                         apply = Some(Transition::None);
                     }
                     if let Some(kind) = apply {
-                        // clique: aplica no selecionado; sem seleção
-                        // válida, na junção mais perto do playhead
-                        let target = sel
-                            .filter(|&i| self.project.prev_base_clip(i).is_some())
-                            .or_else(|| self.project.nearest_join(self.playhead, 2.0));
-                        match target {
-                            Some(i) => {
+                        if kind == Transition::None {
+                            if let Some(i) = sel {
                                 self.apply_join_transition(i, kind);
                             }
-                            None => {
-                                self.status = "sem junção pra aplicar: arrasta a transição pra entre dois clipes da V1 na timeline".into();
-                            }
+                        } else if self.armed_transition == Some(kind) {
+                            self.armed_transition = None;
+                            self.status = "transição desarmada".into();
+                        } else {
+                            // clique arma: o próximo clique na
+                            // timeline aplica (arrastar também vale)
+                            self.armed_transition = Some(kind);
+                            self.status = format!(
+                                "{} armada — clica na timeline no início ou entre dois clipes pra aplicar",
+                                kind.label()
+                            );
                         }
                     }
                     return;
@@ -4419,11 +4454,18 @@ impl App {
                                 egui::ComboBox::from_id_salt("transition")
                                     .selected_text(clip.transition.label())
                                     .show_ui(ui, |ui| {
-                                        for t in [Transition::None, Transition::Fade, Transition::Flash, Transition::Zoom, Transition::Glitch, Transition::Slide, Transition::Wipe] {
+                                        ui.selectable_value(&mut clip.transition, Transition::None, "nenhuma");
+                                        for &t in Transition::join_all() {
                                             ui.selectable_value(&mut clip.transition, t, t.label());
                                         }
                                     });
                             });
+                            if clip.transition != Transition::None {
+                                ui.horizontal(|ui| {
+                                    ui.label("Duração da entrada");
+                                    ui.add(egui::Slider::new(&mut clip.transition_dur, 0.1..=3.0).suffix("s"));
+                                });
+                            }
                             // transição na junção com o clipe anterior (0.38)
                             if clip.track == 0 {
                                 ui.horizontal(|ui| {
@@ -4443,7 +4485,7 @@ impl App {
                                         ui.add(egui::Slider::new(&mut clip.join_transition_dur, 0.1..=3.0).suffix("s"));
                                     });
                                     if !has_prev_base {
-                                        ui.label(egui::RichText::new("este é o primeiro clipe da V1 — a transição vale quando tiver um clipe antes dele").small().color(muted()));
+                                        ui.label(egui::RichText::new("este é o primeiro clipe da V1 — aqui vale a transição de entrada, no início").small().color(muted()));
                                     }
                                 }
                             }
@@ -5457,9 +5499,17 @@ impl App {
                         }
                     }
                 }
-                // região da transição de junção no começo do clipe
-                if clip.join_transition != Transition::None && clip.track == 0 {
-                    let tw = (clip.join_transition_dur as f32 * self.zoom)
+                // região da transição no começo do clipe (junção
+                // ou entrada no início da timeline)
+                let entry_dur = if clip.join_transition != Transition::None {
+                    Some(clip.join_transition_dur)
+                } else if clip.transition != Transition::None {
+                    Some(clip.transition_dur)
+                } else {
+                    None
+                };
+                if let Some(entry_dur) = entry_dur.filter(|_| clip.track == 0) {
+                    let tw = (entry_dur as f32 * self.zoom)
                         .min(crect.width());
                     if tw > 3.0 {
                         let trect = egui::Rect::from_min_size(
@@ -5559,9 +5609,16 @@ impl App {
                     if clip.track != 0 {
                         continue;
                     }
-                    if seen_base && clip.join_transition != Transition::None {
+                    let marker_kind = if clip.join_transition != Transition::None {
+                        Some(clip.join_transition)
+                    } else if !seen_base && clip.transition != Transition::None {
+                        Some(clip.transition)
+                    } else {
+                        None
+                    };
+                    if let Some(marker_kind) = marker_kind {
                         let jx = x_of(start);
-                        let label = clip.join_transition.label();
+                        let label = marker_kind.label();
                         let w = (label.chars().count() as f32 * 6.8 + 16.0).clamp(52.0, 150.0);
                         let mrect = egui::Rect::from_center_size(
                             egui::pos2(jx, v1_y + 11.0),
@@ -5697,15 +5754,22 @@ impl App {
                 }
             }
 
-            // arrastando uma transição sobre a timeline: destaca a
-            // junção da V1 onde ela vai cair ao soltar
-            if let Some(kind) = response.dnd_hover_payload::<Transition>() {
-                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                    let tol = 56.0 / zoom as f64;
-                    let (v1_y, v1_h) = (origin.y + lanes[2].1, lanes[2].2);
-                    match self.project.nearest_join(t_of(pos.x), tol) {
-                        Some(idx) => {
+            // arrastando uma transição sobre a timeline (ou com
+            // ela armada pelo clique): destaca o alvo onde ela
+            // vai cair — início ou junção mais próxima, sem
+            // tolerância apertada, em qualquer altura da timeline
+            let drag_kind = response
+                .dnd_hover_payload::<Transition>()
+                .map(|k| *k)
+                .or(self.armed_transition);
+            if let Some(kind) = drag_kind {
+                if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                    if rect.contains(pos) {
+                        if let Some(idx) =
+                            self.project.nearest_transition_target(t_of(pos.x))
+                        {
                             let jx = x_of(self.project.clip_start(idx));
+                            let (v1_y, v1_h) = (origin.y + lanes[2].1, lanes[2].2);
                             painter.line_segment(
                                 [
                                     egui::pos2(jx, origin.y + 24.0),
@@ -5733,23 +5797,6 @@ impl App {
                                 label,
                                 egui::FontId::proportional(11.0),
                                 on_accent(),
-                            );
-                        }
-                        None => {
-                            // longe de junção: guia cinza no mouse
-                            painter.line_segment(
-                                [
-                                    egui::pos2(pos.x, origin.y + 24.0),
-                                    egui::pos2(pos.x, v1_y + v1_h),
-                                ],
-                                egui::Stroke::new(1.5_f32, muted()),
-                            );
-                            painter.text(
-                                egui::pos2(pos.x + 8.0, v1_y + 4.0),
-                                egui::Align2::LEFT_TOP,
-                                "solta entre dois clipes da V1",
-                                egui::FontId::proportional(11.0),
-                                muted(),
                             );
                         }
                     }
@@ -6022,7 +6069,19 @@ impl App {
             }
             if response.clicked() {
                 if let Some(pos) = pointer {
-                    if self.tool == 1 {
+                    if let Some(kind) = self.armed_transition.take() {
+                        // transição armada: aplica no início ou na
+                        // junção mais próxima do clique
+                        match self.project.nearest_transition_target(t_of(pos.x)) {
+                            Some(idx) => {
+                                self.apply_join_transition(idx, kind);
+                            }
+                            None => {
+                                self.status =
+                                    "sem clipe na V1 pra aplicar a transição".into();
+                            }
+                        }
+                    } else if self.tool == 1 {
                         self.snapshot();
                         let (cut_t, _) = snap_blade_time(
                             &self.project,
@@ -6062,12 +6121,18 @@ impl App {
                         self.selected = Some(i);
                         self.extra_selected.clear();
                         self.left_mode = 4;
-                        self.join_dur = self.project.clips[i].join_transition_dur;
+                        let c = &self.project.clips[i];
+                        let (kind, dur) = if c.join_transition != Transition::None {
+                            (c.join_transition, c.join_transition_dur)
+                        } else {
+                            (c.transition, c.transition_dur)
+                        };
+                        self.join_dur = dur;
                         let start = self.project.clip_start(i);
                         self.seek(start + self.join_dur * 0.5);
                         self.status = format!(
                             "transição {} de {:.1}s — ajusta a duração no painel TRANSIÇÕES; botão direito no marcador tira",
-                            self.project.clips[i].join_transition.label(),
+                            kind.label(),
                             self.join_dur
                         );
                     } else if let Some(i) = mute_hit {
@@ -6154,28 +6219,36 @@ impl App {
                     .context_clip
                     .filter(|&i| i < self.project.clips.len());
                 if let Some(i) = context_idx {
-                    if self.context_join
-                        && self.project.clips[i].join_transition != Transition::None
-                    {
+                    let join_kind = {
+                        let c = &self.project.clips[i];
+                        if c.join_transition != Transition::None {
+                            c.join_transition
+                        } else {
+                            c.transition
+                        }
+                    };
+                    if self.context_join && join_kind != Transition::None {
                         ui.label(
                             egui::RichText::new(format!(
                                 "Transição: {}",
-                                self.project.clips[i].join_transition.label()
+                                join_kind.label()
                             ))
                             .strong(),
                         );
                         ui.horizontal(|ui| {
                             ui.label("Duração");
+                            let is_join =
+                                self.project.clips[i].join_transition != Transition::None;
+                            let dur_ref = if is_join {
+                                &mut self.project.clips[i].join_transition_dur
+                            } else {
+                                &mut self.project.clips[i].transition_dur
+                            };
                             let resp = ui.add(
-                                egui::Slider::new(
-                                    &mut self.project.clips[i].join_transition_dur,
-                                    0.1..=3.0,
-                                )
-                                .suffix("s"),
+                                egui::Slider::new(dur_ref, 0.1..=3.0).suffix("s"),
                             );
                             if resp.changed() {
-                                self.join_dur =
-                                    self.project.clips[i].join_transition_dur;
+                                self.join_dur = *dur_ref;
                                 self.last_sig.clear();
                             }
                         });
@@ -6283,7 +6356,12 @@ impl App {
                     "del" => self.delete_selected(),
                     "join_panel" => {
                         self.left_mode = 4;
-                        self.join_dur = self.project.clips[i].join_transition_dur;
+                        let c = &self.project.clips[i];
+                        self.join_dur = if c.join_transition != Transition::None {
+                            c.join_transition_dur
+                        } else {
+                            c.transition_dur
+                        };
                         self.status =
                             "escolhe outra transição no painel TRANSIÇÕES".into();
                     }
@@ -6293,23 +6371,25 @@ impl App {
                     _ => {}
                 }
             }
-            // soltar transição arrastada do painel: aplica na
-            // junção da V1 mais perto do ponto de soltura
+            // soltar transição arrastada do painel: aplica no
+            // início ou na junção mais próxima, em qualquer
+            // altura da timeline. latest_pos porque na soltura o
+            // interact_pointer_pos pode vir vazio e a transição
+            // "não ficava".
             if let Some(kind) = response.dnd_release_payload::<Transition>() {
                 let kind = *kind;
-                let target = pointer.and_then(|pos| {
-                    if pos.x < origin.x + pad {
-                        None
-                    } else {
-                        self.project.nearest_join(t_of(pos.x), 56.0 / zoom as f64)
-                    }
+                let pos = ui.input(|i| i.pointer.latest_pos()).or(pointer);
+                let target = pos.and_then(|pos| {
+                    self.project.nearest_transition_target(t_of(pos.x))
                 });
                 match target {
                     Some(idx) => {
+                        self.armed_transition = None;
                         self.apply_join_transition(idx, kind);
                     }
                     None => {
-                        self.status = "solta a transição entre dois clipes da V1, bem na junção deles".into();
+                        self.status =
+                            "sem clipe na V1 pra aplicar a transição".into();
                     }
                 }
             }
@@ -7230,6 +7310,9 @@ impl App {
             } else {
                 "selecionar".into()
             };
+        }
+        if esc_key && self.armed_transition.take().is_some() {
+            self.status = "transição desarmada".into();
         }
         if (v_key || esc_key) && self.tool == 1 && !self.transform_mode {
             self.tool = 0;
