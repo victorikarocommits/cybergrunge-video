@@ -135,7 +135,8 @@ fn audio_chain(clip: &crate::model::Clip) -> Vec<String> {
         ));
         chain.push("asetpts=PTS-STARTPTS".to_string());
     }
-    chain.extend(speed_chain(clip.speed, clip.pitch_follow));
+    // curva de velocidade: áudio acompanha pela velocidade efetiva média do trecho
+    chain.extend(speed_chain(clip.effective_speed(), clip.pitch_follow));
     // ajuste de áudio: EQ 3 bandas, compressor, tirar ruído, normalizar
     if clip.eq[0].abs() > 0.1 {
         chain.push(format!("bass=g={:.1}", clip.eq[0]));

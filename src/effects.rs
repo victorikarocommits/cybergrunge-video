@@ -20,7 +20,7 @@ impl Frame {
     pub fn new(w: u32, h: u32) -> Self {
         Self { w, h, data: vec![0; (w * h * 4) as usize] }
     }
-    fn px(&self, x: i32, y: i32) -> [u8; 4] {
+    pub fn px(&self, x: i32, y: i32) -> [u8; 4] {
         let x = x.clamp(0, self.w as i32 - 1) as u32;
         let y = y.clamp(0, self.h as i32 - 1) as u32;
         let i = ((y * self.w + x) * 4) as usize;
@@ -1225,6 +1225,9 @@ fn apply_crop(frame: &mut Frame, crop: [f32; 4]) {
     let _ = src;
 }
 
+pub fn hue_of_rgb(r: u8, g: u8, b: u8) -> f32 {
+    rgb_to_hsl(r as f32, g as f32, b as f32).0
+}
 fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
     let max = r.max(g).max(b);
@@ -3411,6 +3414,31 @@ mod tests {
         }
         blend_frames(&mut base, &over, BlendMode::Normal, 1.0, 0);
         assert_eq!(&base.data[0..3], &[10, 20, 30]);
+    }
+
+    #[test]
+    fn chroma_key_removes_green_over_base() {
+        // overlay: metade verde chroma, metade vermelho
+        let mut over = Frame::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                let i = ((y * 16 + x) * 4) as usize;
+                over.data[i..i + 4].copy_from_slice(if x < 8 { &[0, 200, 0, 255] } else { &[220, 30, 30, 255] });
+            }
+        }
+        let mut clip = crate::model::Clip::new(1, std::path::PathBuf::from("x.mp4"), crate::model::MediaKind::Video, 5.0, 16, 16, false);
+        clip.add_effect(EffectKind::ChromaKey);
+        let mut st = FxState::default();
+        process_clip_frame(&mut over, &clip, 0.0, 0.0, &mut st);
+        assert_eq!(over.data[3], 0, "verde vira transparente");
+        let red = ((8 * 16 + 12) * 4) as usize;
+        assert_eq!(over.data[red + 3], 255, "vermelho fica");
+        // composto sobre base azul: onde era verde aparece azul
+        let mut base = Frame::new(16, 16);
+        for px in base.data.chunks_exact_mut(4) { px.copy_from_slice(&[0, 0, 220, 255]); }
+        blend_frames(&mut base, &over, BlendMode::Normal, 1.0, 0);
+        assert_eq!(&base.data[0..3], &[0, 0, 220]);
+        assert_eq!(&base.data[red..red + 3], &[220, 30, 30]);
     }
 
     #[test]

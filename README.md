@@ -4,12 +4,12 @@ Editor de vídeo simplificado estilo CapCut/Clipchamp, em Rust (egui),
 com a pilha de efeitos do cybergrunge inteira — e os que só existem
 em vídeo. FFmpeg por baixo pra ler e exportar qualquer formato.
 
-**Versão atual: Interlude: 0.38.56** — novidades em
+**Versão atual: Keylight: 0.39** — novidades em
 [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## Rodar
 
-Windows: roda o `CybergrungeVideo-Setup-v0.38.56.exe` (instala na
+Windows: roda o `CybergrungeVideo-Setup-v0.39.exe` (instala na
 pasta do usuário, sem pedir admin, com atalhos e desinstalador).
 Sem janela de terminal — é só o app. Se faltar o FFmpeg, o app
 mostra um botão **Baixar FFmpeg agora** (baixa uma vez pra pasta do

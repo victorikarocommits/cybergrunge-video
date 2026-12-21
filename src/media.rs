@@ -6,7 +6,9 @@ use crate::model::{AudioVisual, Clip, FitMode, MediaKind, IMAGE_EXTS};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub fn hide_console(cmd: &mut Command) {
@@ -1064,11 +1066,77 @@ pub fn spawn_track(
     clip: Clip,
     point_uv: (f32, f32),
     tx: Sender<TrackMsg>,
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
 ) {
     std::thread::spawn(move || {
-        let result = track_point(&clip, point_uv);
+        let result = track_point(&clip, point_uv, &cancel, &progress);
         let _ = tx.send(TrackMsg::Done(result));
     });
+}
+
+/// Gravador de microfone via FFmpeg (dshow no Windows,
+/// pulse/alsa no Linux). Parar manda "q" pro stdin do FFmpeg,
+/// que fecha o arquivo limpo.
+pub struct MicRecorder {
+    child: Child,
+    pub path: PathBuf,
+    pub started: Instant,
+}
+impl MicRecorder {
+    pub fn start(path: PathBuf) -> Result<Self, String> {
+        if !tool_available("ffmpeg") {
+            return Err("sem FFmpeg não dá pra gravar do microfone".into());
+        }
+        let inputs: Vec<Vec<String>> = if cfg!(windows) {
+            vec![vec!["-f".into(), "dshow".into(), "-i".into(), "audio=default".into()]]
+        } else {
+            vec![
+                vec!["-f".into(), "pulse".into(), "-i".into(), "default".into()],
+                vec!["-f".into(), "alsa".into(), "-i".into(), "default".into()],
+            ]
+        };
+        let mut last_err = String::new();
+        for input in inputs {
+            let mut cmd = Command::new(tool_path("ffmpeg"));
+            cmd.args(["-y", "-v", "error"]).args(&input)
+                .args(["-ac", "1", "-ar", "44100", "-c:a", "pcm_s16le"])
+                .arg(&path)
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+            hide_console(&mut cmd);
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    std::thread::sleep(Duration::from_millis(350));
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            let mut err = String::new();
+                            if let Some(mut e) = child.stderr.take() { let _ = e.read_to_string(&mut err); }
+                            last_err = err.lines().last().unwrap_or("microfone indisponível").to_string();
+                        }
+                        _ => return Ok(Self { child, path, started: Instant::now() }),
+                    }
+                }
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        Err(format!("não consegui abrir o microfone: {last_err}"))
+    }
+    pub fn stop(mut self) -> Result<PathBuf, String> {
+        if let Some(mut stdin) = self.child.stdin.take() {
+            let _ = stdin.write_all(b"q");
+        }
+        for _ in 0..50 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if self.path.is_file() && std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0) > 1024 {
+            Ok(self.path)
+        } else {
+            Err("gravação vazia — microfone não captou nada".into())
+        }
+    }
 }
 
 fn gray(frame: &Frame) -> Vec<f32> {
@@ -1079,7 +1147,7 @@ fn gray(frame: &Frame) -> Vec<f32> {
         .collect()
 }
 
-fn track_point(clip: &Clip, point_uv: (f32, f32)) -> Result<Vec<crate::model::Keyframe>, String> {
+fn track_point(clip: &Clip, point_uv: (f32, f32), cancel: &AtomicBool, progress: &AtomicU64) -> Result<Vec<crate::model::Keyframe>, String> {
     let (w, h) = (320u32, 180u32);
     let dur = clip.duration();
     let steps = ((dur * 4.0) as usize).clamp(4, 120);
@@ -1087,19 +1155,23 @@ fn track_point(clip: &Clip, point_uv: (f32, f32)) -> Result<Vec<crate::model::Ke
     let g0 = gray(&first);
     let (mut px, mut py) = (point_uv.0 * w as f32, point_uv.1 * h as f32);
     let (start_x, start_y) = (px, py);
-    let patch = 14i32;
+    let patch = 16i32;
     let mut keyframes = Vec::new();
     let mut prev = g0;
     for i in 0..=steps {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("rastreio cancelado".into());
+        }
+        progress.store((i * 100 / steps.max(1)) as u64, Ordering::Relaxed);
         let t = dur * i as f64 / steps as f64;
         if i > 0 {
-            let frame = extract_frame(clip, t, w, h).ok_or("não consegui ler frame do rastreio")?;
+            let frame = extract_frame(clip, t.min(dur - 0.05).max(0.0), w, h).ok_or("não consegui ler frame do rastreio")?;
             let g = gray(&frame);
             // procura o patch do frame anterior numa janela ao redor
             let (cx, cy) = (px as i32, py as i32);
             let mut best = (f32::INFINITY, cx, cy);
-            for dy in -24..=24i32 {
-                for dx in -24..=24i32 {
+            for dy in -32..=32i32 {
+                for dx in -32..=32i32 {
                     let (nx, ny) = (cx + dx, cy + dy);
                     if nx - patch < 0 || ny - patch < 0 || nx + patch >= w as i32 || ny + patch >= h as i32 {
                         continue;
@@ -1553,5 +1625,35 @@ mod tests {
         let junto = speed_chain(0.5, true);
         assert!(junto.iter().any(|f| f == "asetrate=24000"), "{junto:?}");
         assert!(speed_chain(1.0, true).is_empty());
+    }
+
+    #[test]
+    fn tracking_segue_objeto_se_movendo() {
+        if !tool_available("ffmpeg") {
+            return;
+        }
+        let dir = std::env::temp_dir().join("cgv-track-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("move.mp4");
+        let ok = Command::new(tool_path("ffmpeg"))
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=320x180:d=3:r=30",
+                   "-f", "lavfi", "-i", "color=c=white:s=40x40:d=3:r=30",
+                   "-filter_complex", "overlay=x='20+40*t':y=70", "-c:v", "libx264"])
+            .arg(&path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        let clip = Clip::new(1, path, MediaKind::Video, 3.0, 320, 180, false);
+        // objeto começa em x=20..60 (centro 40/320=0.125), y=70..110
+        let cancel = AtomicBool::new(false);
+        let progress = AtomicU64::new(0);
+        let kfs = track_point(&clip, (0.125, 0.5), &cancel, &progress).unwrap();
+        let last = kfs.last().unwrap();
+        // andou ~120px pra direita = +0.375 em x normalizado
+        assert!(last.x > 0.2, "x final {} (esperado seguir pra direita)", last.x);
+        assert_eq!(progress.load(Ordering::Relaxed), 100);
     }
 }

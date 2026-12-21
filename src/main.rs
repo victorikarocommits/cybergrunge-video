@@ -35,15 +35,40 @@ use std::time::{Duration, Instant};
 static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xA855F7);
 /// Cada atualização tem número e nome (estilo Hydra Launcher):
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
-const RELEASE_NAME: &str = "Interlude";
+const RELEASE_NAME: &str = "Keylight";
 /// Notas da versão por categoria, estilo Counter-Strike:
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "EXPORTAÇÃO",
+        "TIMELINE",
         &[
-            "Adicionada qualidade 2007 (super péssima): vídeo degradado estilo 2005/2007, áudio em qualidade cheia",
+            "Adicionadas ferramentas estilo FL Studio em cima da timeline",
+            "Adicionada ferramenta Chop, que fatia o clipe nas batidas",
+            "Adicionado arrastar efeito da lista direto pro clipe",
         ],
+    ),
+    (
+        "GRAVAÇÃO",
+        &["Adicionado microfone gravando direto na timeline"],
+    ),
+    (
+        "EFEITOS",
+        &[
+            "Chroma Key funcional com conta-gotas na prévia",
+            "Adicionado tracking de objeto que cola texto e overlay",
+            "Adicionada velocidade desenhada com curva de automação",
+            "Adicionado comparar antes e depois segurando B",
+        ],
+    ),
+    (
+        "GERAL",
+        &[
+            "Adicionada opção de abrir no autosave recuperado automaticamente",
+        ],
+    ),
+    (
+        "TEMAS",
+        &["Adicionados 5 temas Keylight"],
     ),
 ];
 
@@ -85,6 +110,11 @@ struct Prefs {
     /// 3 = 2007 (super péssima). Ausente em prefs antigas = normal.
     #[serde(default = "default_export_quality")]
     export_quality: usize,
+    /// Abrir direto no autosave recuperado ao iniciar, sem a
+    /// janela Restaurar/Descartar. Ausente em prefs antigas =
+    /// desligado (pergunta, como sempre foi).
+    #[serde(default)]
+    autosave_auto_open: bool,
 }
 /// Espelho do `right_collapsed` do App, no mesmo padrão do tema e
 /// do destaque: é daqui que o `save_prefs` lê, então qualquer
@@ -93,6 +123,27 @@ static RIGHT_COLLAPSED: AtomicBool = AtomicBool::new(false);
 /// Espelho do `export_sound` das prefs, mesmo padrão acima.
 static EXPORT_SOUND: AtomicBool = AtomicBool::new(true);
 fn default_export_sound() -> bool { true }
+/// Espelho do `autosave_auto_open` das prefs, mesmo padrão acima.
+static AUTOSAVE_AUTO_OPEN: AtomicBool = AtomicBool::new(false);
+/// O que fazer ao abrir com um autosave recuperado na mão.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutosaveOpen {
+    /// Sem autosave (ou projeto já tem clipes): não faz nada.
+    Nothing,
+    /// Toggle desligado: janela Restaurar/Descartar, como hoje.
+    Ask,
+    /// Toggle ligado: abre direto no autosave, sem perguntar.
+    OpenDirect,
+}
+fn autosave_open_decision(auto_open: bool, has_offer: bool) -> AutosaveOpen {
+    if !has_offer {
+        AutosaveOpen::Nothing
+    } else if auto_open {
+        AutosaveOpen::OpenDirect
+    } else {
+        AutosaveOpen::Ask
+    }
+}
 /// Espelho da qualidade de exportação das prefs, mesmo padrão.
 /// 3 = 2007 (super péssima): vídeo degradado, áudio cheio.
 static EXPORT_QUALITY: AtomicUsize = AtomicUsize::new(1);
@@ -154,6 +205,7 @@ impl Default for Prefs {
             anim_sidebar: true,
             anim_tabs: true,
             export_quality: 1,
+            autosave_auto_open: false,
         }
     }
 }
@@ -190,6 +242,7 @@ fn load_prefs() -> f32 {
     ANIM_SIDEBAR.store(prefs.anim_sidebar, Ordering::Relaxed);
     ANIM_TABS.store(prefs.anim_tabs, Ordering::Relaxed);
     EXPORT_QUALITY.store(prefs.export_quality.min(3), Ordering::Relaxed);
+    AUTOSAVE_AUTO_OPEN.store(prefs.autosave_auto_open, Ordering::Relaxed);
     let zoom = clamp_ui_zoom(prefs.zoom);
     UI_ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
     // Atualização grande (linha nova, ex. Violetcut -> Interlude)
@@ -212,6 +265,7 @@ fn save_prefs(zoom: f32) {
         anim_sidebar: ANIM_SIDEBAR.load(Ordering::Relaxed),
         anim_tabs: ANIM_TABS.load(Ordering::Relaxed),
         export_quality: EXPORT_QUALITY.load(Ordering::Relaxed).min(3),
+        autosave_auto_open: AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed),
     };
     if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
         let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
@@ -249,7 +303,7 @@ fn on_accent_for(c: egui::Color32) -> egui::Color32 {
 // própria (nada de repetir a paleta roxa). Índices antigos não
 // mudam pra preferência
 // salva continuar valendo.
-const THEME_NAMES: [&str; 12] = [
+const THEME_NAMES: [&str; 17] = [
     "Roxo escuro",
     "Claro",
     "Preto puro",
@@ -262,16 +316,26 @@ const THEME_NAMES: [&str; 12] = [
     "Ghostframe",
     "Interlude",
     "Static Bloom",
+    "Keylight",
+    "Studio Blue",
+    "Backstage",
+    "Neon Set",
+    "Softbox",
 ];
 /// Accent que combina com cada tema (aplicado ao escolher o tema
 /// em Misc > Temas; depois dá pra trocar nas Configurações).
-const THEME_ACCENTS: [u32; 12] = [
+const THEME_ACCENTS: [u32; 17] = [
     0xA855F7, 0x7C3AED, 0xA855F7, 0x22C55E, 0x0284C7, 0xC084FC, 0x9333EA,
     0xEA580C, // Afterimage: laranja queimado
     0x0F766E, // Dissolve: teal/água
     0x5B7A99, // Ghostframe: cinza-azulado fantasma
     0xC9A227, // Interlude: dourado sobre vinho
     0x84CC16, // Static Bloom: verde-ácido
+    0x15803D, // Keylight: verde chroma
+    0x2563EB, // Studio Blue: azul de estúdio
+    0xB45309, // Backstage: âmbar bastidor
+    0xBE185D, // Neon Set: rosa neon
+    0x0F766E, // Softbox: teal suave sobre claro
 ];
 static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 fn theme() -> u8 { THEME.load(Ordering::Relaxed) }
@@ -339,7 +403,7 @@ fn fit_window_size(screen: egui::Vec2, desired: egui::Vec2) -> egui::Vec2 {
     egui::vec2(desired.x.min(avail.x), desired.y.min(avail.y))
 }
 /// Temas de fundo claro (base Visuals::light): claro e roxo claro.
-fn theme_is_light() -> bool { matches!(theme(), 1 | 6 | 9) }
+fn theme_is_light() -> bool { matches!(theme(), 1 | 6 | 9 | 16) }
 fn rgb(v: u32) -> egui::Color32 {
     egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
@@ -367,6 +431,16 @@ fn palette_for(theme_idx: u8) -> [u32; 8] {
         10 => [0x1C0510, 0x2E0A1B, 0x421228, 0x631D3D, 0xFFF1E6, 0xD9A7B8, 0xE8B84B, 0xF5D78E],
         // Static Bloom: verde-ácido sobre oliva escuro
         11 => [0x111604, 0x1C2408, 0x2A360E, 0x42541A, 0xF4FFD6, 0xB5CC7A, 0xB6F09C, 0xE2FFB0],
+        // Keylight: verde chroma sobre preto de estúdio
+        12 => [0x02120A, 0x062117, 0x0B3323, 0x14532D, 0xE6FFF2, 0x8FD8B0, 0x00E676, 0xB9F6CA],
+        // Studio Blue: azul profundo de set
+        13 => [0x040B1E, 0x0A1A3A, 0x12295C, 0x1E40AF, 0xEAF2FF, 0x93B4E8, 0x60A5FA, 0xBFDBFE],
+        // Backstage: marrom/âmbar de bastidor
+        14 => [0x171006, 0x2A1D0D, 0x3E2C14, 0x5C421E, 0xFFF3E0, 0xD9B98A, 0xF59E0B, 0xFDE68A],
+        // Neon Set: rosa/magenta neon sobre roxo-preto
+        15 => [0x14031F, 0x24073A, 0x370C57, 0x581C87, 0xFFF0F9, 0xE8A9D0, 0xF472B6, 0xFBCFE8],
+        // Softbox: claro difuso, texto escuro
+        16 => [0xEEF2F0, 0xFFFFFF, 0xDDE8E4, 0xB9CCC5, 0x12211D, 0x4A625A, 0x0F766E, 0x134E4A],
         _ => [0x09090D, 0x15141B, 0x24212D, 0x2E2A38, 0xF2F0F5, 0xA7A1B2, 0xC084FC, 0xE9D5FF],
     }
 }
@@ -547,6 +621,12 @@ enum DragKind {
     TrackResize(usize, f32, f32),
     // lâmina (S) arrastando: já cortou algum clipe neste arrasto?
     Blade(bool),
+    // slip: desliza conteúdo (in/out juntos), clipe parado
+    Slip(usize, f32, f64, f64),
+    // desenhar: pintando cópias do selecionado
+    Paint,
+    // chop: fatiando nas batidas
+    Chop,
 }
 
 /// Nome da trilha pelo número guardado no clipe.
@@ -589,6 +669,19 @@ fn snap_blade_time(
     t: f64,
     zoom: f32,
 ) -> (f64, bool) {
+    snap_blade_time_on(project, playhead, beat_markers, t, zoom, true)
+}
+fn snap_blade_time_on(
+    project: &Project,
+    playhead: f64,
+    beat_markers: &[f64],
+    t: f64,
+    zoom: f32,
+    snap_on: bool,
+) -> (f64, bool) {
+    if !snap_on {
+        return (t, false);
+    }
     let tol = 9.0 / zoom.max(1.0) as f64;
     let mut best: Option<(f64, f64)> = None; // (distância, alvo)
     let mut consider = |target: f64| {
@@ -735,7 +828,7 @@ struct App {
     cover_progress: (u64, u64),
     effect_search: String,
     loop_playback: bool,
-    tool: u8, // 0 selecionar 1 cortar 2 crop 3 texto 4 mover 5 congelar
+    tool: u8, // 0 selecionar 1 cortar 2 crop 3 texto 4 mover 5 congelar 6 mute 7 slip 8 desenhar 9 apagar 10 zoom 11 chop
     track_rx: Option<Receiver<media::TrackMsg>>,
     freeze_secs: f64,
     overlay_cache: std::collections::HashMap<u64, (i64, Frame)>,
@@ -822,6 +915,21 @@ struct App {
     left_switch_at: Option<Instant>,
     right_prev_tab: u8,
     right_switch_at: Option<Instant>,
+    /// Ímã (snap) da timeline ligado/desligado (toolbar FL).
+    snap_on: bool,
+    /// Gravador de microfone ativo + playhead de onde gravou.
+    mic_rec: Option<media::MicRecorder>,
+    mic_at: f64,
+    /// Modo marcar objeto pro tracking: próximo clique na prévia
+    /// define o ponto do objeto no clipe selecionado.
+    track_pick: bool,
+    track_cancel: Arc<AtomicBool>,
+    track_progress: Arc<std::sync::atomic::AtomicU64>,
+    track_clip: Option<usize>,
+    /// Conta-gotas do chroma key: próximo clique na prévia pega a cor.
+    chroma_pick: bool,
+    /// Última cópia pintada (tempo, trilha) p/ não duplicar no arrasto.
+    last_paint: Option<(f64, u8)>,
 }
 
 /// Foto das configurações ao abrir a janela (Cancelar reverte).
@@ -841,6 +949,7 @@ struct SettingsBackup {
     anim_click: bool,
     anim_sidebar: bool,
     anim_tabs: bool,
+    autosave_auto_open: bool,
 }
 
 impl App {
@@ -854,7 +963,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = update_tx.send(update::check_update());
         });
-        Self {
+        let mut app = Self {
             project: Project::default(),
             selected: None,
             playhead: 0.0,
@@ -1010,7 +1119,36 @@ impl App {
             left_switch_at: None,
             right_prev_tab: 0,
             right_switch_at: None,
+            snap_on: true,
+            mic_rec: None,
+            mic_at: 0.0,
+            track_pick: false,
+            track_cancel: Arc::new(AtomicBool::new(false)),
+            track_progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            track_clip: None,
+            chroma_pick: false,
+            last_paint: None,
+        };
+        // Toggle ligado nas Configurações: abre direto no autosave
+        // recuperado, sem a janela Restaurar/Descartar. Não apaga o
+        // .cgv-autosave.json — o fluxo normal de autosave segue daí.
+        // Com arquivo passado na abertura, quem manda é o arquivo
+        // (igual à janela de hoje, que só aparece com projeto vazio).
+        if app.initial_files.is_empty()
+            && autosave_open_decision(
+                AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed),
+                app.autosave_offer.is_some(),
+            ) == AutosaveOpen::OpenDirect
+        {
+            if let Some(project) = app.autosave_offer.take() {
+                let n = project.clips.len();
+                app.restore_project(
+                    project,
+                    &format!("abriu no autosave recuperado ({n} clipe(s))"),
+                );
+            }
         }
+        app
     }
 
     /// Ctrl+T: transformação livre da mídia do clipe selecionado
@@ -2269,6 +2407,12 @@ impl App {
         let Some(mut clip) = self.project.clips.iter().find(|c| c.id == *clip_id).cloned() else {
             return;
         };
+        // segurar B: antes/depois — frame sem efeitos
+        let compare_b = ctx.input(|i| i.key_down(egui::Key::B) && !i.modifiers.ctrl);
+        if compare_b {
+            clip.effects.clear();
+            ctx.request_repaint();
+        }
         // hover de mesclagem de efeito: troca só no clone da prévia
         if let Some((ci, ei, mode)) = self.fx_blend_preview {
             if self.project.clips.get(ci).map(|c| c.id) == Some(clip.id) {
@@ -2339,6 +2483,7 @@ impl App {
             format!("{:?}", self.fx_blend_preview).hash(&mut hasher);
             format!("{:?}", self.text_preset_preview).hash(&mut hasher);
             self.text_transparent_next.hash(&mut hasher);
+            compare_b.hash(&mut hasher);
             format!("{:x}", hasher.finish())
         };
         if sig == self.last_sig {
@@ -2413,6 +2558,9 @@ impl App {
             };
             if let Some(mut over) = over {
                 let mut oclip = oclip;
+            if compare_b {
+                oclip.effects.clear();
+            }
                 if let Some((ci, ei, mode)) = self.fx_blend_preview {
                     if ci == idx {
                         if let Some(e) = oclip.effects.get_mut(ei) {
@@ -3814,12 +3962,18 @@ impl App {
                     section(ui, "FERRAMENTAS");
                     ui.add_space(4.0);
                     for (i, (name, desc)) in [
-                        ("Selecionar", "clica nos clipes e painéis"),
+                        ("Selecionar", "mover clipes na timeline (V)"),
                         ("Cortar", "lâmina: clica no clipe pra cortar (S)"),
                         ("Crop", "recorte livre no inspector"),
                         ("Texto", "legenda do clipe no inspector"),
                         ("Mover / Transformar", "Ctrl+T: escala e posição"),
                         ("Congelar frame", "frame parado vira clipe"),
+                        ("Mute", "clica num clipe pra mutar/desmutar (M)"),
+                        ("Slip", "arrasta: desliza o conteúdo dentro do clipe"),
+                        ("Desenhar", "pinta cópias do selecionado (P)"),
+                        ("Apagar", "clica num clipe pra apagar"),
+                        ("Zoom", "clica aproxima, Alt+clique afasta (Z)"),
+                        ("Chop", "fatia o clipe nas batidas detectadas"),
                     ]
                     .iter()
                     .enumerate()
@@ -3835,11 +3989,7 @@ impl App {
                         if ui.add(btn).clicked() {
                             self.tool = i as u8;
                             match i {
-                                1 => {
-                                    self.status =
-                                        "lâmina ativa — clica no clipe pra cortar (Esc volta)"
-                                            .into()
-                                }
+                                1 | 6 | 7 | 8 | 9 | 10 | 11 => self.set_tool(i as u8),
                                 2 => self.open_right_tab(ctx, 0),
                                 3 => self.left_mode = 5,
                                 4 => self.enter_transform(),
@@ -3852,6 +4002,16 @@ impl App {
                     ui.separator();
                     ui.label("Duração do frame congelado");
                     ui.add(egui::Slider::new(&mut self.freeze_secs, 0.5..=10.0).suffix("s"));
+                    ui.separator();
+                    ui.checkbox(&mut self.snap_on, "Ímã (snap) na timeline");
+                    let mic_label = if self.mic_rec.is_some() { "● Parar gravação" } else { "Gravar do microfone" };
+                    if ui.button(mic_label).clicked() {
+                        self.toggle_mic();
+                    }
+                    if let Some(rec) = &self.mic_rec {
+                        ui.label(format!("gravando há {:.0}s", rec.started.elapsed().as_secs_f64()));
+                        ui.ctx().request_repaint();
+                    }
                     return;
                 }
                 if self.left_mode == 0 {
@@ -4549,17 +4709,25 @@ impl App {
                             }
                         });
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Rastrear movimento (centro)").clicked() {
-                                let clip = self.project.clips[sel].clone();
-                                let (tx, rx) = std::sync::mpsc::channel();
-                                media::spawn_track(clip, (0.5, 0.5), tx);
-                                self.track_rx = Some(rx);
-                                self.status = "rastreando movimento do centro do clipe...".into();
+                            if ui.button("Rastrear objeto (marcar na prévia)").clicked() {
+                                self.track_pick = true;
+                                self.track_clip = Some(sel);
+                                let start = self.project.clip_start(sel);
+                                self.seek(start);
+                                self.status = "clica no objeto na prévia pra rastrear ele".into();
+                            }
+                            if ui.button("Rastrear centro").clicked() {
+                                self.start_tracking(sel, (0.5, 0.5));
                             }
                             if self.track_rx.is_some() {
-                                ui.label("rastreando...");
+                                ui.label(format!("rastreando {}%...", self.track_progress.load(Ordering::Relaxed)));
+                                if ui.button("Cancelar rastreio").clicked() {
+                                    self.track_cancel.store(true, Ordering::Relaxed);
+                                }
+                                ui.ctx().request_repaint();
                             }
                         });
+                        ui.label(egui::RichText::new("depois de rastrear, o texto/overlay deste clipe cola no objeto via keyframes").small().color(muted()));
                         ui.separator();
                         // ---------- CROP livre
                         ui.label(egui::RichText::new("CROP — recorte livre").strong().color(muted()));
@@ -4640,6 +4808,15 @@ impl App {
                                 .small()
                                 .color(muted()),
                             );
+                            ui.label(egui::RichText::new("VELOCIDADE DESENHADA (ramp)").small().strong().color(muted()));
+                            ui.label(egui::RichText::new("clica pra adicionar nó, arrasta pra mover, botão direito apaga · Y = multiplicador sobre a velocidade").small().color(muted()));
+                            if brat_automation_editor(ui, &mut clip.speed_curve) {
+                                restart = true;
+                            }
+                            if !clip.speed_curve.is_empty() && ui.button("Limpar curva de velocidade").clicked() {
+                                clip.speed_curve.clear();
+                                restart = true;
+                            }
                             if clip.has_audio {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label("Pitch:");
@@ -5132,6 +5309,10 @@ impl App {
                                         color_wheel(ui, &mut clip.effects[i].params);
                                         if clip.effects[i].kind == EffectKind::ChromaKey {
                                             ui.label(egui::RichText::new("clica na cor que some (verde da tela, azul...)").small().color(muted()));
+                                            if ui.button("Conta-gotas: pegar cor na prévia").clicked() {
+                                                self.chroma_pick = true;
+                                                self.status = "clica na cor que some, direto na prévia".into();
+                                            }
                                         }
                                     }
                                     // ajustes próprios do efeito
@@ -5216,7 +5397,7 @@ impl App {
                             .hint_text("buscar efeito (ex.: aberração, cor, vhs)…")
                             .desired_width(f32::INFINITY),
                     );
-                    ui.label("clica pra colocar no fim da pilha (pode repetir)");
+                    ui.label("clica pra colocar no fim da pilha (pode repetir) · ou arrasta pro clipe na timeline");
                     let query = self.effect_search.trim().to_lowercase();
                     for category in ["Distorção", "Só vídeo", "Cor e ajustes", "Textura grunge"] {
                         let kinds: Vec<EffectKind> = EffectKind::all()
@@ -5247,7 +5428,9 @@ impl App {
                                     )
                                     .fill(if active { accent() } else { panel2() })
                                     .min_size(egui::vec2(ui.available_width(), 26.0));
-                                    if ui.add(btn).clicked() {
+                                    let resp = ui.add(btn);
+                                    resp.dnd_set_drag_payload(kind);
+                                    if resp.clicked() {
                                         self.project.clips[sel].add_effect(kind);
                                         self.status = format!(
                                             "{} colocado na pilha ({} no total)",
@@ -5280,7 +5463,7 @@ impl App {
                 size.y = size.x / aspect;
             }
             ui.vertical_centered(|ui| {
-                let sense = if self.transform_mode {
+                let sense = if self.transform_mode || self.track_pick || self.chroma_pick {
                     egui::Sense::click_and_drag()
                 } else {
                     egui::Sense::hover()
@@ -5302,6 +5485,31 @@ impl App {
                     egui::Stroke::new(1.0_f32, border()),
                     egui::StrokeKind::Inside,
                 );
+                if (self.track_pick || self.chroma_pick) && resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                        let v = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                        if self.track_pick {
+                            self.track_pick = false;
+                            if let Some(sel) = self.track_clip.or(self.selected).filter(|&i| i < self.project.clips.len()) {
+                                self.start_tracking(sel, (u, v));
+                            }
+                        } else {
+                            self.chroma_pick = false;
+                            self.pick_chroma_color(u, v);
+                        }
+                    }
+                }
+                if self.track_pick || self.chroma_pick {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                    painter.text(
+                        rect.center_top() + egui::vec2(0.0, 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        if self.track_pick { "clica no objeto pra rastrear" } else { "clica na cor que some (chroma key)" },
+                        egui::FontId::proportional(15.0),
+                        egui::Color32::WHITE,
+                    );
+                }
                 if self.transform_mode {
                     if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
                         let (scale, tx, ty) = {
@@ -5459,6 +5667,179 @@ impl App {
             });
         });
     }
+
+    /// Botão de ferramenta estilo FL (toolbar da timeline e
+    /// seção Ferramentas usam o mesmo).
+    fn tool_button(&mut self, ui: &mut egui::Ui, tool: u8, label: &str, hover: &str) {
+        let active = self.tool == tool;
+        let btn = egui::Button::new(
+            egui::RichText::new(label).strong().color(if active { on_accent() } else { text() }),
+        )
+        .fill(if active { accent() } else { panel2() });
+        if ui.add(btn).on_hover_text(hover).clicked() {
+            self.set_tool(tool);
+        }
+    }
+
+    fn set_tool(&mut self, tool: u8) {
+        self.tool = if self.tool == tool && tool != 0 { 0 } else { tool };
+        self.status = match self.tool {
+            1 => "lâmina ativa — clica no clipe pra cortar (Esc volta)".into(),
+            6 => "mute: clica num clipe pra mutar/desmutar".into(),
+            7 => "slip: arrasta o clipe pra deslizar o conteúdo dentro dele".into(),
+            8 => "desenhar: clica/arrasta na timeline pra pintar cópias do clipe selecionado".into(),
+            9 => "apagar: clica num clipe pra apagar (Ctrl+Z desfaz)".into(),
+            10 => "zoom: clica pra aproximar, Alt+clique afasta".into(),
+            11 => "chop: clica/arrasta sobre um clipe pra fatiar nas batidas detectadas".into(),
+            _ => "selecionar".into(),
+        };
+    }
+
+    /// Conta-gotas: pega a cor do frame cru no ponto clicado e
+    /// joga o matiz dela no Chroma Key do clipe selecionado.
+    fn pick_chroma_color(&mut self, u: f32, v: f32) {
+        let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else { return };
+        let clip_id = self.project.clips[sel].id;
+        let frame = self
+            .overlay_cache
+            .get(&clip_id)
+            .map(|(_, f)| f.clone())
+            .or_else(|| self.raw_frame.as_ref().map(|(_, _, _, f)| f.clone()));
+        let Some(frame) = frame else {
+            self.status = "sem frame na prévia pra pegar a cor".into();
+            return;
+        };
+        let x = ((u * frame.w as f32) as u32).min(frame.w - 1);
+        let y = ((v * frame.h as f32) as u32).min(frame.h - 1);
+        let px = frame.px(x as i32, y as i32);
+        let hue = effects::hue_of_rgb(px[0], px[1], px[2]);
+        let clip = &mut self.project.clips[sel];
+        if !clip.has_effect(EffectKind::ChromaKey) {
+            clip.add_effect(EffectKind::ChromaKey);
+        }
+        for e in &mut clip.effects {
+            if e.kind == EffectKind::ChromaKey {
+                e.params[0] = hue * 100.0;
+                e.enabled = true;
+                e.intensity = 100.0;
+            }
+        }
+        self.last_sig.clear();
+        self.status = format!("cor-chave pega da prévia (matiz {:.0}°) — ajusta tolerância/suavidade no efeito", hue * 360.0);
+    }
+
+    fn start_tracking(&mut self, sel: usize, point_uv: (f32, f32)) {
+        let clip = self.project.clips[sel].clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.track_cancel.store(false, Ordering::Relaxed);
+        self.track_progress.store(0, Ordering::Relaxed);
+        self.track_clip = Some(sel);
+        media::spawn_track(clip, point_uv, tx, self.track_cancel.clone(), self.track_progress.clone());
+        self.track_rx = Some(rx);
+        self.status = "rastreando o objeto...".into();
+    }
+
+    /// Microfone: começa/para a gravação direto na timeline.
+    fn toggle_mic(&mut self) {
+        if let Some(rec) = self.mic_rec.take() {
+            let at = self.mic_at;
+            match rec.stop() {
+                Ok(path) => {
+                    // A2 livre no trecho, senão A3
+                    let track = if self.project.free_overlay_track(at, 1.0).is_some() { 3 } else { 4 };
+                    self.add_files_at(vec![path], Some((at, track)));
+                    self.status = "gravação do microfone na timeline".into();
+                }
+                Err(e) => self.status = e,
+            }
+            return;
+        }
+        let dir = exe_dir().unwrap_or_else(std::env::temp_dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("gravacao-mic-{stamp}.wav"));
+        match media::MicRecorder::start(path) {
+            Ok(rec) => {
+                self.mic_at = self.playhead;
+                self.mic_rec = Some(rec);
+                self.status = "gravando do microfone — clica no mic de novo pra parar".into();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    /// Desenhar (paint FL): pinta uma cópia do clipe selecionado
+    /// no tempo/trilha clicados, sem empilhar no mesmo lugar.
+    fn paint_at(&mut self, t: f64, track: u8) {
+        let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+            self.status = "seleciona um clipe pra pintar cópias dele".into();
+            return;
+        };
+        let t = t.max(0.0);
+        if let Some((lt, ltr)) = self.last_paint {
+            if ltr == track && (lt - t).abs() < self.project.clips[sel].duration() * 0.9 {
+                return;
+            }
+        }
+        self.snapshot();
+        let mut clip = self.project.clips[sel].clone();
+        clip.id = self.next_id;
+        self.next_id += 1;
+        clip.group = 0;
+        clip.link_id = 0;
+        if track == 0 {
+            // V1: entra no fim da base (sequência)
+            self.project.clips.push(clip);
+        } else {
+            clip.track = track;
+            clip.start_time = t;
+            self.project.clips.push(clip);
+        }
+        let idx = self.project.clips.len() - 1;
+        let c = self.project.clips[idx].clone();
+        self.spawn_thumb(&c);
+        self.last_paint = Some((t, track));
+        self.status = format!("cópia pintada na {}", track_name(track));
+    }
+
+    /// Chop FL: fatia o clipe `idx` em todas as batidas
+    /// detectadas dentro dele.
+    fn chop_clip(&mut self, idx: usize) -> bool {
+        if self.beat_markers.is_empty() {
+            self.status = "sem batidas detectadas — detecta na aba Áudio primeiro".into();
+            return false;
+        }
+        let start = self.project.clip_start(idx);
+        let end = start + self.project.clips[idx].duration();
+        let mut beats: Vec<f64> = self
+            .beat_markers
+            .iter()
+            .copied()
+            .filter(|b| *b > start + 0.05 && *b < end - 0.05)
+            .collect();
+        if beats.is_empty() {
+            self.status = "nenhuma batida dentro desse clipe".into();
+            return false;
+        }
+        beats.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        self.snapshot();
+        let mut cut = 0;
+        for b in beats {
+            if self.blade_cut(idx, b) {
+                cut += 1;
+            }
+        }
+        if cut == 0 {
+            self.undo.pop();
+            false
+        } else {
+            self.status = format!("chop: clipe fatiado em {cut} batida(s)");
+            true
+        }
+    }
+
 
     fn timeline(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("timeline")
@@ -5969,17 +6350,30 @@ impl App {
                 egui::pos2(origin.x + pad, origin.y + lanes[3].1),
                 egui::vec2(content_w, lanes[3].2),
             );
+            if matches!(self.tool, 6 | 7 | 8 | 9 | 10 | 11) {
+                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                    if rect.contains(pos) {
+                        ui.ctx().set_cursor_icon(match self.tool {
+                            7 => egui::CursorIcon::ResizeHorizontal,
+                            8 => egui::CursorIcon::Crosshair,
+                            10 => egui::CursorIcon::ZoomIn,
+                            _ => egui::CursorIcon::PointingHand,
+                        });
+                    }
+                }
+            }
             if self.tool == 1 {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                     if rect.contains(pos) {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
                         // ímã: gruda em playhead/batidas/bordas/zero
-                        let (cut_t, snapped) = snap_blade_time(
+                        let (cut_t, snapped) = snap_blade_time_on(
                             &self.project,
                             self.playhead,
                             &self.beat_markers,
                             t_of(pos.x),
                             zoom,
+                            self.snap_on,
                         );
                         let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let hit = blade_hit(
@@ -6061,21 +6455,65 @@ impl App {
                 }
             }
 
+            // arrastando efeito da lista: destaca o clipe alvo
+            if response.dnd_hover_payload::<EffectKind>().is_some() {
+                if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+                    if let Some(i) = clip_rects.iter().position(|r| r.contains(pos)) {
+                        painter.rect_stroke(
+                            clip_rects[i],
+                            0.0,
+                            egui::Stroke::new(3.0_f32, accent_light()),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
             // interação
             let pointer = response.interact_pointer_pos();
             if response.drag_started() {
                 if let Some(pos) = pointer {
                     let ctrl = ui.input(|i| i.modifiers.ctrl);
-                    if self.tool == 1 && !ctrl {
+                    if matches!(self.tool, 7 | 8 | 11) && !ctrl {
+                        // slip / desenhar / chop (FL)
+                        match self.tool {
+                            7 => {
+                                let hit = clip_rects.iter().position(|r| r.contains(pos));
+                                match hit {
+                                    Some(i) => {
+                                        self.snapshot();
+                                        self.selected = Some(i);
+                                        let c = &self.project.clips[i];
+                                        self.drag = Some(DragKind::Slip(i, pos.x, c.in_sec, c.out_sec));
+                                    }
+                                    None => self.drag = Some(DragKind::Playhead),
+                                }
+                            }
+                            8 => {
+                                self.last_paint = None;
+                                let track = track_at_y(pos.y - origin.y);
+                                self.paint_at(t_of(pos.x), track);
+                                self.drag = Some(DragKind::Paint);
+                            }
+                            _ => {
+                                if let Some(i) = clip_rects.iter().position(|r| r.contains(pos)) {
+                                    self.chop_clip(i);
+                                } else if self.beat_markers.is_empty() {
+                                    self.status = "sem batidas detectadas — detecta na aba Áudio primeiro".into();
+                                }
+                                self.drag = Some(DragKind::Chop);
+                            }
+                        }
+                    } else if self.tool == 1 && !ctrl {
                         // lâmina: corta já e segue cortando no arrasto;
                         // um snapshot pro arrasto inteiro
                         self.snapshot();
-                        let (cut_t, _) = snap_blade_time(
+                        let (cut_t, _) = snap_blade_time_on(
                             &self.project,
                             self.playhead,
                             &self.beat_markers,
                             t_of(pos.x),
                             zoom,
+                            self.snap_on,
                         );
                         let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let cut = blade_hit(
@@ -6145,12 +6583,13 @@ impl App {
                             self.pending_seek = Some(self.playhead);
                         }
                         DragKind::Blade(cut_any) => {
-                            let (cut_t, _) = snap_blade_time(
+                            let (cut_t, _) = snap_blade_time_on(
                                 &self.project,
                                 self.playhead,
                                 &self.beat_markers,
                                 t_of(pos.x),
                                 zoom,
+                            self.snap_on,
                             );
                             let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                             let cut = blade_hit(
@@ -6166,6 +6605,21 @@ impl App {
                                 self.drag = Some(DragKind::Blade(true));
                             }
                         }
+                        DragKind::Slip(i, origin_x, orig_in, orig_out) => {
+                            let d = (pos.x - origin_x) / zoom;
+                            let clip = &mut self.project.clips[i];
+                            let len = orig_out - orig_in;
+                            let max_in = (clip.source_duration - len).max(0.0);
+                            let new_in = (orig_in - d as f64 * clip.speed).clamp(0.0, max_in);
+                            clip.in_sec = new_in;
+                            clip.out_sec = new_in + len;
+                            clip.loop_phase = 0.0;
+                        }
+                        DragKind::Paint => {
+                            let track = track_at_y(pos.y - origin.y);
+                            self.paint_at(t_of(pos.x), track);
+                        }
+                        DragKind::Chop => {}
                         DragKind::TrimL(i, origin_x, orig_in) => {
                             // posição absoluta desde o início do arrasto
                             // (consistente) + ímã: gruda no playhead e
@@ -6327,7 +6781,28 @@ impl App {
             }
             if response.clicked() {
                 if let Some(pos) = pointer {
-                    if let Some(kind) = self.armed_transition.take() {
+                    if matches!(self.tool, 6 | 9 | 10) {
+                        match self.tool {
+                            6 => {
+                                if let Some(i) = clip_rects.iter().position(|r| r.contains(pos)) {
+                                    self.selected = Some(i);
+                                    self.project.clips[i].muted = !self.project.clips[i].muted;
+                                    self.status = if self.project.clips[i].muted { "clipe mutado".into() } else { "clipe desmutado".into() };
+                                    if self.playing { self.start_audio(); }
+                                }
+                            }
+                            9 => {
+                                if let Some(i) = clip_rects.iter().position(|r| r.contains(pos)) {
+                                    self.selected = Some(i);
+                                    self.delete_selected();
+                                }
+                            }
+                            _ => {
+                                let alt = ui.input(|i| i.modifiers.alt);
+                                self.zoom = (self.zoom * if alt { 0.6 } else { 1.6 }).clamp(8.0, 240.0);
+                            }
+                        }
+                    } else if let Some(kind) = self.armed_transition.take() {
                         // transição armada: aplica no início ou na
                         // junção mais próxima do clique
                         match self.project.nearest_transition_target(t_of(pos.x)) {
@@ -6341,12 +6816,13 @@ impl App {
                         }
                     } else if self.tool == 1 {
                         self.snapshot();
-                        let (cut_t, _) = snap_blade_time(
+                        let (cut_t, _) = snap_blade_time_on(
                             &self.project,
                             self.playhead,
                             &self.beat_markers,
                             t_of(pos.x),
                             zoom,
+                            self.snap_on,
                         );
                         let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let cut = blade_hit(
@@ -6730,6 +7206,26 @@ impl App {
                     None => {
                         self.status =
                             "sem clipe na V1 pra aplicar a transição".into();
+                    }
+                }
+            }
+            // soltar efeito arrastado da lista: aplica naquele clipe
+            if let Some(kind) = response.dnd_release_payload::<EffectKind>() {
+                let kind = *kind;
+                let pos = ui.input(|i| i.pointer.latest_pos()).or(pointer);
+                match pos.and_then(|pos| clip_rects.iter().position(|r| r.contains(pos))) {
+                    Some(idx) => {
+                        self.snapshot();
+                        self.project.clips[idx].add_effect(kind);
+                        self.selected = Some(idx);
+                        self.status = format!(
+                            "{} aplicado no clipe {}",
+                            kind.name(),
+                            self.project.clips[idx].name
+                        );
+                    }
+                    None => {
+                        self.status = "solta o efeito em cima de um clipe da timeline".into();
                     }
                 }
             }
@@ -7205,6 +7701,7 @@ impl App {
                 anim_click: ANIM_CLICK.load(Ordering::Relaxed),
                 anim_sidebar: ANIM_SIDEBAR.load(Ordering::Relaxed),
                 anim_tabs: ANIM_TABS.load(Ordering::Relaxed),
+                autosave_auto_open: AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed),
             });
         }
         const CATS: [&str; 6] = [
@@ -7305,6 +7802,21 @@ impl App {
                                             self.show_release_notes = true;
                                         }
                                         ui.label(egui::RichText::new("Tema fica em Misc > Temas, na barra de cima.").small().color(muted()));
+                                        section(ui, "AUTOSAVE");
+                                        let mut auto_open =
+                                            AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed);
+                                        if ui
+                                            .checkbox(
+                                                &mut auto_open,
+                                                "Abrir no Autosave (Recuperado) automaticamente em caso de fechamento abrupto",
+                                            )
+                                            .changed()
+                                        {
+                                            AUTOSAVE_AUTO_OPEN
+                                                .store(auto_open, Ordering::Relaxed);
+                                            save_prefs(ui_zoom());
+                                        }
+                                        ui.label(egui::RichText::new("ligado: ao abrir com autosave recuperado, entra direto nele, sem perguntar. desligado: janela Restaurar/Descartar, como hoje.").small().color(muted()));
                                     }
                                     1 => {
                                         section(ui, "COR DE DESTAQUE");
@@ -7474,6 +7986,7 @@ impl App {
                     ANIM_CLICK.store(b.anim_click, Ordering::Relaxed);
                     ANIM_SIDEBAR.store(b.anim_sidebar, Ordering::Relaxed);
                     ANIM_TABS.store(b.anim_tabs, Ordering::Relaxed);
+                    AUTOSAVE_AUTO_OPEN.store(b.autosave_auto_open, Ordering::Relaxed);
                     self.audio_on = b.audio_on;
                     self.loop_playback = b.loop_playback;
                     self.export_hd = b.export_hd;
@@ -7771,10 +8284,20 @@ impl App {
         if esc_key && self.armed_transition.take().is_some() {
             self.status = "transição desarmada".into();
         }
-        if (v_key || esc_key) && self.tool == 1 && !self.transform_mode {
+        if (v_key || esc_key) && self.tool != 0 && !self.transform_mode {
             self.tool = 0;
             self.status = "selecionar".into();
         }
+        let (p_key, m_key, z_key) = ctx.input(|i| {
+            (
+                !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::P),
+                !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::M),
+                !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::Z),
+            )
+        });
+        if p_key { self.set_tool(8); }
+        if m_key { self.set_tool(6); }
+        if z_key { self.set_tool(10); }
         if delete {
             self.delete_selected();
         }
@@ -8217,10 +8740,12 @@ impl eframe::App for App {
                 self.track_rx = None;
                 match result {
                     Ok(kfs) => {
-                        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                        let target = self.track_clip.or(self.selected).filter(|&i| i < self.project.clips.len());
+                        if let Some(sel) = target {
                             self.snapshot();
                             self.project.clips[sel].keyframes = kfs;
-                            self.status = "movimento rastreado — keyframes criados".into();
+                            self.selected = Some(sel);
+                            self.status = "objeto rastreado — texto/overlay colado nele via keyframes".into();
                         }
                     }
                     Err(e) => self.status = e,
@@ -8458,9 +8983,9 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod prefs_tests {
     use super::{
-        anim_effective, clamp_ui_zoom, ease_out, fit_window_size, forced_theme_for_line,
-        loop_wrap, on_accent_for, palette_for, slide_width, snap_blade_time, zoom_after,
-        Prefs, THEME_ACCENTS, THEME_NAMES,
+        anim_effective, autosave_open_decision, clamp_ui_zoom, ease_out, fit_window_size,
+        forced_theme_for_line, loop_wrap, on_accent_for, palette_for, slide_width,
+        snap_blade_time, zoom_after, AutosaveOpen, Prefs, THEME_ACCENTS, THEME_NAMES,
     };
     use crate::model::{Clip, MediaKind, Project};
 
@@ -8476,6 +9001,7 @@ mod prefs_tests {
         assert!(prefs.anim_window && prefs.anim_click);
         assert!(prefs.anim_sidebar && prefs.anim_tabs);
         assert_eq!(prefs.export_quality, 1);
+        assert!(!prefs.autosave_auto_open);
         assert_eq!(prefs.theme, 5);
     }
 
@@ -8514,6 +9040,35 @@ mod prefs_tests {
     }
 
     #[test]
+    fn autosave_auto_open_decide_abrir_direto_ou_perguntar() {
+        // ligado + autosave recuperado: abre direto, sem janela
+        assert_eq!(
+            autosave_open_decision(true, true),
+            AutosaveOpen::OpenDirect
+        );
+        // desligado (padrão) + autosave: pergunta Restaurar/Descartar
+        assert_eq!(autosave_open_decision(false, true), AutosaveOpen::Ask);
+        // sem autosave: nada acontece, ligado ou não
+        assert_eq!(
+            autosave_open_decision(true, false),
+            AutosaveOpen::Nothing
+        );
+        assert_eq!(
+            autosave_open_decision(false, false),
+            AutosaveOpen::Nothing
+        );
+    }
+
+    #[test]
+    fn autosave_auto_open_ligado_sobrevive_ao_roundtrip() {
+        let prefs = Prefs { autosave_auto_open: true, ..Prefs::default() };
+        let text = serde_json::to_string(&prefs).unwrap();
+        let back: Prefs = serde_json::from_str(&text).unwrap();
+        assert!(back.autosave_auto_open);
+        assert!(!Prefs::default().autosave_auto_open);
+    }
+
+    #[test]
     fn todos_os_temas_tem_contraste_legivel() {
         fn lum(v: u32) -> f32 {
             let f = |c: u32| {
@@ -8532,8 +9087,8 @@ mod prefs_tests {
             };
             (hi + 0.05) / (lo + 0.05)
         }
-        assert_eq!(THEME_NAMES.len(), 12);
-        for i in 0..12u8 {
+        assert_eq!(THEME_NAMES.len(), 17);
+        for i in 0..17u8 {
             let p = palette_for(i);
             let (bg, panel, _p2, _border, text_c, muted_c, accent_light, _lav) =
                 (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);

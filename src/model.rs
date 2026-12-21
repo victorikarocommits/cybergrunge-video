@@ -868,6 +868,11 @@ pub struct Clip {
     pub out_sec: f64,
     #[serde(default = "default_speed")]
     pub speed: f64,
+    /// Curva de velocidade desenhada (ramp): pontos
+    /// [x 0..1 do trecho, multiplicador 0..3] sobre `speed`.
+    /// Vazia = velocidade reta. Tempo remapeado pela integral.
+    #[serde(default)]
+    pub speed_curve: Vec<[f32; 2]>,
     #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default)]
@@ -1059,6 +1064,7 @@ impl Clip {
             in_sec: 0.0,
             out_sec,
             speed: 1.0,
+            speed_curve: Vec::new(),
             volume: 1.0,
             effects: Vec::new(),
             text: String::new(),
@@ -1147,8 +1153,49 @@ impl Clip {
         clip.apply_text_preset(preset);
         clip
     }
+    /// Integral de 1/curva de 0 até x (curva vazia = x).
+    fn speed_curve_integral(&self, x: f32) -> f64 {
+        if self.speed_curve.is_empty() {
+            return x as f64;
+        }
+        let steps = 64;
+        let mut acc = 0.0f64;
+        let mut prev = 1.0 / brat_speed_at(&self.speed_curve, 0.0) as f64;
+        for i in 1..=steps {
+            let xi = x * i as f32 / steps as f32;
+            let v = 1.0 / brat_speed_at(&self.speed_curve, xi) as f64;
+            acc += (prev + v) * 0.5 * (x as f64 / steps as f64);
+            prev = v;
+        }
+        acc
+    }
     pub fn duration(&self) -> f64 {
-        ((self.out_sec - self.in_sec) / self.speed.max(0.05)).max(0.05)
+        let seg = self.out_sec - self.in_sec;
+        (seg / self.speed.max(0.05) * self.speed_curve_integral(1.0)).max(0.05)
+    }
+    /// Velocidade efetiva média (áudio/exportação por trecho).
+    pub fn effective_speed(&self) -> f64 {
+        let seg = (self.out_sec - self.in_sec).max(0.05);
+        seg / self.duration()
+    }
+    /// Segundos de fonte decorridos no tempo local, com a curva
+    /// de velocidade (inverte a integral por bisseção).
+    pub fn source_elapsed_at(&self, local_t: f64) -> f64 {
+        if self.speed_curve.is_empty() {
+            return local_t.max(0.0) * self.speed.max(0.05);
+        }
+        let seg = (self.out_sec - self.in_sec).max(0.05);
+        let target = local_t.max(0.0) * self.speed.max(0.05) / seg;
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..24 {
+            let mid = (lo + hi) / 2.0;
+            if self.speed_curve_integral(mid) < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        ((lo + hi) / 2.0) as f64 * seg
     }
 
     /// Trecho da fonte que repete quando o clipe é esticado além
@@ -1183,7 +1230,7 @@ impl Clip {
     /// com wrap do loop: local além do fim do trecho volta pro
     /// in_sec e repete. Reverso em loop inverte cada repetição.
     pub fn source_time_at(&self, local_t: f64) -> f64 {
-        let elapsed = (local_t.max(0.0)) * self.speed.max(0.05);
+        let elapsed = self.source_elapsed_at(local_t);
         if self.is_looping() {
             let seg = self.loop_segment_len().unwrap();
             let phase = (self.loop_phase + elapsed).rem_euclid(seg);
@@ -1227,6 +1274,7 @@ impl Clip {
     /// posição/trilha/in/out/duração — cada cópia fica onde está.
     pub fn copy_edit_to(&self, other: &mut Clip) {
         other.speed = self.speed;
+        other.speed_curve = self.speed_curve.clone();
         other.pitch_follow = self.pitch_follow;
         other.volume = self.volume;
         other.muted = self.muted;
@@ -2263,6 +2311,24 @@ mod tests {
         assert_eq!(solo.clips[0].duration(), 4.0);
         // índice inválido
         assert!(!p.cover_timeline(99));
+    }
+
+    #[test]
+    fn speed_curve_ramp_duration_and_source() {
+        let mut c = clip(1, 10.0);
+        assert_eq!(c.duration(), 10.0);
+        // curva 2x o trecho inteiro: dura metade
+        c.speed_curve = vec![[0.0, 2.0], [1.0, 2.0]];
+        assert!((c.duration() - 5.0).abs() < 0.05, "{}", c.duration());
+        assert!((c.source_elapsed_at(2.5) - 5.0).abs() < 0.1);
+        // ramp: começa 0.5x, termina 2x — meio do tempo local
+        // ainda não chegou no meio da fonte
+        c.speed_curve = vec![[0.0, 0.5], [1.0, 2.0]];
+        let dur = c.duration();
+        assert!(dur > 5.0 && dur < 20.0, "{dur}");
+        assert!(c.source_elapsed_at(dur / 2.0) < 5.0);
+        assert!((c.source_elapsed_at(dur) - 10.0).abs() < 0.2);
+        assert!((c.effective_speed() - 10.0 / dur).abs() < 0.01);
     }
 
     #[test]

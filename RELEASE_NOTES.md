@@ -6,7 +6,35 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Interlude: 0.38.56 — atual
+## Keylight: 0.39 — atual
+
+[ TIMELINE ]
+
+- Adicionadas ferramentas estilo FL Studio em cima da timeline
+- Adicionada ferramenta Chop, que fatia o clipe nas batidas
+- Adicionado arrastar efeito da lista direto pro clipe
+
+[ GRAVAÇÃO ]
+
+- Adicionado microfone gravando direto na timeline
+
+[ EFEITOS ]
+
+- Chroma Key funcional com conta-gotas na prévia
+- Adicionado tracking de objeto que cola texto e overlay
+- Adicionada velocidade desenhada com curva de automação
+- Adicionado comparar antes e depois segurando B
+
+[ GERAL ]
+
+- Adicionada opção de abrir no autosave recuperado
+  automaticamente
+
+[ TEMAS ]
+
+- Adicionados 5 temas Keylight
+
+### Interlude: 0.38.56
 
 [ EXPORTAÇÃO ]
 
