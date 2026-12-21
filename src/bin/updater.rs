@@ -179,6 +179,13 @@ fn extract_zip(zip: &Path, dest: &Path) -> Result<(), String> {
 /// compilação baixa e compila todas as dependências). Se o cargo
 /// estiver esperando o lock de outra compilação, avisa em português.
 fn cargo_build(project_dir: &Path, target_dir: &Path, tx: &Sender<Msg>) -> Result<(), String> {
+    // limpa só o nosso pacote: cache incremental velho já misturou
+    // versão antiga com nova e quebrou a compilação (E0004)
+    let _ = std::process::Command::new("cargo")
+        .args(["clean", "--release", "-p", "cybergrunge-video"])
+        .current_dir(project_dir)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .status();
     // --offline primeiro: dependências já estão no cache do cargo,
     // sem esperar o índice da internet. Se faltar algo, tenta online.
     match cargo_build_once(project_dir, target_dir, true, tx) {

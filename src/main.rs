@@ -40,19 +40,8 @@ const RELEASE_NAME: &str = "Interlude";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "TRANSIÇÕES",
-        &[
-            "Transição agora é arrastando da lista e soltando entre os dois clipes",
-            "Adicionado marcador com o nome da transição na junção",
-        ],
-    ),
-    (
-        "TEXTO",
-        &[
-            "Gerador de texto agora cria clipe novo na próxima trilha livre",
-            "Adicionada opção de fundo transparente no texto gerado",
-            "Brat movido para o GERAR, com o texto palavra por palavra",
-        ],
+        "ATUALIZAÇÃO",
+        &["Corrigida falha de compilação ao atualizar"],
     ),
 ];
 

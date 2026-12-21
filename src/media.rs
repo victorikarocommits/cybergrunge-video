@@ -156,6 +156,14 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
             }
             Ok(MediaInfo { kind, duration, width, height, has_audio })
         }
+        // texto gerado não vem de arquivo; probe nunca cai aqui
+        MediaKind::Text => Ok(MediaInfo {
+            kind,
+            duration: 4.0,
+            width: 1920,
+            height: 1080,
+            has_audio: false,
+        }),
     }
 }
 
@@ -214,6 +222,20 @@ pub fn decode_command(spec: &DecodeSpec) -> Command {
 
     // entrada por tipo de mídia
     match clip.kind {
+        MediaKind::Text => {
+            // clipe de texto gerado não tem arquivo: frame preto
+            // sintético (o fundo/texto de verdade é desenhado em
+            // Rust no process_clip_frame, com alpha)
+            cmd.args([
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=black:s={w}x{h}:r={fps:.4}"),
+            ]);
+            if let Some(len) = spec.source_len {
+                cmd.args(["-t", &format!("{len:.3}")]);
+            }
+        }
         MediaKind::Image => {
             cmd.args(["-loop", "1", "-framerate", &format!("{fps:.4}"), "-i"]).arg(&clip.path);
             if let Some(len) = spec.source_len {
@@ -318,6 +340,25 @@ pub fn thumbnail(clip: &Clip) -> Option<Frame> {
                 amp,
                 &bands,
             );
+        }
+        if clip.kind == MediaKind::Text {
+            // miniatura mostra o texto gerado, não o preto sintético
+            let t = 1.0_f64.min(clip.duration() / 2.0);
+            crate::effects::process_clip_frame(
+                &mut frame,
+                clip,
+                t,
+                t,
+                &mut crate::effects::FxState::default(),
+            );
+            // sobre fundo escuro pra enxergar o transparente
+            for px in frame.data.chunks_exact_mut(4) {
+                let a = px[3] as f32 / 255.0;
+                for c in 0..3 {
+                    px[c] = (px[c] as f32 * a + 24.0 * (1.0 - a)) as u8;
+                }
+                px[3] = 255;
+            }
         }
         Some(frame)
     } else {

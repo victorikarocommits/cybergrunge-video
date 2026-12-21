@@ -146,6 +146,18 @@ fn audio_chain(clip: &crate::model::Clip) -> Vec<String> {
     chain
 }
 
+/// Input de áudio do encoder por clipe (índice casa com o
+/// audio_filter). Clipe de texto não tem arquivo: entra um
+/// silêncio lavfi curto de placeholder, senão o FFmpeg falha
+/// abrindo path vazio mesmo sem usar o input.
+fn add_clip_input(cmd: &mut Command, clip: &Clip) {
+    if clip.kind == MediaKind::Text {
+        cmd.args(["-f", "lavfi", "-t", "1", "-i", "anullsrc=cl=stereo:r=48000"]);
+    } else {
+        cmd.arg("-i").arg(&clip.path);
+    }
+}
+
 fn audio_filter(project: &Project, first_input: usize) -> String {
     let mut filters: Vec<String> = Vec::new();
     let mut labels = String::new();
@@ -232,7 +244,7 @@ pub fn export(
         }
         ExportFormat::Mp4 | ExportFormat::WebM => {
             for clip in &project.clips {
-                cmd.arg("-i").arg(&clip.path);
+                add_clip_input(&mut cmd, clip);
             }
             cmd.args(["-filter_complex", &audio_filter(project, 1)])
                 .args(["-map", "0:v", "-map", "[aout]"]);
@@ -321,7 +333,7 @@ pub fn export(
             h,
             fps_src: fps as f64 / clip.speed.max(0.05),
             frames: None,
-            reverse: clip.reverse && clip.kind != MediaKind::Image,
+            reverse: clip.reverse && !matches!(clip.kind, MediaKind::Image | MediaKind::Text),
         };
         decode_command(&spec).spawn()
     }
@@ -631,7 +643,7 @@ impl OverlayStreams {
                     h: self.h,
                     fps_src: self.fps as f64 / clip.speed.max(0.05),
                     frames: None,
-                    reverse: clip.reverse && clip.kind != MediaKind::Image,
+                    reverse: clip.reverse && !matches!(clip.kind, MediaKind::Image | MediaKind::Text),
                 };
                 if let Ok(mut child) = decode_command(&spec).spawn() {
                     if let Some(stdout) = child.stdout.take() {
@@ -681,7 +693,7 @@ impl OverlayStreams {
                             h: self.h,
                             fps_src: self.fps as f64 / clip.speed.max(0.05),
                             frames: None,
-                            reverse: clip.reverse && clip.kind != MediaKind::Image,
+                            reverse: clip.reverse && !matches!(clip.kind, MediaKind::Image | MediaKind::Text),
                         };
                         match decode_command(&spec).spawn() {
                             Ok(mut child) => {
@@ -719,7 +731,7 @@ fn export_mp3(project: &Project, opts: &ExportOpts, tx: &Sender<ExportMsg>) -> R
     let mut cmd = Command::new(tool_path("ffmpeg"));
     cmd.args(["-y", "-v", "error"]);
     for clip in &project.clips {
-        cmd.arg("-i").arg(&clip.path);
+        add_clip_input(&mut cmd, clip);
     }
     cmd.args(["-filter_complex", &audio_filter(project, 0)])
         .args(["-map", "[aout]", "-c:a", "libmp3lame", "-b:a", "192k"])

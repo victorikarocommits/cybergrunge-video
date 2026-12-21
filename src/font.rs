@@ -115,6 +115,9 @@ pub fn draw_text_styled(
                     data[i] = (data[i] as f32 * 0.25) as u8;
                     data[i + 1] = (data[i + 1] as f32 * 0.25) as u8;
                     data[i + 2] = (data[i + 2] as f32 * 0.25) as u8;
+                    // faixa escura precisa de alpha próprio no
+                    // clipe de texto transparente
+                    data[i + 3] = data[i + 3].max(200);
                 }
             }
         }
@@ -371,6 +374,9 @@ pub fn draw_text_real(
                     data[i] = (data[i] as f32 * 0.25) as u8;
                     data[i + 1] = (data[i + 1] as f32 * 0.25) as u8;
                     data[i + 2] = (data[i + 2] as f32 * 0.25) as u8;
+                    // faixa escura precisa de alpha próprio no
+                    // clipe de texto transparente
+                    data[i + 3] = data[i + 3].max(200);
                 }
             }
         }
