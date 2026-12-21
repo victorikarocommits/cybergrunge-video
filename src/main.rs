@@ -36,8 +36,8 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Ícone novo do app e no topo da barra; retângulo só com o nome da versão, sem número.",
-    "Violetcut: ícones próprios, barra estilo Illustrator, mesclagem nos efeitos, Max Headroom.",
+    "Topo limpo: segunda linha removida e o seletor de formato foi pra barra da timeline, perto do ajustar.",
+    "Violetcut: ícone novo, ícones próprios, barra estilo Illustrator, Max Headroom.",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -1853,119 +1853,9 @@ impl App {
 
 impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("top").frame(panel_frame(panel())).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("cybergrunge")
-                        .size(20.0)
-                        .strong()
-                        .color(text()),
-                );
-                ui.label(egui::RichText::new("video").size(20.0).strong().color(accent()));
-                ui.separator();
-                let n = self.project.clips.len();
-                let dur = self.project.total_duration();
-                ui.label(
-                    egui::RichText::new(if n == 0 {
-                        "projeto vazio".to_string()
-                    } else {
-                        format!("{n} clipe(s) · {:.1}s", dur)
-                    })
-                    .monospace()
-                    .color(muted()),
-                );
-                ui.separator();
-                if ui.button("Mídia").on_hover_text("vídeo, imagem, GIF ou música — tudo que o FFmpeg lê").clicked() {
-                    let mut all: Vec<&str> = Vec::new();
-                    all.extend(VIDEO_EXTS);
-                    all.extend(IMAGE_EXTS);
-                    all.extend(AUDIO_EXTS);
-                    all.push("gif");
-                    if let Some(paths) = rfd::FileDialog::new()
-                        .add_filter("Tudo (vídeo/imagem/GIF/áudio)", &all)
-                        .add_filter("Vídeo", VIDEO_EXTS)
-                        .add_filter("Imagem e GIF", IMAGE_EXTS)
-                        .add_filter("Áudio / música", AUDIO_EXTS)
-                        .pick_files()
-                    {
-                        self.add_files(paths);
-                    }
-                }
-                ui.separator();
-                let mut format = self.project.format;
-                egui::ComboBox::from_id_salt("format")
-                    .selected_text(format.label())
-                    .show_ui(ui, |ui| {
-                        for f in CanvasFormat::all() {
-                            ui.selectable_value(&mut format, f, f.label());
-                        }
-                    });
-                if format != self.project.format {
-                    self.project.format = format;
-                    self.texture = None;
-                    self.last_sig.clear();
-                    self.start_preview();
-                }
-                let audio_label = if self.audio_on { "áudio ligado" } else { "áudio desligado" };
-                if ui.button(audio_label).clicked() {
-                    self.audio_on = !self.audio_on;
-                    if self.audio_on {
-                        self.start_audio();
-                    } else {
-                        self.stop_all_audio();
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (ew, eh) = self.project.format.export_size(self.export_hd);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} × {}   {} FPS",
-                            ew,
-                            eh,
-                            if self.export_fps60 { 60 } else { 30 }
-                        ))
-                        .monospace()
-                        .color(muted()),
-                    );
-                    ui.separator();
-                    match self.update_available {
-                        Some(remote) => {
-                            let btn = egui::Button::new(
-                                egui::RichText::new(format!("v{} disponível", update::fmt_version(remote)))
-                                    .strong()
-                                    .color(egui::Color32::WHITE),
-                            )
-                            .fill(accent());
-                            if ui.add(btn).clicked() {
-                                self.update_dialog = true;
-                            }
-                        }
-                        None => {
-                            let label = if self.update_rx.is_some() {
-                                "verificando...".to_string()
-                            } else {
-                                format!("v{}", update::fmt_version(update::APP_VERSION))
-                            };
-                            if ui
-                                .button(label)
-                                .on_hover_text("verificar atualização no GitHub")
-                                .clicked()
-                            {
-                                self.check_updates_manual();
-                            }
-                        }
-                    }
-                    let btn = egui::Button::new(
-                        egui::RichText::new("Exportar").strong().color(egui::Color32::WHITE),
-                    )
-                    .fill(accent());
-                    if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
-                        self.export_open = true;
-                    }
-                });
-            });
-        });
-
+        // Segunda linha removida a pedido do Victor: nome/estado,
+        // Mídia, áudio, formato, versão, resolução e Exportar saíram
+        // daqui (formato foi pra timeline; resto vive nos menus/rail).
         if !self.ffmpeg_ok {
             egui::TopBottomPanel::top("ffmpeg-banner")
                 .frame(panel_frame(egui::Color32::from_rgb(0x2A, 0x20, 0x10)))
@@ -2095,6 +1985,21 @@ impl App {
                         if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close(); }
                         if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close(); }
                         if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close(); }
+                        ui.separator();
+                        let audio_label = if self.audio_on {
+                            "Áudio da prévia: ligado"
+                        } else {
+                            "Áudio da prévia: desligado"
+                        };
+                        if ui.button(audio_label).clicked() {
+                            self.audio_on = !self.audio_on;
+                            if self.audio_on {
+                                self.start_audio();
+                            } else {
+                                self.stop_all_audio();
+                            }
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Zoom da interface +").clicked() {
                             set_ui_zoom(ctx, ctx.zoom_factor() * 1.1);
@@ -3920,6 +3825,22 @@ impl App {
                     if ui.button("ajustar").clicked() {
                         let total = self.project.total_duration().max(1.0);
                         self.zoom = ((ui.available_width() - 40.0) / total as f32).clamp(8.0, 240.0);
+                    }
+                    ui.separator();
+                    // formato do canvas (veio da segunda linha do topo)
+                    let mut format = self.project.format;
+                    egui::ComboBox::from_id_salt("format")
+                        .selected_text(format.label())
+                        .show_ui(ui, |ui| {
+                            for f in CanvasFormat::all() {
+                                ui.selectable_value(&mut format, f, f.label());
+                            }
+                        });
+                    if format != self.project.format {
+                        self.project.format = format;
+                        self.texture = None;
+                        self.last_sig.clear();
+                        self.start_preview();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
