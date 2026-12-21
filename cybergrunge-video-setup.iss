@@ -1,4 +1,4 @@
-; cybergrunge video — instalador Windows (Inno Setup, v0.38)
+; cybergrunge video — instalador Windows (Inno Setup, v0.38.5)
 ; ======================================================
 ; Gera o CybergrungeVideo-Setup-v0.38.5.exe: assistente de instalação,
 ; pasta padrão %LOCALAPPDATA%\Programs\cybergrunge-video (sem admin), atalhos no Menu Iniciar
@@ -21,7 +21,7 @@
 ; (assets\icon.ico) — o mesmo do .exe e da janela.
 
 #define MyAppName "cybergrunge video"
-#define MyAppVersion "0.38"
+#define MyAppVersion "0.38.5"
 #define MyAppVersionInfo "0.38.0"
 #define MyAppPublisher "Victor Ícaro"
 #define MyAppURL "https://github.com/victorikarocommits/cybergrunge-video"
