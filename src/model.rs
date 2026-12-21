@@ -87,12 +87,67 @@ impl MediaKind {
     }
 }
 
+/// Visual do clipe de áudio. As três primeiras variantes são as
+/// antigas (filtro do FFmpeg) e não mudam de nome pra projeto
+/// salvo continuar abrindo; as novas são desenhadas em Rust
+/// (effects::draw_visualizer) reagindo ao áudio real.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 pub enum AudioVisual {
     #[default]
     Wave,
     Spectrum,
     Bars,
+    TrapNation,
+    Equalizer,
+    PulseRing,
+    RadialBars,
+    MirrorWave,
+    Particles,
+    PulseGrid,
+    NeonLine,
+    ClassicPlayer,
+}
+
+impl AudioVisual {
+    pub fn all() -> &'static [AudioVisual] {
+        &[
+            Self::Wave,
+            Self::Spectrum,
+            Self::Bars,
+            Self::TrapNation,
+            Self::Equalizer,
+            Self::PulseRing,
+            Self::RadialBars,
+            Self::MirrorWave,
+            Self::Particles,
+            Self::PulseGrid,
+            Self::NeonLine,
+            Self::ClassicPlayer,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wave => "Onda",
+            Self::Spectrum => "Espectro",
+            Self::Bars => "Barras",
+            Self::TrapNation => "Círculo Trap Nation",
+            Self::Equalizer => "Equalizador",
+            Self::PulseRing => "Anel Pulsante",
+            Self::RadialBars => "Barras Radiais",
+            Self::MirrorWave => "Espelho",
+            Self::Particles => "Partículas",
+            Self::PulseGrid => "Grade de Pulso",
+            Self::NeonLine => "Linha Neon",
+            Self::ClassicPlayer => "Player Clássico",
+        }
+    }
+
+    /// Estilo desenhado em Rust por cima do frame (os três
+    /// primeiros continuam vindo prontos do FFmpeg).
+    pub fn is_custom(self) -> bool {
+        !matches!(self, Self::Wave | Self::Spectrum | Self::Bars)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -245,7 +300,7 @@ impl EffectKind {
     pub fn name(self) -> &'static str {
         use EffectKind::*;
         match self {
-            Glitch => "Glitch",
+            Glitch => "Max Headroom",
             RgbSplit => "RGB Split",
             ChromaticRadial => "Aberração Radial",
             Vhs => "VHS",
@@ -421,11 +476,16 @@ pub struct EffectInstance {
     /// tamanho/detalhe, mistura com o original].
     #[serde(default = "default_params")]
     pub params: [f32; 3],
+    /// Mesclagem do resultado do efeito sobre o frame de entrada
+    /// (estilo Photoshop, igual à da camada). Normal = comportamento
+    /// clássico, sem compor.
+    #[serde(default)]
+    pub blend: BlendMode,
 }
 
 impl EffectInstance {
     pub fn new(kind: EffectKind, intensity: f32) -> Self {
-        Self { kind, intensity, enabled: true, params: default_params() }
+        Self { kind, intensity, enabled: true, params: default_params(), blend: BlendMode::Normal }
     }
 }
 
@@ -972,27 +1032,43 @@ pub struct Preset {
     pub name: &'static str,
     pub desc: &'static str,
     pub effects: &'static [(EffectKind, f32)],
+    /// Ajustes próprios por posição na pilha: (índice, [p1, p2, p3]).
+    /// É assim que preset de pilha escolhe o preset interno do
+    /// Gross Beat (params[0] = índice/29*100) e o ciclo (params[1]).
+    pub params: &'static [(usize, [f32; 3])],
 }
 
 pub fn presets() -> Vec<Preset> {
     use EffectKind::*;
     vec![
-        Preset { name: "VHS Quebrado", desc: "fita velha, jitter e tracking", effects: &[(VhsJitter, 70.0), (Vhs, 65.0), (RgbSplit, 35.0), (FilmGrain, 40.0)] },
-        Preset { name: "CRT Arcade", desc: "monitor de tubo completo", effects: &[(Crt, 80.0), (RgbSplit, 25.0), (Pixelate, 25.0), (Vignette, 40.0)] },
-        Preset { name: "Datamosh", desc: "blocos derretendo digital", effects: &[(Datamosh, 85.0), (Glitch, 45.0), (HueRotate, 30.0)] },
-        Preset { name: "Eco Fantasma", desc: "rastros do frame anterior", effects: &[(Echo, 75.0), (RgbSplit, 40.0), (DuotonePurple, 45.0)] },
-        Preset { name: "Feedback Infinito", desc: "zoom que se realimenta", effects: &[(FeedbackZoom, 80.0), (HueRotate, 35.0)] },
-        Preset { name: "Pixel Inferno", desc: "pixelão + cor estourada", effects: &[(Pixelate, 65.0), (Posterize, 55.0), (Neon, 60.0)] },
-        Preset { name: "Game Boy", desc: "4 tons de verde, dither", effects: &[(DitherBayer, 55.0), (GameBoyPalette, 95.0)] },
-        Preset { name: "Sonho Roxo", desc: "duotone roxo ondulando", effects: &[(DuotonePurple, 75.0), (Wave, 35.0), (Vignette, 55.0), (FilmGrain, 25.0)] },
-        Preset { name: "Xerox", desc: "fotocópia tremendo", effects: &[(XeroxFx, 80.0), (Grain, 45.0), (Shake, 18.0)] },
-        Preset { name: "Filme Antigo", desc: "poeira, arranhão e sépia", effects: &[(DustScratches, 70.0), (Sepia, 65.0), (FilmGrain, 55.0), (Vignette, 60.0), (Flicker, 35.0)] },
-        Preset { name: "Neon Melt", desc: "contorno neon derretendo", effects: &[(Melt, 60.0), (EdgeNeon, 60.0), (HueRotate, 50.0)] },
-        Preset { name: "Ácido Total", desc: "matiz derretendo por linha", effects: &[(Acid, 80.0), (HueByLine, 50.0), (Wave, 30.0)] },
-        Preset { name: "Tremor Sísmico", desc: "shake + zoom no beat", effects: &[(Shake, 85.0), (ZoomPulse, 60.0), (Glitch, 35.0)] },
-        Preset { name: "Espelho Infinito", desc: "caleidoscópio psicodélico", effects: &[(Kaleidoscope, 75.0), (HueRotate, 45.0), (Wave, 25.0)] },
-        Preset { name: "ASCII Hacker", desc: "vídeo virando texto", effects: &[(Ascii, 85.0), (Scanlines, 40.0)] },
-        Preset { name: "Glitch Total", desc: "tudo quebrado ao mesmo tempo", effects: &[(Glitch, 90.0), (RgbSplit, 70.0), (Interlace, 60.0), (Datamosh, 50.0), (Grain, 45.0)] },
+        Preset { name: "VHS Quebrado", desc: "fita velha, jitter e tracking", effects: &[(VhsJitter, 70.0), (Vhs, 65.0), (RgbSplit, 35.0), (FilmGrain, 40.0)], params: &[] },
+        Preset { name: "CRT Arcade", desc: "monitor de tubo completo", effects: &[(Crt, 80.0), (RgbSplit, 25.0), (Pixelate, 25.0), (Vignette, 40.0)], params: &[] },
+        Preset { name: "Datamosh", desc: "blocos derretendo digital", effects: &[(Datamosh, 85.0), (Glitch, 45.0), (HueRotate, 30.0)], params: &[] },
+        Preset { name: "Eco Fantasma", desc: "rastros do frame anterior", effects: &[(Echo, 75.0), (RgbSplit, 40.0), (DuotonePurple, 45.0)], params: &[] },
+        Preset { name: "Feedback Infinito", desc: "zoom que se realimenta", effects: &[(FeedbackZoom, 80.0), (HueRotate, 35.0)], params: &[] },
+        Preset { name: "Pixel Inferno", desc: "pixelão + cor estourada", effects: &[(Pixelate, 65.0), (Posterize, 55.0), (Neon, 60.0)], params: &[] },
+        Preset { name: "Game Boy", desc: "4 tons de verde, dither", effects: &[(DitherBayer, 55.0), (GameBoyPalette, 95.0)], params: &[] },
+        Preset { name: "Sonho Roxo", desc: "duotone roxo ondulando", effects: &[(DuotonePurple, 75.0), (Wave, 35.0), (Vignette, 55.0), (FilmGrain, 25.0)], params: &[] },
+        Preset { name: "Xerox", desc: "fotocópia tremendo", effects: &[(XeroxFx, 80.0), (Grain, 45.0), (Shake, 18.0)], params: &[] },
+        Preset { name: "Filme Antigo", desc: "poeira, arranhão e sépia", effects: &[(DustScratches, 70.0), (Sepia, 65.0), (FilmGrain, 55.0), (Vignette, 60.0), (Flicker, 35.0)], params: &[] },
+        Preset { name: "Neon Melt", desc: "contorno neon derretendo", effects: &[(Melt, 60.0), (EdgeNeon, 60.0), (HueRotate, 50.0)], params: &[] },
+        Preset { name: "Ácido Total", desc: "matiz derretendo por linha", effects: &[(Acid, 80.0), (HueByLine, 50.0), (Wave, 30.0)], params: &[] },
+        Preset { name: "Tremor Sísmico", desc: "shake + zoom no beat", effects: &[(Shake, 85.0), (ZoomPulse, 60.0), (Glitch, 35.0)], params: &[] },
+        Preset { name: "Espelho Infinito", desc: "caleidoscópio psicodélico", effects: &[(Kaleidoscope, 75.0), (HueRotate, 45.0), (Wave, 25.0)], params: &[] },
+        Preset { name: "ASCII Hacker", desc: "vídeo virando texto", effects: &[(Ascii, 85.0), (Scanlines, 40.0)], params: &[] },
+        Preset { name: "Glitch Total", desc: "tudo quebrado ao mesmo tempo", effects: &[(Glitch, 90.0), (RgbSplit, 70.0), (Interlace, 60.0), (Datamosh, 50.0), (Grain, 45.0)], params: &[] },
+        // --- presets com Gross Beat (tempo) ---
+        // params[0] do GrossBeatFx = preset interno (índice/29*100):
+        // 1 Half-Time, 3 Stutter 4, 4 Stutter 8, 5 Reverse, 7 Scratch,
+        // 8 Gate, 10 Ping-Pong, 11 Tape Stop, 29 Caos.
+        Preset { name: "Half-Time Roxo", desc: "tempo cortado pela metade, eco roxo", effects: &[(GrossBeatFx, 100.0), (Echo, 55.0), (DuotonePurple, 60.0), (Vignette, 45.0)], params: &[(0, [3.45, 65.0, 100.0])] },
+        Preset { name: "Stutter VHS", desc: "fita travando no repeat", effects: &[(GrossBeatFx, 100.0), (VhsJitter, 65.0), (Vhs, 60.0), (RgbSplit, 35.0)], params: &[(0, [13.79, 50.0, 100.0])] },
+        Preset { name: "Reverse Glitch", desc: "cena voltando quebrada", effects: &[(GrossBeatFx, 100.0), (Glitch, 55.0), (Datamosh, 45.0), (Grain, 35.0)], params: &[(0, [17.24, 60.0, 100.0])] },
+        Preset { name: "Freio de Fita", desc: "tape stop com poeira de filme", effects: &[(GrossBeatFx, 100.0), (Sepia, 45.0), (FilmGrain, 50.0), (Vignette, 55.0)], params: &[(0, [37.93, 80.0, 100.0])] },
+        Preset { name: "Ping-Pong Neon", desc: "vai e volta em neon", effects: &[(GrossBeatFx, 100.0), (Neon, 55.0), (EdgeNeon, 45.0), (HueRotate, 30.0)], params: &[(0, [34.48, 55.0, 100.0])] },
+        Preset { name: "Gate Roxo", desc: "corta pra preto no ritmo, recoloração roxa", effects: &[(GrossBeatFx, 100.0), (RecolorFx, 70.0), (Vignette, 40.0)], params: &[(0, [27.59, 45.0, 100.0]), (1, [75.0, 70.0, 100.0])] },
+        Preset { name: "Scratch CRT", desc: "arranhando o tempo no tubo", effects: &[(GrossBeatFx, 100.0), (Crt, 70.0), (Scanlines, 40.0), (RgbSplit, 30.0)], params: &[(0, [24.14, 50.0, 100.0])] },
+        Preset { name: "Caos no Tempo", desc: "gross beat caos + glitch total", effects: &[(GrossBeatFx, 100.0), (Glitch, 70.0), (RgbSplit, 55.0), (Grain, 45.0)], params: &[(0, [100.0, 40.0, 100.0])] },
     ]
 }
 
@@ -1057,6 +1133,41 @@ mod tests {
         assert!((p.total_duration() - 10.0).abs() < 1e-9);
         assert!(p.clips[1].has_effect(EffectKind::Glitch));
         assert!(p.split_at(0.05, 100).is_none());
+    }
+
+    #[test]
+    fn presets_com_gross_beat() {
+        let gb: Vec<_> = presets()
+            .into_iter()
+            .filter(|p| p.effects.iter().any(|(k, _)| *k == EffectKind::GrossBeatFx))
+            .collect();
+        assert!(gb.len() >= 6, "só {} presets com Gross Beat", gb.len());
+        // cada um escolhe um preset interno diferente via params[0]
+        let mut internos: Vec<i32> = gb
+            .iter()
+            .map(|p| {
+                let idx = p.effects.iter().position(|(k, _)| *k == EffectKind::GrossBeatFx).unwrap();
+                let params = p.params.iter().find(|(i, _)| *i == idx).unwrap().1;
+                ((params[0] / 100.0) * 29.0).round() as i32
+            })
+            .collect();
+        internos.sort_unstable();
+        internos.dedup();
+        assert_eq!(internos.len(), gb.len());
+        assert!(EffectKind::GrossBeatFx.is_stateful());
+    }
+
+    #[test]
+    fn effect_blend_default_normal_projeto_antigo() {
+        // projeto antigo: EffectInstance sem o campo blend
+        let old = r#"{"kind":"Glitch","intensity":50.0,"enabled":true,"params":[50.0,50.0,100.0]}"#;
+        let e: EffectInstance = serde_json::from_str(old).unwrap();
+        assert_eq!(e.blend, BlendMode::Normal);
+        let mut e2 = EffectInstance::new(EffectKind::Vhs, 80.0);
+        e2.blend = BlendMode::Screen;
+        let round: EffectInstance =
+            serde_json::from_str(&serde_json::to_string(&e2).unwrap()).unwrap();
+        assert_eq!(round.blend, BlendMode::Screen);
     }
 
     #[test]

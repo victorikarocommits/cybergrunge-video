@@ -95,7 +95,30 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
             let mix_amt = (e.params[2] / 100.0).clamp(0.0, 1.0);
             DETAIL.with(|d| d.set(detail));
             PARAMS.with(|p| p.set(e.params));
-            if mix_amt < 0.999 && e.kind != EffectKind::GrossBeatFx && e.kind != EffectKind::ChromaKey {
+            if e.blend != BlendMode::Normal {
+                // mesclagem dentro do efeito: compõe o resultado sobre
+                // o frame de entrada. A "Mistura" (params[2]) vira a
+                // opacidade da composição — exceto Gross Beat (corte
+                // seco, params[2] ignorado) e Chroma Key (params[2] é
+                // suavidade), que compõem a 100%.
+                let before = frame.clone();
+                apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
+                let result = frame.clone();
+                *frame = before;
+                let opacity = if e.kind == EffectKind::GrossBeatFx
+                    || e.kind == EffectKind::ChromaKey
+                {
+                    1.0
+                } else {
+                    mix_amt
+                };
+                blend_frames(frame, &result, e.blend, opacity, (t * 24.0) as i64);
+                // blend_frames força alpha 255: restaura o alpha do
+                // resultado (chroma/máscara não vazam transparência)
+                for i in (3..frame.data.len()).step_by(4) {
+                    frame.data[i] = result.data[i];
+                }
+            } else if mix_amt < 0.999 && e.kind != EffectKind::GrossBeatFx && e.kind != EffectKind::ChromaKey {
                 let before = frame.clone();
                 apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
                 for i in 0..frame.data.len() {
@@ -384,6 +407,22 @@ pub fn process_clip_frame(
     timeline_t: f64,
     state: &mut FxState,
 ) {
+    // visualizer desenhado em Rust substitui o frame do FFmpeg
+    // (prévia e exportação passam por aqui)
+    if clip.kind == crate::model::MediaKind::Audio && clip.audio_visual.is_custom() {
+        let src_offset = if clip.reverse {
+            (clip.out_sec - local_t * clip.speed) - clip.in_sec
+        } else {
+            local_t * clip.speed
+        };
+        let (amp, bands) = crate::media::visualizer_levels(
+            &clip.path,
+            clip.in_sec,
+            clip.out_sec - clip.in_sec,
+            src_offset,
+        );
+        draw_visualizer(frame, clip.audio_visual, src_offset, amp, &bands);
+    }
     // recorte livre (crop) antes de tudo
     if clip.crop.iter().any(|v| *v > 0.001) {
         apply_crop(frame, clip.crop);
@@ -2318,6 +2357,409 @@ pub fn demo_frame(w: u32, h: u32, t: f64) -> Frame {
     frame
 }
 
+// ---------- visualizer da música (estilos desenhados em Rust) ----------
+//
+// Fundo preto violeta e roxos do manual. `amp` é a amplitude do
+// áudio real no instante e `bands` são 24 bandas graves→agudos
+// (media::visualizer_levels). Vale igual pra prévia, exportação,
+// miniatura e GERAR, porque todos passam por aqui.
+
+type Rgb = [f32; 3];
+const VIZ_BG: Rgb = [9.0, 9.0, 13.0]; // #09090D
+const VIZ_DEEP: Rgb = [36.0, 33.0, 45.0]; // grafite violeta
+const VIZ_ACCENT: Rgb = [168.0, 85.0, 247.0]; // roxo elétrico
+const VIZ_LIGHT: Rgb = [192.0, 132.0, 252.0]; // roxo claro
+const VIZ_LAV: Rgb = [233.0, 213.0, 255.0]; // lavanda
+
+fn viz_px(frame: &mut Frame, x: i32, y: i32, c: Rgb, alpha: f32) {
+    if x < 0 || y < 0 || x >= frame.w as i32 || y >= frame.h as i32 {
+        return;
+    }
+    let i = ((y as u32 * frame.w + x as u32) * 4) as usize;
+    let a = alpha.clamp(0.0, 1.0);
+    for k in 0..3 {
+        frame.data[i + k] = clamp255(mix(frame.data[i + k] as f32, c[k], a));
+    }
+    frame.data[i + 3] = 255;
+}
+
+fn viz_rect(frame: &mut Frame, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgb, alpha: f32) {
+    let (xa, xb) = (x0.min(x1).floor() as i32, x0.max(x1).ceil() as i32);
+    let (ya, yb) = (y0.min(y1).floor() as i32, y0.max(y1).ceil() as i32);
+    for y in ya..=yb {
+        for x in xa..=xb {
+            viz_px(frame, x, y, c, alpha);
+        }
+    }
+}
+
+fn viz_disc(frame: &mut Frame, cx: f32, cy: f32, r: f32, c: Rgb, alpha: f32) {
+    if r <= 0.5 {
+        return;
+    }
+    let (xa, xb) = ((cx - r).floor() as i32, (cx + r).ceil() as i32);
+    let (ya, yb) = ((cy - r).floor() as i32, (cy + r).ceil() as i32);
+    for y in ya..=yb {
+        for x in xa..=xb {
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            if d <= r {
+                // borda suave de 1px
+                viz_px(frame, x, y, c, alpha * (r - d).clamp(0.0, 1.0));
+            }
+        }
+    }
+}
+
+fn viz_ring(frame: &mut Frame, cx: f32, cy: f32, r: f32, thick: f32, c: Rgb, alpha: f32) {
+    if r <= 1.0 {
+        return;
+    }
+    let outer = r + thick;
+    let (xa, xb) = ((cx - outer).floor() as i32, (cx + outer).ceil() as i32);
+    let (ya, yb) = ((cy - outer).floor() as i32, (cy + outer).ceil() as i32);
+    for y in ya..=yb {
+        for x in xa..=xb {
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            let edge = 1.0 - ((d - r).abs() / thick.max(0.5)).min(1.0);
+            if edge > 0.0 {
+                viz_px(frame, x, y, c, alpha * edge);
+            }
+        }
+    }
+}
+
+fn viz_line(frame: &mut Frame, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, c: Rgb, alpha: f32) {
+    let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+    let steps = (dist * 2.0).ceil().max(1.0) as i32;
+    for s in 0..=steps {
+        let k = s as f32 / steps as f32;
+        viz_disc(frame, mix(x0, x1, k), mix(y0, y1, k), thick, c, alpha);
+    }
+}
+
+/// Banda interpolada em u 0..1 (espelha nas pontas pra radial fechar).
+fn viz_band(bands: &[f32; 24], u: f32) -> f32 {
+    let u = u.rem_euclid(1.0);
+    let pos = u * 23.0;
+    let i = pos.floor() as usize;
+    let f = pos - i as f32;
+    mix(bands[i.min(23)], bands[(i + 1).min(23)], f).clamp(0.0, 1.0)
+}
+
+fn viz_color(k: f32) -> Rgb {
+    // grafite → roxo elétrico → roxo claro → lavanda
+    let k = k.clamp(0.0, 1.0);
+    let (a, b, f) = if k < 0.45 {
+        (VIZ_DEEP, VIZ_ACCENT, k / 0.45)
+    } else if k < 0.8 {
+        (VIZ_ACCENT, VIZ_LIGHT, (k - 0.45) / 0.35)
+    } else {
+        (VIZ_LIGHT, VIZ_LAV, (k - 0.8) / 0.2)
+    };
+    [mix(a[0], b[0], f), mix(a[1], b[1], f), mix(a[2], b[2], f)]
+}
+
+pub fn draw_visualizer(
+    frame: &mut Frame,
+    style: crate::model::AudioVisual,
+    t: f64,
+    amp: f32,
+    bands: &[f32; 24],
+) {
+    use crate::model::AudioVisual as V;
+    let (w, h) = (frame.w as f32, frame.h as f32);
+    if w < 8.0 || h < 8.0 {
+        return;
+    }
+    let t = t.max(0.0) as f32;
+    let amp = amp.clamp(0.0, 1.0);
+    // fundo preto violeta com respiro roxo no centro
+    for y in 0..frame.h as i32 {
+        for x in 0..frame.w as i32 {
+            let dx = (x as f32 - w / 2.0) / w;
+            let dy = (y as f32 - h / 2.0) / h;
+            let glow = (1.0 - (dx * dx + dy * dy).sqrt() * 1.6).clamp(0.0, 1.0);
+            let c = [
+                VIZ_BG[0] + glow * glow * 26.0 * (0.5 + amp),
+                VIZ_BG[1] + glow * glow * 8.0,
+                VIZ_BG[2] + glow * glow * 44.0 * (0.5 + amp),
+            ];
+            viz_px(frame, x, y, c, 1.0);
+        }
+    }
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let min_side = w.min(h);
+
+    match style {
+        V::Wave => {
+            // onda simples: linha grossa ondulando com as bandas
+            let points = 140;
+            let mut prev: Option<(f32, f32)> = None;
+            for i in 0..points {
+                let u = i as f32 / (points - 1) as f32;
+                let v = viz_band(bands, u);
+                let y = cy + (u * 26.0 - t * 7.0).sin() * h * (0.05 + v * 0.30);
+                let x = u * w;
+                if let Some((px, py)) = prev {
+                    viz_line(frame, px, py, x, y, 2.2, VIZ_LIGHT, 0.95);
+                }
+                prev = Some((x, y));
+            }
+        }
+        V::Spectrum => {
+            // espectro: área preenchida subindo das bandas
+            let cols = 72;
+            for i in 0..cols {
+                let u = i as f32 / (cols - 1) as f32;
+                let v = viz_band(bands, u);
+                let x = u * w;
+                let bw = w / cols as f32;
+                viz_rect(frame, x, h * (0.92 - v * 0.78), x + bw, h * 0.92, viz_color(v), 0.75);
+            }
+        }
+        V::Bars => {
+            // barras sólidas simples
+            let cols = 36;
+            for i in 0..cols {
+                let u = i as f32 / (cols - 1) as f32;
+                let v = viz_band(bands, u);
+                let x0 = (i as f32 + 0.2) * w / cols as f32;
+                let x1 = (i as f32 + 0.8) * w / cols as f32;
+                viz_rect(frame, x0, h * (0.90 - v * 0.72), x1, h * 0.90, viz_color(0.3 + v * 0.7), 1.0);
+            }
+        }
+        V::MirrorWave => {
+            // onda espelhada: colunas simétricas em volta do centro
+            let cols = 96;
+            for i in 0..cols {
+                let u = i as f32 / (cols - 1) as f32;
+                let v = viz_band(bands, u) * 0.75
+                    + 0.25 * amp * (u * 22.0 - t * 6.0).sin().abs();
+                let half = (0.04 + v * 0.42) * h;
+                let x = u * w;
+                let bw = (w / cols as f32 * 0.62).max(1.5);
+                viz_rect(frame, x - bw / 2.0, cy - half, x + bw / 2.0, cy + half, viz_color(v), 0.95);
+            }
+            viz_line(frame, 0.0, cy, w, cy, 1.0, VIZ_LAV, 0.5);
+        }
+        V::Equalizer => {
+            // equalizador: barras segmentadas estilo LED + pico
+            let cols = 28;
+            let base = h * 0.88;
+            let top = h * 0.10;
+            for i in 0..cols {
+                let u = i as f32 / (cols - 1) as f32;
+                let v = viz_band(bands, u);
+                let x0 = (i as f32 + 0.18) * w / cols as f32;
+                let x1 = (i as f32 + 0.82) * w / cols as f32;
+                let segs = 18;
+                let lit = (v * segs as f32).ceil() as i32;
+                for s in 0..segs {
+                    let y1 = base - (s as f32 / segs as f32) * (base - top);
+                    let y0 = base - ((s + 1) as f32 / segs as f32) * (base - top);
+                    let on = s < lit;
+                    let c = if on {
+                        viz_color(s as f32 / segs as f32)
+                    } else {
+                        VIZ_DEEP
+                    };
+                    viz_rect(frame, x0, y0 + 1.5, x1, y1 - 1.5, c, if on { 1.0 } else { 0.45 });
+                }
+                if lit > 0 {
+                    let py = base - (lit as f32 / segs as f32) * (base - top) - 4.0;
+                    viz_rect(frame, x0, py, x1, py + 2.5, VIZ_LAV, 0.95);
+                }
+            }
+            viz_line(frame, w * 0.02, base + 3.0, w * 0.98, base + 3.0, 1.2, VIZ_ACCENT, 0.8);
+        }
+        V::TrapNation => {
+            // círculo central pulsando com barras radiais ao redor
+            let r_base = min_side * 0.20;
+            let bars = 72;
+            for i in 0..bars {
+                let u = i as f32 / bars as f32;
+                // espelha o espectro pra fechar o círculo sem emenda
+                let mu = if u < 0.5 { u * 2.0 } else { (1.0 - u) * 2.0 };
+                let v = viz_band(bands, mu);
+                let ang = u * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let r0 = r_base * (1.0 + amp * 0.22) + min_side * 0.035;
+                let r1 = r0 + min_side * (0.02 + v * 0.20);
+                viz_line(
+                    frame,
+                    cx + ang.cos() * r0,
+                    cy + ang.sin() * r0,
+                    cx + ang.cos() * r1,
+                    cy + ang.sin() * r1,
+                    (min_side * 0.006).max(1.4),
+                    viz_color(0.35 + v * 0.65),
+                    0.95,
+                );
+            }
+            // brilho + bolinha central que pulsa na batida
+            viz_disc(frame, cx, cy, r_base * (1.25 + amp * 0.35), VIZ_ACCENT, 0.16);
+            viz_disc(frame, cx, cy, r_base * (1.0 + amp * 0.22), VIZ_DEEP, 1.0);
+            viz_ring(frame, cx, cy, r_base * (1.0 + amp * 0.22), 2.5, VIZ_LIGHT, 1.0);
+            viz_disc(frame, cx, cy, r_base * (0.30 + amp * 0.28), VIZ_ACCENT, 1.0);
+            viz_disc(frame, cx, cy, r_base * (0.13 + amp * 0.12), VIZ_LAV, 1.0);
+        }
+        V::PulseRing => {
+            for k in 0..5 {
+                let phase = (t * 0.55 + k as f32 / 5.0).fract();
+                let r = min_side * (0.08 + phase * 0.42) * (0.75 + amp * 0.5);
+                viz_ring(
+                    frame,
+                    cx,
+                    cy,
+                    r,
+                    2.0 + amp * 3.0,
+                    viz_color(1.0 - phase),
+                    (1.0 - phase) * (0.35 + amp * 0.65),
+                );
+            }
+            viz_disc(frame, cx, cy, min_side * (0.05 + amp * 0.07), VIZ_LAV, 1.0);
+            viz_disc(frame, cx, cy, min_side * (0.10 + amp * 0.10), VIZ_ACCENT, 0.35);
+        }
+        V::RadialBars => {
+            let bars = 90;
+            let rot = t * 0.12;
+            for i in 0..bars {
+                let u = i as f32 / bars as f32;
+                let mu = if u < 0.5 { u * 2.0 } else { (1.0 - u) * 2.0 };
+                let v = viz_band(bands, mu);
+                let ang = u * std::f32::consts::TAU + rot;
+                let r1 = min_side * (0.06 + v * 0.40 + amp * 0.04);
+                viz_line(
+                    frame,
+                    cx + ang.cos() * min_side * 0.045,
+                    cy + ang.sin() * min_side * 0.045,
+                    cx + ang.cos() * r1,
+                    cy + ang.sin() * r1,
+                    1.3,
+                    viz_color(v),
+                    0.9,
+                );
+            }
+            viz_disc(frame, cx, cy, min_side * (0.035 + amp * 0.03), VIZ_LAV, 1.0);
+        }
+        V::Particles => {
+            for i in 0..150i64 {
+                let seed = hash01(i, 77, 5);
+                let ang = seed * std::f32::consts::TAU + t * (0.05 + seed * 0.12);
+                let speed = 0.05 + amp * 0.30 + hash01(i, 78, 5) * 0.08;
+                let dist = ((hash01(i, 79, 5) + t * speed) % 1.0) * min_side * 0.52;
+                let band = viz_band(bands, seed);
+                let x = cx + ang.cos() * dist;
+                let y = cy + ang.sin() * dist * (h / w.max(1.0)).clamp(0.4, 1.4);
+                let r = 1.0 + band * 3.5 + amp * 2.0;
+                viz_disc(frame, x, y, r * 2.2, VIZ_ACCENT, 0.14);
+                viz_disc(frame, x, y, r, viz_color(0.4 + band * 0.6), 0.95);
+            }
+            viz_disc(frame, cx, cy, min_side * (0.04 + amp * 0.06), VIZ_LAV, 0.95);
+        }
+        V::PulseGrid => {
+            let cols = 22;
+            let rows = 13;
+            for gy in 0..rows {
+                for gx in 0..cols {
+                    let u = gx as f32 / (cols - 1) as f32;
+                    let v = gy as f32 / (rows - 1) as f32;
+                    let x = (0.06 + u * 0.88) * w;
+                    let y = (0.10 + v * 0.80) * h;
+                    let d = (((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt() * 2.0).min(1.0);
+                    let wave = ((d * 5.0 - t * 2.2).sin() * 0.5 + 0.5) * amp;
+                    let band = viz_band(bands, u) * (1.0 - (v - 0.5).abs());
+                    let k = (wave * 0.7 + band * 0.6).clamp(0.0, 1.0);
+                    viz_disc(frame, x, y, 1.2 + k * min_side * 0.018, viz_color(k), 0.35 + k * 0.65);
+                }
+            }
+        }
+        V::NeonLine => {
+            let points = 110;
+            let mut prev: Option<(f32, f32)> = None;
+            for i in 0..points {
+                let u = i as f32 / (points - 1) as f32;
+                let v = viz_band(bands, u);
+                let y = cy
+                    + (u * 14.0 - t * 5.0).sin() * h * 0.05 * (0.4 + amp)
+                    - (v - 0.35) * h * 0.34;
+                let x = u * w;
+                if let Some((px, py)) = prev {
+                    viz_line(frame, px, py, x, y, 5.0, VIZ_ACCENT, 0.16);
+                    viz_line(frame, px, py, x, y, 2.4, VIZ_LIGHT, 0.85);
+                    viz_line(frame, px, py, x, y, 1.0, VIZ_LAV, 1.0);
+                }
+                prev = Some((x, y));
+            }
+        }
+        V::ClassicPlayer => {
+            // player clássico: painel com borda, barras em blocos,
+            // picos e barrinha de progresso embaixo
+            let (px0, py0, px1, py1) = (w * 0.07, h * 0.10, w * 0.93, h * 0.90);
+            viz_rect(frame, px0, py0, px1, py1, [21.0, 20.0, 27.0], 0.96);
+            viz_rect(frame, px0, py0, px1, py0 + 3.0, VIZ_ACCENT, 1.0);
+            viz_rect(frame, px0, py1 - 3.0, px1, py1, VIZ_DEEP, 1.0);
+            viz_rect(frame, px0, py0, px0 + 3.0, py1, VIZ_DEEP, 1.0);
+            viz_rect(frame, px1 - 3.0, py0, px1, py1, VIZ_DEEP, 1.0);
+            // "título" em bloquinhos
+            for i in 0..14 {
+                let bw = (px1 - px0) * 0.035;
+                let on = hash01(i, 31, (t * 2.0) as i64) > 0.25;
+                viz_rect(
+                    frame,
+                    px0 + 16.0 + i as f32 * (bw + 4.0),
+                    py0 + 14.0,
+                    px0 + 16.0 + i as f32 * (bw + 4.0) + bw,
+                    py0 + 22.0,
+                    if on { VIZ_LAV } else { VIZ_DEEP },
+                    0.9,
+                );
+            }
+            let cols = 20;
+            let base = py1 - h * 0.14;
+            let top = py0 + h * 0.16;
+            for i in 0..cols {
+                let u = i as f32 / (cols - 1) as f32;
+                let v = viz_band(bands, u);
+                let x0 = px0 + (i as f32 + 0.15) * (px1 - px0) / cols as f32;
+                let x1 = px0 + (i as f32 + 0.85) * (px1 - px0) / cols as f32;
+                let segs = 12;
+                let lit = (v * segs as f32).ceil() as i32;
+                for s in 0..segs {
+                    let y1 = base - (s as f32 / segs as f32) * (base - top);
+                    let y0 = base - ((s + 1) as f32 / segs as f32) * (base - top);
+                    let on = s < lit;
+                    viz_rect(
+                        frame,
+                        x0,
+                        y0 + 2.0,
+                        x1,
+                        y1 - 2.0,
+                        if on { viz_color(s as f32 / segs as f32) } else { VIZ_DEEP },
+                        if on { 1.0 } else { 0.5 },
+                    );
+                }
+            }
+            // progresso fake determinístico + botão play
+            let prog = (t / 30.0).fract();
+            viz_rect(frame, px0 + 16.0, py1 - h * 0.085, px1 - 16.0, py1 - h * 0.085 + 5.0, VIZ_DEEP, 1.0);
+            viz_rect(
+                frame,
+                px0 + 16.0,
+                py1 - h * 0.085,
+                px0 + 16.0 + (px1 - px0 - 32.0) * prog,
+                py1 - h * 0.085 + 5.0,
+                VIZ_LIGHT,
+                1.0,
+            );
+            let (bx, by) = (px0 + 26.0, py1 - h * 0.045);
+            for row in 0..9 {
+                let shrink = (row as f32 - 4.0).abs();
+                viz_rect(frame, bx, by - 9.0 + row as f32 * 2.0, bx + 14.0 - shrink * 2.6, by - 7.0 + row as f32 * 2.0, VIZ_LAV, 0.95);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2345,6 +2787,43 @@ mod tests {
         }
         blend_frames(&mut base, &over, BlendMode::Normal, 1.0, 0);
         assert_eq!(&base.data[0..3], &[10, 20, 30]);
+    }
+
+    #[test]
+    fn effect_blend_screen_multiply() {
+        // frame sintético uniforme; efeito que clareia (ExposureFx)
+        let mk = || {
+            let mut f = Frame::new(16, 16);
+            for px in f.data.chunks_exact_mut(4) {
+                px.copy_from_slice(&[100, 100, 100, 255]);
+            }
+            f
+        };
+        let run = |blend: BlendMode| {
+            let mut f = mk();
+            let mut e = EffectInstance::new(EffectKind::ExposureFx, 40.0);
+            e.blend = blend;
+            let mut state = FxState::default();
+            apply_effects(&mut f, &[e], 0.0, &mut state);
+            f.data[0]
+        };
+        let normal = run(BlendMode::Normal);
+        let screen = run(BlendMode::Screen);
+        let multiply = run(BlendMode::Multiply);
+        assert_ne!(screen, normal);
+        assert_ne!(multiply, normal);
+        // esperado: resultado do efeito composto sobre o original 100
+        let exp_screen = (255.0 - (255.0 - 100.0) * (255.0 - normal as f32) / 255.0) as i32;
+        let exp_multiply = (100.0 * normal as f32 / 255.0) as i32;
+        assert!((screen as i32 - exp_screen).abs() <= 1, "screen {screen} vs {exp_screen}");
+        assert!((multiply as i32 - exp_multiply).abs() <= 1, "multiply {multiply} vs {exp_multiply}");
+        // alpha preservado
+        let mut f = mk();
+        let mut e = EffectInstance::new(EffectKind::ChromaKey, 100.0);
+        e.blend = BlendMode::Screen;
+        let mut state = FxState::default();
+        apply_effects(&mut f, &[e], 0.0, &mut state);
+        assert_eq!(f.data[3], 255);
     }
 
     #[test]
@@ -2432,5 +2911,29 @@ mod tests {
         apply_effects(&mut a, &fx, 1.3, &mut FxState::default());
         apply_effects(&mut b, &fx, 1.3, &mut FxState::default());
         assert_eq!(a.data, b.data);
+    }
+    #[test]
+    fn every_visualizer_style_draws_something_different() {
+        let mut bands = [0.0f32; 24];
+        for (i, b) in bands.iter_mut().enumerate() {
+            *b = 0.25 + 0.7 * ((i as f32 * 1.7).sin() * 0.5 + 0.5);
+        }
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for &style in crate::model::AudioVisual::all() {
+            let mut f = Frame::new(320, 180);
+            draw_visualizer(&mut f, style, 1.37, 0.8, &bands);
+            let lit = f
+                .data
+                .chunks_exact(4)
+                .filter(|px| px[0] > 60 || px[2] > 90)
+                .count();
+            assert!(lit > 300, "{style:?} desenhou só {lit} pixels acesos");
+            assert!(
+                seen.iter().all(|prev| prev != &f.data),
+                "{style:?} ficou igual a outro estilo"
+            );
+            seen.push(f.data);
+        }
+        assert_eq!(seen.len(), 12);
     }
 }

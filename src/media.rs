@@ -3,7 +3,7 @@
 
 use crate::effects::Frame;
 use crate::model::{AudioVisual, Clip, FitMode, MediaKind, IMAGE_EXTS};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
@@ -249,6 +249,11 @@ pub fn decode_command(spec: &DecodeSpec) -> Command {
             AudioVisual::Bars => format!(
                 "showfreqs=s={w}x{h}:mode=bar:ascale=log:fscale=log:colors=magenta|cyan,fps={fps:.4}"
             ),
+            // estilos novos: frame base barato, o desenho de verdade
+            // é feito em Rust por cima (process_clip_frame)
+            _ => format!(
+                "showwaves=s={w}x{h}:mode=cline:rate={fps:.4}:colors=magenta|cyan"
+            ),
         };
         let zoom = if clip.crop_zoom > 1.01 {
             format!(",crop=iw/{:.3}:ih/{:.3},scale={w}:{h}", clip.crop_zoom, clip.crop_zoom)
@@ -298,7 +303,23 @@ pub fn thumbnail(clip: &Clip) -> Option<Frame> {
     };
     let out = decode_command(&spec).output().ok()?;
     if out.stdout.len() == 192 * 108 * 4 {
-        Some(Frame { w: 192, h: 108, data: out.stdout })
+        let mut frame = Frame { w: 192, h: 108, data: out.stdout };
+        if clip.kind == MediaKind::Audio && clip.audio_visual.is_custom() {
+            let (amp, bands) = visualizer_levels(
+                &clip.path,
+                clip.in_sec,
+                clip.out_sec - clip.in_sec,
+                at - clip.in_sec,
+            );
+            crate::effects::draw_visualizer(
+                &mut frame,
+                clip.audio_visual,
+                at - clip.in_sec,
+                amp,
+                &bands,
+            );
+        }
+        Some(frame)
     } else {
         None
     }
@@ -316,11 +337,32 @@ pub fn extract_frame_png(clip: &Clip, source_t: f64, w: u32, h: u32, out: &Path)
         frames: Some(1),
         reverse: false,
     };
-    let output = decode_command(&spec)
+    let mut output = decode_command(&spec)
         .output()
         .map_err(|e| format!("ffmpeg não rodou: {e}"))?;
     if output.stdout.len() != (w * h * 4) as usize {
         return Err("não consegui extrair o frame".into());
+    }
+    if clip.kind == MediaKind::Audio && clip.audio_visual.is_custom() {
+        let mut frame = Frame {
+            w,
+            h,
+            data: std::mem::take(&mut output.stdout),
+        };
+        let (amp, bands) = visualizer_levels(
+            &clip.path,
+            clip.in_sec,
+            clip.out_sec - clip.in_sec,
+            source_t - clip.in_sec,
+        );
+        crate::effects::draw_visualizer(
+            &mut frame,
+            clip.audio_visual,
+            source_t - clip.in_sec,
+            amp,
+            &bands,
+        );
+        output.stdout = frame.data;
     }
     // BMP 32-bit simples (sem precisar de encoder de PNG)
     let mut bmp: Vec<u8> = Vec::with_capacity(54 + output.stdout.len());
@@ -963,34 +1005,226 @@ pub fn generate_countdown(w: u32, h: u32) -> Result<PathBuf, String> {
     )
 }
 
-/// Visualizer da música: espectro roxo sobre preto, com o áudio junto.
-pub fn generate_visualizer(audio: &Path, w: u32, h: u32) -> Result<PathBuf, String> {
+/// Visualizer da música no estilo escolhido, com o áudio junto.
+/// Estilos novos são desenhados em Rust (mesmo desenho da prévia)
+/// e encodados via pipe; os três clássicos vão de filtro FFmpeg.
+pub fn generate_visualizer(
+    audio: &Path,
+    w: u32,
+    h: u32,
+    style: AudioVisual,
+) -> Result<PathBuf, String> {
     let out = gen_dir().join(format!("visualizer-{}.mp4", stamp()));
-    let filter = format!(
-        "[0:a]showspectrum=s={w}x{h}:mode=combined:color=intensity:scale=log:stop=12000[v]"
+    if !style.is_custom() {
+        let visual = match style {
+            AudioVisual::Wave => {
+                format!("showwaves=s={w}x{h}:mode=cline:rate=30:colors=magenta|cyan")
+            }
+            AudioVisual::Bars => {
+                format!("showfreqs=s={w}x{h}:mode=bar:ascale=log:fscale=log:colors=magenta|cyan,fps=30")
+            }
+            _ => format!(
+                "showspectrum=s={w}x{h}:mode=combined:color=intensity:scale=log:stop=12000"
+            ),
+        };
+        return run_ffmpeg(
+            &[
+                "-i".into(),
+                audio.to_string_lossy().into_owned(),
+                "-filter_complex".into(),
+                format!("[0:a]{visual}[v]"),
+                "-map".into(),
+                "[v]".into(),
+                "-map".into(),
+                "0:a".into(),
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-crf".into(),
+                "20".into(),
+                "-c:a".into(),
+                "aac".into(),
+                "-shortest".into(),
+            ],
+            &out,
+        );
+    }
+    let dur = probe(audio).map(|i| i.duration).unwrap_or(0.0);
+    if dur <= 0.1 {
+        return Err("não consegui ler a duração da música pro visualizer".into());
+    }
+    let fps = 30.0f64;
+    let frames = (dur * fps).ceil() as u64;
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args([
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &format!("{w}x{h}"),
+        "-r",
+        "30",
+        "-i",
+        "-",
+        "-i",
+    ])
+    .arg(audio)
+    .args([
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+    ])
+    .arg(&out)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("ffmpeg não rodou: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("sem pipe pro ffmpeg")?;
+    let mut frame = Frame::new(w, h);
+    for i in 0..frames {
+        let t = i as f64 / fps;
+        let (amp, bands) = visualizer_levels(audio, 0.0, dur, t);
+        crate::effects::draw_visualizer(&mut frame, style, t, amp, &bands);
+        if stdin.write_all(&frame.data).is_err() {
+            break;
+        }
+    }
+    drop(stdin);
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() && out.is_file() {
+        Ok(out)
+    } else {
+        Err("não consegui gerar o visualizer".into())
+    }
+}
+
+
+/// Níveis do visualizer: amplitude 0..1 + 24 bandas (graves→agudos)
+/// do áudio real no instante `offset` (segundos desde `start`).
+/// O PCM mono fica em cache por arquivo/trecho, então prévia e
+/// exportação só decodificam uma vez. Se o FFmpeg falhar, devolve
+/// um pulso determinístico pelo tempo pra não ficar tela morta.
+pub fn visualizer_levels(
+    path: &Path,
+    start: f64,
+    len: f64,
+    offset: f64,
+) -> (f32, [f32; 24]) {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<f32>>>>> = OnceLock::new();
+    let key = format!(
+        "{}|{:.2}|{:.2}",
+        path.to_string_lossy(),
+        start,
+        len.min(900.0)
     );
-    run_ffmpeg(
-        &[
-            "-i".into(),
-            audio.to_string_lossy().into_owned(),
-            "-filter_complex".into(),
-            filter,
-            "-map".into(),
-            "[v]".into(),
-            "-map".into(),
-            "0:a".into(),
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "veryfast".into(),
-            "-crf".into(),
-            "20".into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-shortest".into(),
-        ],
-        &out,
+    let pcm = {
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let hit = cache.lock().ok().and_then(|c| c.get(&key).cloned());
+        match hit {
+            Some(p) => p,
+            None => {
+                let decoded = decode_pcm_mono(path, start, len.min(900.0))
+                    .unwrap_or_default();
+                let arc = Arc::new(decoded);
+                if let Ok(mut c) = cache.lock() {
+                    if c.len() > 8 {
+                        c.clear();
+                    }
+                    c.insert(key, arc.clone());
+                }
+                arc
+            }
+        }
+    };
+    levels_from_pcm(&pcm, 22050.0, offset)
+}
+
+fn decode_pcm_mono(path: &Path, start: f64, len: f64) -> Option<Vec<f32>> {
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args([
+        "-v",
+        "error",
+        "-ss",
+        &format!("{start:.3}"),
+        "-t",
+        &format!("{:.3}", len.max(0.1)),
+        "-i",
+    ])
+    .arg(path)
+    .args(["-vn", "-ac", "1", "-ar", "22050", "-f", "s16le", "-"]);
+    hide_console(&mut cmd);
+    let out = cmd.output().ok()?;
+    if !out.status.success() || out.stdout.len() < 2048 {
+        return None;
+    }
+    Some(
+        out.stdout
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+            .collect(),
     )
+}
+
+/// Amplitude + bandas (Goertzel em frequências log 40Hz–9kHz)
+/// de uma janela de PCM centrada em `offset`.
+pub fn levels_from_pcm(pcm: &[f32], sr: f64, offset: f64) -> (f32, [f32; 24]) {
+    let mut bands = [0.0f32; 24];
+    if pcm.len() < 2048 {
+        // sem áudio legível: pulso determinístico pelo tempo
+        let t = offset.max(0.0) as f32;
+        let amp = 0.45 + 0.35 * (t * 7.3).sin().abs() * (t * 1.7).sin().abs();
+        for (i, b) in bands.iter_mut().enumerate() {
+            *b = (amp * (0.55 + 0.45 * (t * (2.0 + i as f32 * 0.9) + i as f32).sin().abs()))
+                .clamp(0.0, 1.0);
+        }
+        return (amp.clamp(0.0, 1.0), bands);
+    }
+    let center = ((offset.max(0.0) * sr) as usize).min(pcm.len() - 1);
+    let win = 2048usize;
+    let start = center.saturating_sub(win / 2).min(pcm.len() - win.min(pcm.len()));
+    let seg = &pcm[start..(start + win).min(pcm.len())];
+    let rms = (seg.iter().map(|x| x * x).sum::<f32>() / seg.len() as f32).sqrt();
+    let amp = (rms * 3.2).clamp(0.0, 1.0);
+    for (i, b) in bands.iter_mut().enumerate() {
+        // 40Hz → 9kHz em escala log
+        let freq = 40.0f64 * (9000.0f64 / 40.0).powf(i as f64 / 23.0);
+        let w = 2.0 * std::f64::consts::PI * freq / sr;
+        let coeff = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for (n, &x) in seg.iter().enumerate() {
+            // janela de Hann pra não vazar tanto entre bandas
+            let hann = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / seg.len() as f64).cos();
+            let s0 = x as f64 * hann + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+        let mag = (power.sqrt() / seg.len() as f64) as f32;
+        *b = (mag * 14.0).clamp(0.0, 1.0);
+    }
+    (amp, bands)
 }
 
 /// Detecção de batidas: PCM mono 22050Hz, onset por energia em

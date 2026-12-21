@@ -33,21 +33,73 @@ use std::time::{Duration, Instant};
 static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xA855F7);
 /// Cada atualização tem número e nome (estilo Hydra Launcher):
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
-const RELEASE_NAME: &str = "Eyesync";
+const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Menu do botão direito corrigido: não some mais ao sair do clipe; desvincular áudio funciona (A2/A3).",
-    "Ctrl+arrastar seleciona vários clipes; A2/A3 tocam na prévia; altura das trilhas ajustável.",
-    "Preset sincronizado na batida (escolhe o clipe da música) e botão de mutar por clipe.",
+    "Mesclagem dentro de todos os efeitos, com preview no hover.",
+    "12 visualizers: Trap Nation, Equalizador, Player Clássico e mais.",
+    "8 presets novos com Gross Beat e o efeito Glitch virou Max Headroom.",
+    "Botões retos, zoom e tema salvos, 3 temas roxos (um claro).",
 ];
+
+/// Preferências da interface que sobrevivem entre aberturas:
+/// tema, cor de destaque e zoom, em .cgv-prefs.json ao lado do exe.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Prefs {
+    #[serde(default)]
+    theme: u8,
+    #[serde(default = "default_accent_rgb")]
+    accent_rgb: u32,
+    #[serde(default = "default_ui_zoom")]
+    zoom: f32,
+}
+fn default_accent_rgb() -> u32 { 0xA855F7 }
+fn default_ui_zoom() -> f32 { 1.0 }
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { theme: 0, accent_rgb: default_accent_rgb(), zoom: default_ui_zoom() }
+    }
+}
+/// Lê as prefs e aplica tema/destaque nos atômicos; devolve o zoom.
+/// Arquivo ausente ou corrompido = padrão, sem quebrar a abertura.
+fn load_prefs() -> f32 {
+    let prefs: Prefs = exe_dir()
+        .and_then(|d| std::fs::read_to_string(d.join(".cgv-prefs.json")).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    THEME.store(prefs.theme.min(6), Ordering::Relaxed);
+    ACCENT_RGB.store(prefs.accent_rgb & 0xFF_FFFF, Ordering::Relaxed);
+    if prefs.zoom.is_finite() { prefs.zoom.clamp(0.6, 1.8) } else { 1.0 }
+}
+fn save_prefs(zoom: f32) {
+    let prefs = Prefs {
+        theme: theme(),
+        accent_rgb: ACCENT_RGB.load(Ordering::Relaxed),
+        zoom: zoom.clamp(0.6, 1.8),
+    };
+    if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
+        let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
+    }
+}
+/// Zoom da interface + persistência (todo caminho de zoom passa aqui).
+fn set_ui_zoom(ctx: &egui::Context, z: f32) {
+    let z = z.clamp(0.6, 1.8);
+    ctx.set_zoom_factor(z);
+    save_prefs(z);
+}
 
 fn accent() -> egui::Color32 {
     let v = ACCENT_RGB.load(Ordering::Relaxed);
     egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 // Temas (configurações): 0 roxo escuro, 1 claro, 2 preto puro,
-// 3 verde terminal, 4 azul noite
+// 3 verde terminal, 4 azul noite, 5 roxo profundo, 6 roxo claro.
+// Os três roxos: escuro (manual), profundo (violeta saturado) e
+// claro (lavanda, texto escuro). Índices antigos não mudam pra
+// preferência salva continuar valendo.
 static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 fn theme() -> u8 { THEME.load(Ordering::Relaxed) }
+/// Temas de fundo claro (base Visuals::light): claro e roxo claro.
+fn theme_is_light() -> bool { matches!(theme(), 1 | 6) }
 fn rgb(v: u32) -> egui::Color32 {
     egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
@@ -58,6 +110,10 @@ fn palette() -> [u32; 8] {
         2 => [0x000000, 0x0A0A0A, 0x161616, 0x262626, 0xF5F5F5, 0x9A9A9A, 0xC084FC, 0xE9D5FF],
         3 => [0x041007, 0x081A0E, 0x0E2A16, 0x1B4426, 0xD8FFE2, 0x7FB98E, 0x4AFF8C, 0xB6FFCB],
         4 => [0x050A14, 0x0A1424, 0x12203A, 0x1E3355, 0xE6F0FF, 0x8AA3C4, 0x22D3EE, 0xBDEFFF],
+        // roxo profundo: violeta escuro e saturado, texto quase branco
+        5 => [0x0D0218, 0x1B0B2E, 0x2A1450, 0x45237A, 0xF5EEFF, 0xC4AEE0, 0xD8B4FE, 0xEDE9FE],
+        // roxo claro: fundo lavanda, texto roxo bem escuro (contraste alto)
+        6 => [0xEFE7FB, 0xF8F4FF, 0xE4D7F7, 0xC9B3E8, 0x2A1245, 0x5F4A7A, 0x7C3AED, 0x5B21B6],
         _ => [0x09090D, 0x15141B, 0x24212D, 0x2E2A38, 0xF2F0F5, 0xA7A1B2, 0xC084FC, 0xE9D5FF],
     }
 }
@@ -172,9 +228,12 @@ struct App {
     snap_guide: Option<f32>,
     /// Preview de mesclagem no hover: (clipe, modo) sem aplicar.
     blend_preview: Option<(usize, BlendMode)>,
+    /// Preview de mesclagem de efeito no hover: (clipe, efeito, modo).
+    fx_blend_preview: Option<(usize, usize, BlendMode)>,
     extra_selected: Vec<usize>,
     // GERAR / beat sync / presets do usuário / autosave / fila
     gen_text: String,
+    gen_visual: AudioVisual,
     gen_rx: Option<Receiver<Result<PathBuf, String>>>,
     beat_markers: Vec<f64>,
     beat_bpm: f64,
@@ -305,8 +364,10 @@ impl App {
             overlay_previews: std::collections::HashMap::new(),
             snap_guide: None,
             blend_preview: None,
+            fx_blend_preview: None,
             extra_selected: Vec::new(),
             gen_text: String::new(),
+            gen_visual: AudioVisual::TrapNation,
             gen_rx: None,
             beat_markers: Vec::new(),
             beat_bpm: 0.0,
@@ -546,6 +607,7 @@ impl App {
         }
         let (w, h) = self.project.format.export_size(false);
         let text = self.gen_text.trim().to_string();
+        let gen_visual = self.gen_visual;
         let audio_path = self
             .selected
             .filter(|&i| i < self.project.clips.len())
@@ -566,7 +628,7 @@ impl App {
                 1 => media::generate_background(w, h),
                 2 => media::generate_countdown(w, h),
                 3 => media::generate_text_clip(&text, w, h),
-                _ => media::generate_visualizer(&audio_path.unwrap(), w, h),
+                _ => media::generate_visualizer(&audio_path.unwrap(), w, h, gen_visual),
             };
             let _ = tx.send(r);
         });
@@ -1256,9 +1318,17 @@ impl App {
         let Some((clip_id, timeline_t, local_t, raw)) = &self.raw_frame else {
             return;
         };
-        let Some(clip) = self.project.clips.iter().find(|c| c.id == *clip_id).cloned() else {
+        let Some(mut clip) = self.project.clips.iter().find(|c| c.id == *clip_id).cloned() else {
             return;
         };
+        // hover de mesclagem de efeito: troca só no clone da prévia
+        if let Some((ci, ei, mode)) = self.fx_blend_preview {
+            if self.project.clips.get(ci).map(|c| c.id) == Some(clip.id) {
+                if let Some(e) = clip.effects.get_mut(ei) {
+                    e.blend = mode;
+                }
+            }
+        }
         let sig = {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
@@ -1269,6 +1339,7 @@ impl App {
             for e in &clip.effects {
                 (e.intensity as i32).hash(&mut hasher);
                 e.enabled.hash(&mut hasher);
+                format!("{:?}", e.blend).hash(&mut hasher);
                 for p in e.params {
                     (p as i32).hash(&mut hasher);
                 }
@@ -1279,6 +1350,7 @@ impl App {
             clip.text.hash(&mut hasher);
             self.project.overlays_at(*timeline_t).len().hash(&mut hasher);
             format!("{:?}", self.blend_preview).hash(&mut hasher);
+            format!("{:?}", self.fx_blend_preview).hash(&mut hasher);
             format!("{:x}", hasher.finish())
         };
         if sig == self.last_sig {
@@ -1312,6 +1384,14 @@ impl App {
                 }
             };
             if let Some(mut over) = over {
+                let mut oclip = oclip;
+                if let Some((ci, ei, mode)) = self.fx_blend_preview {
+                    if ci == idx {
+                        if let Some(e) = oclip.effects.get_mut(ei) {
+                            e.blend = mode;
+                        }
+                    }
+                }
                 let mut st = effects::FxState::default();
                 effects::process_clip_frame(&mut over, &oclip, local, t, &mut st);
                 let mode = match self.blend_preview {
@@ -1356,8 +1436,13 @@ impl App {
 
     fn apply_preset(&mut self, idx: usize) {
         let preset = &presets()[idx];
-        let fx: Vec<EffectInstance> =
+        let mut fx: Vec<EffectInstance> =
             preset.effects.iter().map(|(k, i)| EffectInstance::new(*k, *i)).collect();
+        for (i, params) in preset.params {
+            if let Some(e) = fx.get_mut(*i) {
+                e.params = *params;
+            }
+        }
         if let Some(sel) = self.selected {
             if sel < self.project.clips.len() {
                 self.snapshot();
@@ -1848,15 +1933,15 @@ impl App {
                         if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close(); }
                         ui.separator();
                         if ui.button("Zoom da interface +").clicked() {
-                            ctx.set_zoom_factor((ctx.zoom_factor() * 1.1).clamp(0.6, 1.8));
+                            set_ui_zoom(ctx, ctx.zoom_factor() * 1.1);
                             ui.close();
                         }
                         if ui.button("Zoom da interface -").clicked() {
-                            ctx.set_zoom_factor((ctx.zoom_factor() / 1.1).clamp(0.6, 1.8));
+                            set_ui_zoom(ctx, ctx.zoom_factor() / 1.1);
                             ui.close();
                         }
                         if ui.button("Zoom da interface 100%").clicked() {
-                            ctx.set_zoom_factor(1.0);
+                            set_ui_zoom(ctx, 1.0);
                             ui.close();
                         }
                     });
@@ -2067,7 +2152,7 @@ impl App {
                         (1, "Fundo animado", "gradiente roxo que respira + grão, 5s"),
                         (2, "Contagem regressiva", "5, 4, 3, 2, 1 em roxo"),
                         (3, "Texto animado", "texto subindo sobre fundo escuro, 4s"),
-                        (4, "Visualizer da música", "espectro do clipe de áudio selecionado"),
+                        (4, "Visualizer da música", "estilo escolhido abaixo, do clipe de áudio selecionado"),
                     ] {
                         let btn = egui::Button::new(
                             egui::RichText::new(format!("{name}\n{desc}")).size(12.0).color(text()),
@@ -2082,6 +2167,23 @@ impl App {
                             }
                         }
                         ui.add_space(4.0);
+                        if kind == 4 {
+                            ui.horizontal(|ui| {
+                                ui.label("Estilo");
+                                egui::ComboBox::from_id_salt("gen-visual")
+                                    .selected_text(self.gen_visual.label())
+                                    .show_ui(ui, |ui| {
+                                        for &style in AudioVisual::all() {
+                                            ui.selectable_value(
+                                                &mut self.gen_visual,
+                                                style,
+                                                style.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.add_space(4.0);
+                        }
                         if kind == 3 {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.gen_text)
@@ -2186,7 +2288,7 @@ impl App {
                             );
                             resp.dnd_set_drag_payload(i);
                             let painter = ui.painter_at(rect);
-                            painter.rect_filled(rect, 2.0, panel2());
+                            painter.rect_filled(rect, 0.0, panel2());
                             if let Some(tex) = self.thumbs.get(&clip.id) {
                                 painter.image(
                                     tex.id(),
@@ -2205,7 +2307,7 @@ impl App {
                             }
                             painter.rect_stroke(
                                 rect,
-                                2.0,
+                                0.0,
                                 egui::Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, if selected { accent() } else { border() }),
                                 egui::StrokeKind::Inside,
                             );
@@ -2894,15 +2996,15 @@ impl App {
                                     ui.label("Visual da música");
                                     let before = clip.audio_visual;
                                     egui::ComboBox::from_id_salt("audiovisual")
-                                        .selected_text(match clip.audio_visual {
-                                            AudioVisual::Wave => "onda",
-                                            AudioVisual::Spectrum => "espectro",
-                                            AudioVisual::Bars => "barras",
-                                        })
+                                        .selected_text(clip.audio_visual.label())
                                         .show_ui(ui, |ui| {
-                                            ui.selectable_value(&mut clip.audio_visual, AudioVisual::Wave, "onda");
-                                            ui.selectable_value(&mut clip.audio_visual, AudioVisual::Spectrum, "espectro");
-                                            ui.selectable_value(&mut clip.audio_visual, AudioVisual::Bars, "barras");
+                                            for &style in AudioVisual::all() {
+                                                ui.selectable_value(
+                                                    &mut clip.audio_visual,
+                                                    style,
+                                                    style.label(),
+                                                );
+                                            }
                                         });
                                     restart |= clip.audio_visual != before;
                                 });
@@ -3028,7 +3130,7 @@ impl App {
                         for i in 0..clip.effects.len() {
                             let row = egui::Frame::default()
                                 .fill(if self.effect_drag == Some(i) { panel2() } else { bg() })
-                                .corner_radius(egui::CornerRadius::same(7))
+                                .corner_radius(egui::CornerRadius::ZERO)
                                 .inner_margin(egui::Margin::same(6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -3129,6 +3231,37 @@ impl App {
                                             );
                                         });
                                     }
+                                    // mesclagem dentro do efeito, com
+                                    // preview no hover igual à do clipe
+                                    ui.horizontal(|ui| {
+                                        ui.label("Mesclagem");
+                                        let mut hovered: Option<BlendMode> = None;
+                                        let mut clicked: Option<BlendMode> = None;
+                                        egui::ComboBox::from_id_salt(format!("fx-blend-{sel}-{i}"))
+                                            .selected_text(clip.effects[i].blend.label())
+                                            .show_ui(ui, |ui| {
+                                                for &b in BlendMode::all() {
+                                                    let resp = ui.selectable_label(
+                                                        clip.effects[i].blend == b,
+                                                        b.label(),
+                                                    );
+                                                    if resp.hovered() {
+                                                        hovered = Some(b);
+                                                    }
+                                                    if resp.clicked() {
+                                                        clicked = Some(b);
+                                                    }
+                                                }
+                                            });
+                                        if let Some(b) = clicked {
+                                            clip.effects[i].blend = b;
+                                            self.fx_blend_preview = None;
+                                        } else if let Some(b) = hovered {
+                                            self.fx_blend_preview = Some((sel, i, b));
+                                        } else if matches!(self.fx_blend_preview, Some((ci, ei, _)) if ci == sel && ei == i) {
+                                            self.fx_blend_preview = None;
+                                        }
+                                    });
                                 });
                             new_rects.push(row.response.rect);
                             ui.add_space(3.0);
@@ -3236,7 +3369,7 @@ impl App {
                 };
                 let (rect, resp) = ui.allocate_exact_size(size, sense);
                 let painter = ui.painter();
-                painter.rect_filled(rect, 2.0, egui::Color32::BLACK);
+                painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
                 if let Some(tex) = &self.texture {
                     painter.image(
                         tex.id(),
@@ -3247,7 +3380,7 @@ impl App {
                 }
                 painter.rect_stroke(
                     rect,
-                    2.0,
+                    0.0,
                     egui::Stroke::new(1.0_f32, border()),
                     egui::StrokeKind::Inside,
                 );
@@ -3509,7 +3642,7 @@ impl App {
             let t_of = |x: f32| ((x - origin.x - pad) / zoom) as f64;
 
             // fundo + régua
-            painter.rect_filled(rect, 2.0, bg());
+            painter.rect_filled(rect, 0.0, bg());
             let ruler = egui::Rect::from_min_size(origin, egui::vec2(content_w, 24.0));
             painter.rect_filled(ruler, 0.0, panel());
             let step = [0.5f64, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
@@ -3597,7 +3730,7 @@ impl App {
                 let marked = selected || self.extra_selected.contains(&i);
                 painter.rect_filled(
                     crect,
-                    2.0,
+                    0.0,
                     if clip.muted {
                         egui::Color32::from_rgb(0x2A, 0x2A, 0x30)
                     } else {
@@ -3654,7 +3787,7 @@ impl App {
                     );
                     painter.rect_filled(
                         mrect,
-                        2.0,
+                        0.0,
                         if clip.muted { accent() } else { egui::Color32::from_black_alpha(170) },
                     );
                     painter.text(
@@ -3679,7 +3812,7 @@ impl App {
                 }
                 painter.rect_stroke(
                     crect,
-                    3.0,
+                    0.0,
                     egui::Stroke::new(
                         if marked { 2.0_f32 } else { 1.0_f32 },
                         if marked { accent() } else { border() },
@@ -4451,10 +4584,19 @@ impl App {
                 ui.set_min_width(320.0);
                 section(ui, "TEMA");
                 ui.horizontal_wrapped(|ui| {
-                    for (i, name) in ["Roxo escuro", "Claro", "Preto puro", "Verde terminal", "Azul noite"].iter().enumerate() {
-                        if ui.selectable_label(theme() == i as u8, *name).clicked() {
-                            THEME.store(i as u8, Ordering::Relaxed);
+                    for (i, name) in [
+                        (0u8, "Roxo escuro"),
+                        (5, "Roxo profundo"),
+                        (6, "Roxo claro"),
+                        (1, "Claro"),
+                        (2, "Preto puro"),
+                        (3, "Verde terminal"),
+                        (4, "Azul noite"),
+                    ] {
+                        if ui.selectable_label(theme() == i, name).clicked() {
+                            THEME.store(i, Ordering::Relaxed);
                             style(ctx);
+                            save_prefs(ctx.zoom_factor());
                         }
                     }
                 });
@@ -4476,6 +4618,7 @@ impl App {
                         if ui.add(btn).on_hover_text(name).clicked() {
                             ACCENT_RGB.store(rgb, Ordering::Relaxed);
                             style(ctx);
+                            save_prefs(ctx.zoom_factor());
                         }
                     }
                 });
@@ -4485,7 +4628,7 @@ impl App {
                     ui.label("Zoom da interface");
                     let mut z = ctx.zoom_factor();
                     if ui.add(egui::Slider::new(&mut z, 0.6..=1.8).suffix("x")).changed() {
-                        ctx.set_zoom_factor(z);
+                        set_ui_zoom(ctx, z);
                     }
                 });
                 ui.label(egui::RichText::new("atalho: Ctrl + scroll do mouse").small().color(muted()));
@@ -4618,16 +4761,16 @@ impl App {
         });
         if ctrl && scroll.abs() > 0.5 {
             let z = (ctx.zoom_factor() * (1.0 + scroll.signum() * 0.1)).clamp(0.6, 1.8);
-            ctx.set_zoom_factor(z);
+            set_ui_zoom(ctx, z);
             self.status = format!("zoom da interface: {:.0}%", z * 100.0);
         } else if ctrl && plus {
             let z = (ctx.zoom_factor() * 1.1).clamp(0.6, 1.8);
-            ctx.set_zoom_factor(z);
+            set_ui_zoom(ctx, z);
         } else if ctrl && minus {
             let z = (ctx.zoom_factor() / 1.1).clamp(0.6, 1.8);
-            ctx.set_zoom_factor(z);
+            set_ui_zoom(ctx, z);
         } else if ctrl && zero {
-            ctx.set_zoom_factor(1.0);
+            set_ui_zoom(ctx, 1.0);
         }
         if ctx.wants_keyboard_input() {
             return;
@@ -4986,7 +5129,7 @@ impl eframe::App for App {
             painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(140));
             painter.rect_stroke(
                 rect.shrink(18.0),
-                6.0,
+                0.0,
                 egui::Stroke::new(2.5_f32, accent()),
                 egui::StrokeKind::Inside,
             );
@@ -5063,10 +5206,10 @@ impl eframe::App for App {
 }
 
 fn style(ctx: &egui::Context) {
-    // Manual Purple Cybergrunge: componentes retos (raio 2–4px),
+    // Manual Purple Cybergrunge: componentes retos (raio zero —
     // espaçamento em múltiplos de 4, sem sombra forte nem gradiente,
     // roxo elétrico só em seleção/ação principal/foco.
-    let mut visuals = if theme() == 1 { egui::Visuals::light() } else { egui::Visuals::dark() };
+    let mut visuals = if theme_is_light() { egui::Visuals::light() } else { egui::Visuals::dark() };
     visuals.panel_fill = panel();
     visuals.window_fill = panel();
     visuals.extreme_bg_color = bg();
@@ -5076,7 +5219,8 @@ fn style(ctx: &egui::Context) {
     visuals.hyperlink_color = accent_light();
     visuals.selection.bg_fill = accent();
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, lavender());
-    visuals.window_corner_radius = egui::CornerRadius::same(4);
+    visuals.window_corner_radius = egui::CornerRadius::ZERO;
+    visuals.menu_corner_radius = egui::CornerRadius::ZERO;
     visuals.window_stroke = egui::Stroke::new(1.0_f32, border());
     visuals.window_shadow = egui::epaint::Shadow::NONE;
     visuals.popup_shadow = egui::epaint::Shadow::NONE;
@@ -5107,7 +5251,7 @@ fn style(ctx: &egui::Context) {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        w.corner_radius = egui::CornerRadius::same(3);
+        w.corner_radius = egui::CornerRadius::ZERO;
         w.expansion = 1.0;
     }
     ctx.set_visuals(visuals);
@@ -5255,7 +5399,9 @@ fn main() -> eframe::Result<()> {
         "cybergrunge video",
         options,
         Box::new(move |cc| {
+            let zoom = load_prefs();
             style(&cc.egui_ctx);
+            cc.egui_ctx.set_zoom_factor(zoom);
             Ok(Box::new(App::new(initial_files)))
         }),
     )
