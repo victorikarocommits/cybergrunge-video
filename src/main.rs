@@ -36,9 +36,8 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Duplicar vinculado: editou um clipe, muda todos os vinculados.",
-    "Esticar o clipe além da fonte repete em loop, na prévia e na exportação.",
-    "Ímã na lâmina de corte e opção de pitch junto com a velocidade.",
+    "Biblioteca de mídia sem duplicar: cada arquivo aparece uma vez só.",
+    "Duplicar coloca a cópia logo depois em qualquer trilha, V2/V3/A2/A3 também.",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -2680,10 +2679,14 @@ impl App {
                         });
                     });
                     ui.add_space(4.0);
-                    let n = self.project.clips.len();
-                    let nv = self.project.clips.iter().filter(|c| c.kind == MediaKind::Video).count();
-                    let na = self.project.clips.iter().filter(|c| c.kind == MediaKind::Audio).count();
-                    let ni = self.project.clips.iter().filter(|c| matches!(c.kind, MediaKind::Image | MediaKind::Gif)).count();
+                    // biblioteca = uma entrada por arquivo; cópia
+                    // duplicada/vinculada na timeline não repete a
+                    // mídia aqui nem infla os contadores
+                    let library = self.project.media_library_indices();
+                    let n = library.len();
+                    let nv = library.iter().filter(|&&i| self.project.clips[i].kind == MediaKind::Video).count();
+                    let na = library.iter().filter(|&&i| self.project.clips[i].kind == MediaKind::Audio).count();
+                    let ni = library.iter().filter(|&&i| matches!(self.project.clips[i].kind, MediaKind::Image | MediaKind::Gif)).count();
                     for (label, count) in [
                         ("Tudo", n),
                         ("Vídeo", nv),
@@ -2696,13 +2699,20 @@ impl App {
                         });
                     }
                     ui.add_space(8.0);
-                    if self.project.clips.is_empty() {
+                    if library.is_empty() {
                         ui.label(egui::RichText::new("nenhuma mídia ainda —\narrasta pra janela ou clica no +").color(muted()));
                     }
+                    // destaca a mídia mesmo se quem tá selecionado
+                    // na timeline é uma cópia duplicada dela
+                    let selected_path = self
+                        .selected
+                        .and_then(|i| self.project.clips.get(i))
+                        .map(|c| c.path.clone());
                     let mut goto: Option<usize> = None;
                     egui::Grid::new("media-grid").num_columns(2).spacing([6.0, 6.0]).show(ui, |ui| {
-                        for (i, clip) in self.project.clips.iter().enumerate() {
-                            let selected = self.selected == Some(i);
+                        for (pos, &i) in library.iter().enumerate() {
+                            let clip = &self.project.clips[i];
+                            let selected = selected_path.as_ref() == Some(&clip.path);
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(112.0, 72.0),
                                 egui::Sense::click_and_drag(),
@@ -2742,7 +2752,7 @@ impl App {
                             if resp.clicked() {
                                 goto = Some(i);
                             }
-                            if i % 2 == 1 {
+                            if pos % 2 == 1 {
                                 ui.end_row();
                             }
                         }

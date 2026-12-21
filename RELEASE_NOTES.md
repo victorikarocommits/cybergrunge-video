@@ -6,7 +6,14 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Violetcut: 0.37.06 — atual
+## Violetcut: 0.37.07 — atual
+
+- Biblioteca de mídia sem duplicar: cada arquivo aparece uma vez
+  só, mesmo com o clipe duplicado/vinculado várias vezes.
+- Duplicar coloca a cópia logo depois em qualquer trilha
+  (V2/V3/A2/A3 também).
+
+### Violetcut: 0.37.06
 
 - Duplicar vinculado (Ctrl+Shift+D): é o mesmo clipe, editou um,
   muda todos os vinculados; posição e corte de cada cópia ficam

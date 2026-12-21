@@ -1149,6 +1149,14 @@ impl Project {
     /// cópia ganham o mesmo link_id (novo, se o original ainda não
     /// tinha) e passam a ser "o mesmo clipe" — editar um edita
     /// todos. Normal: cópia independente (link_id zerado).
+    ///
+    /// Na V1, inserir logo depois na lista já coloca a cópia na
+    /// sequência. Nas trilhas sobrepostas (V2/V3/A2/A3) a posição é
+    /// o start_time, então a cópia começa no fim do original
+    /// (respeitando a velocidade). Se ela colidir com clipes
+    /// seguintes da mesma trilha, empurra só os que colidem — e os
+    /// que colidirem com os empurrados — o mínimo pra não
+    /// sobrepor (ripple só naquela trilha; as outras não mexem).
     pub fn duplicate_clip(&mut self, idx: usize, new_id: u64, linked: bool) -> Option<usize> {
         let mut clip = self.clips.get(idx)?.clone();
         clip.id = new_id;
@@ -1160,6 +1168,36 @@ impl Project {
             clip.link_id = self.clips[idx].link_id;
         } else {
             clip.link_id = 0;
+        }
+        if clip.track > 0 {
+            let new_start = self.clip_start(idx) + self.clips[idx].duration();
+            clip.start_time = new_start;
+            // seguintes da mesma trilha, em ordem de início
+            let mut seguintes: Vec<usize> = self
+                .clips
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| {
+                    *i != idx && c.track == clip.track && c.start_time >= new_start - 1e-9
+                })
+                .map(|(i, _)| i)
+                .collect();
+            seguintes.sort_by(|&a, &b| {
+                self.clips[a]
+                    .start_time
+                    .partial_cmp(&self.clips[b].start_time)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(&b))
+            });
+            let mut cursor = new_start + clip.duration();
+            for i in seguintes {
+                let start = self.clips[i].start_time;
+                if start >= cursor - 1e-9 {
+                    break; // daqui pra frente ninguém colide com a cópia
+                }
+                self.clips[i].start_time = cursor;
+                cursor += self.clips[i].duration();
+            }
         }
         self.clips.insert(idx + 1, clip);
         Some(idx + 1)
@@ -1186,6 +1224,24 @@ impl Project {
             return 0;
         }
         self.clips.iter().filter(|x| x.link_id == c.link_id).count()
+    }
+
+    /// Índices da biblioteca de mídia: um por arquivo, na ordem em
+    /// que cada caminho aparece pela primeira vez. Duplicar um
+    /// clipe (vinculado ou não) não cria outra entrada — a
+    /// biblioteca mostra a mídia, não as cópias da timeline. O
+    /// índice devolvido é o da primeira cópia, que serve de
+    /// representante pra miniatura, clique e arrastar.
+    pub fn media_library_indices(&self) -> Vec<usize> {
+        let mut seen: Vec<&PathBuf> = Vec::new();
+        let mut indices = Vec::new();
+        for (i, clip) in self.clips.iter().enumerate() {
+            if !seen.contains(&&clip.path) {
+                seen.push(&clip.path);
+                indices.push(i);
+            }
+        }
+        indices
     }
 
     pub fn split_at(&mut self, t: f64, new_id: u64) -> Option<usize> {
@@ -1488,6 +1544,71 @@ mod tests {
         let idx = p.duplicate_clip(0, 4, true).unwrap();
         assert_eq!(p.clips[idx].link_id, p.clips[0].link_id);
         assert_eq!(p.linked_count(0), 3);
+    }
+
+    #[test]
+    fn duplicate_overlay_goes_right_after_original() {
+        // V2: cópia começa no fim do original, não em cima dele
+        let mut p = Project::default();
+        let mut a = clip(1, 12.0);
+        a.track = 1; // V2
+        a.start_time = 10.0;
+        a.speed = 2.0; // dura 6s na timeline: 10..16
+        let mut vizinho = clip(2, 4.0);
+        vizinho.track = 1;
+        vizinho.start_time = 16.0; // colado no fim do original
+        let mut seguinte = clip(3, 4.0);
+        seguinte.track = 1;
+        seguinte.start_time = 20.0;
+        let mut outra_trilha = clip(4, 4.0);
+        outra_trilha.track = 2; // V3, mesmo trecho: não mexe
+        outra_trilha.start_time = 16.0;
+        let mut longe = clip(5, 4.0);
+        longe.track = 1;
+        longe.start_time = 40.0; // sem colisão: não mexe
+        p.clips = vec![a, vizinho, seguinte, outra_trilha, longe];
+        let idx = p.duplicate_clip(0, 99, true).unwrap(); // vinculado
+        assert_eq!(idx, 1);
+        assert_eq!(p.clips[1].track, 1);
+        assert!((p.clips[1].start_time - 16.0).abs() < 1e-9);
+        assert_eq!(p.clips[1].link_id, p.clips[0].link_id);
+        // vizinho empurrado pra depois da cópia, seguinte em cascata
+        assert!((p.clips[2].start_time - 22.0).abs() < 1e-9);
+        assert!((p.clips[3].start_time - 26.0).abs() < 1e-9);
+        // outra trilha e clipe longe ficam onde estavam
+        assert!((p.clips[4].start_time - 16.0).abs() < 1e-9);
+        assert!((p.clips[5].start_time - 40.0).abs() < 1e-9);
+
+        // duplicar normal em A2, sem vizinho: só vai pro próximo
+        let mut p = Project::default();
+        let mut a = clip(1, 6.0);
+        a.track = 3; // A2
+        a.start_time = 3.0;
+        p.clips = vec![a];
+        let idx = p.duplicate_clip(0, 2, false).unwrap();
+        assert!((p.clips[idx].start_time - 9.0).abs() < 1e-9);
+        assert_eq!(p.clips[idx].link_id, 0);
+    }
+
+    #[test]
+    fn media_library_dedupes_by_path() {
+        // duplicar (vinculado ou não) não repete a mídia na biblioteca
+        let mut p = Project::default();
+        let img = Clip::new(1, PathBuf::from("capa.png"), MediaKind::Image, 0.0, 100, 100, false);
+        p.clips = vec![img, clip(2, 6.0)];
+        p.duplicate_clip(0, 3, true); // vinculada, mesmo path
+        p.duplicate_clip(0, 4, false); // independente, mesmo path
+        p.duplicate_clip(3, 5, true); // vídeo duplicado vinculado
+        assert_eq!(p.clips.len(), 5);
+        // uma entrada por arquivo, primeira ocorrência representa
+        assert_eq!(p.media_library_indices(), vec![0, 3]);
+        // arquivo diferente com o mesmo nome em outra pasta é outra mídia
+        let mut outra = clip(6, 6.0);
+        outra.path = PathBuf::from("outra/v2.mp4");
+        p.clips.push(outra);
+        assert_eq!(p.media_library_indices(), vec![0, 3, 5]);
+        // projeto vazio: biblioteca vazia
+        assert!(Project::default().media_library_indices().is_empty());
     }
 
     #[test]
