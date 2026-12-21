@@ -35,8 +35,8 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Barra de cima estilo Illustrator: ícone, menus até o Misc, pílula com o nome da versão e botões de janela.",
-    "Violetcut: mesclagem nos efeitos, 12 visualizers, presets Gross Beat, Max Headroom, temas roxos.",
+    "Ícones próprios do Victor no transporte e nos botões de janela, tamanhos normalizados e cores seguindo o tema.",
+    "Violetcut: barra estilo Illustrator, mesclagem nos efeitos, visualizers, Max Headroom, temas roxos.",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -89,6 +89,17 @@ fn accent() -> egui::Color32 {
     let v = ACCENT_RGB.load(Ordering::Relaxed);
     egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
+/// Cor legível sobre o accent (que o usuário pode trocar):
+/// branco em accent escuro, quase-preto em accent claro.
+fn on_accent() -> egui::Color32 {
+    let c = accent();
+    let lum = 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
+    if lum > 150.0 {
+        egui::Color32::from_rgb(0x14, 0x10, 0x1C)
+    } else {
+        egui::Color32::WHITE
+    }
+}
 // Temas (configurações): 0 roxo escuro, 1 claro, 2 preto puro,
 // 3 verde terminal, 4 azul noite, 5 roxo profundo, 6 roxo claro.
 // Os três roxos: escuro (manual), profundo (violeta saturado) e
@@ -123,6 +134,161 @@ fn text() -> egui::Color32 { rgb(palette()[4]) }
 fn muted() -> egui::Color32 { rgb(palette()[5]) }
 fn accent_light() -> egui::Color32 { rgb(palette()[6]) }
 fn lavender() -> egui::Color32 { rgb(palette()[7]) }
+
+
+/// Ícones do Victor (SVGs em user/files): moldura quadrada de
+/// contorno fino + glifo dentro. Os originais tinham tamanhos
+/// diferentes (transporte 168x168, janela 458x331); aqui tudo é
+/// desenhado normalizado na mesma caixa, então o tamanho visual
+/// é idêntico em todos.
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Play,
+    Pause,
+    BackStart,
+    ToEnd,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Desenha o glifo dentro de `rect` (caixa quadrada), na cor dada.
+/// Coordenadas normalizadas 0..1 a partir dos SVGs do Victor.
+fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: egui::Color32) {
+    let p = |x: f32, y: f32| {
+        egui::pos2(
+            rect.left() + x * rect.width(),
+            rect.top() + y * rect.height(),
+        )
+    };
+    let tri = |pts: [(f32, f32); 3], filled: bool| {
+        let v: Vec<egui::Pos2> = pts.iter().map(|&(x, y)| p(x, y)).collect();
+        if filled {
+            painter.add(egui::Shape::convex_polygon(
+                v,
+                color,
+                egui::Stroke::NONE,
+            ));
+        } else {
+            painter.add(egui::Shape::closed_line(
+                v,
+                egui::Stroke::new(1.4_f32, color),
+            ));
+        }
+    };
+    match icon {
+        Icon::Play => tri([(0.32, 0.24), (0.32, 0.76), (0.76, 0.50)], true),
+        Icon::Pause => {
+            for x in [0.26, 0.58] {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(p(x, 0.24), p(x + 0.16, 0.76)),
+                    0.0,
+                    color,
+                );
+            }
+        }
+        // triângulo cheio + triângulo vazado (como no SVG dele)
+        Icon::BackStart => {
+            tri([(0.82, 0.24), (0.82, 0.76), (0.50, 0.50)], true);
+            tri([(0.48, 0.24), (0.48, 0.76), (0.16, 0.50)], false);
+        }
+        Icon::ToEnd => {
+            tri([(0.18, 0.24), (0.18, 0.76), (0.50, 0.50)], true);
+            tri([(0.52, 0.24), (0.52, 0.76), (0.84, 0.50)], false);
+        }
+        // Group_6minimaze.svg do Victor: moldura larga de contorno
+        // (458x331) + barra horizontal centralizada dentro
+        Icon::Minimize => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(0.02, 0.14), p(0.98, 0.86)),
+                0.0,
+                egui::Stroke::new(1.2_f32, color),
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(p(0.22, 0.455), p(0.78, 0.545)),
+                0.0,
+                color,
+            );
+        }
+        Icon::Maximize => {
+            painter.rect_filled(
+                egui::Rect::from_min_max(p(0.24, 0.24), p(0.76, 0.76)),
+                0.0,
+                color,
+            );
+        }
+        Icon::Restore => {
+            painter.rect_filled(
+                egui::Rect::from_min_max(p(0.20, 0.36), p(0.64, 0.80)),
+                0.0,
+                color,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(0.36, 0.20), p(0.80, 0.64)),
+                0.0,
+                egui::Stroke::new(1.4_f32, color),
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Close => {
+            let stroke = egui::Stroke::new(1.6_f32, color);
+            painter.line_segment([p(0.26, 0.26), p(0.74, 0.74)], stroke);
+            painter.line_segment([p(0.74, 0.26), p(0.26, 0.74)], stroke);
+        }
+    }
+}
+
+/// Botão quadrado com moldura + glifo (transporte), tamanho único.
+fn icon_button(
+    ui: &mut egui::Ui,
+    size: f32,
+    icon: Icon,
+    tooltip: &str,
+    active: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let painter = ui.painter();
+    let (frame_color, glyph_color) = if active {
+        painter.rect_filled(rect, 0.0, accent());
+        (on_accent(), on_accent())
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 0.0, panel2());
+        (accent_light(), accent_light())
+    } else {
+        (muted(), text())
+    };
+    painter.rect_stroke(
+        rect.shrink(0.75),
+        0.0,
+        egui::Stroke::new(1.2_f32, frame_color),
+        egui::StrokeKind::Inside,
+    );
+    draw_icon(painter, rect, icon, glyph_color);
+    resp.on_hover_text(tooltip)
+}
+
+/// Botão de janela (barra Illustrator): glifo do mesmo tamanho
+/// visual dos outros, sem moldura; fechar tem hover vermelho.
+fn window_icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> egui::Response {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(42.0, 30.0), egui::Sense::click());
+    let painter = ui.painter();
+    let glyph = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+    if resp.hovered() {
+        if icon == Icon::Close {
+            painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(0xC4, 0x2B, 0x1C));
+            draw_icon(painter, glyph, icon, egui::Color32::WHITE);
+        } else {
+            painter.rect_filled(rect, 0.0, panel2());
+            draw_icon(painter, glyph, icon, accent_light());
+        }
+    } else {
+        draw_icon(painter, glyph, icon, text());
+    }
+    resp.on_hover_text(tooltip)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum DragKind {
@@ -2106,53 +2272,27 @@ impl App {
                     self.menus(ctx, ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // fechar (hover vermelho), maximizar/restaurar, minimizar
-                        let close = egui::Button::new(
-                            egui::RichText::new("✕").size(14.0).color(text()),
-                        )
-                        .min_size(egui::vec2(42.0, 30.0));
-                        let resp = ui.add(close);
-                        if resp.hovered() {
-                            ui.painter().rect_filled(
-                                resp.rect,
-                                0.0,
-                                egui::Color32::from_rgb(0xC4, 0x2B, 0x1C),
-                            );
-                            ui.painter().text(
-                                resp.rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "✕",
-                                egui::FontId::proportional(14.0),
-                                egui::Color32::WHITE,
-                            );
-                        }
-                        if resp.clicked() {
+                        // ícones do Victor, glifos do mesmo tamanho visual
+                        if window_icon_button(ui, Icon::Close, "fechar").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        let max_label = if maximized { "❐" } else { "□" };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(max_label).size(13.0).color(text()),
-                                )
-                                .min_size(egui::vec2(42.0, 30.0)),
-                            )
-                            .on_hover_text(if maximized { "restaurar" } else { "maximizar" })
-                            .clicked()
+                        let max_icon = if maximized {
+                            Icon::Restore
+                        } else {
+                            Icon::Maximize
+                        };
+                        if window_icon_button(
+                            ui,
+                            max_icon,
+                            if maximized { "restaurar" } else { "maximizar" },
+                        )
+                        .clicked()
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
                                 !maximized,
                             ));
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("—").size(13.0).color(text()),
-                                )
-                                .min_size(egui::vec2(42.0, 30.0)),
-                            )
-                            .on_hover_text("minimizar")
-                            .clicked()
-                        {
+                        if window_icon_button(ui, Icon::Minimize, "minimizar").clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         ui.add_space(6.0);
@@ -3680,21 +3820,25 @@ impl App {
 
             // transporte
             ui.horizontal(|ui| {
-                if ui.button("⏮").on_hover_text("voltar pro início").clicked() {
+                // transporte com os ícones do Victor, todos do mesmo tamanho
+                if icon_button(ui, 34.0, Icon::BackStart, "voltar pro início", false).clicked() {
                     self.seek(0.0);
                 }
-                let play_label = if self.playing || (self.project.clips.is_empty() && self.demo_playing) {
-                    "❚❚"
-                } else {
-                    "▶"
-                };
-                let btn = egui::Button::new(egui::RichText::new(play_label).size(18.0))
-                    .fill(accent())
-                    .min_size(egui::vec2(52.0, 34.0));
-                if ui.add(btn).clicked() {
+                let playing =
+                    self.playing || (self.project.clips.is_empty() && self.demo_playing);
+                let play_icon = if playing { Icon::Pause } else { Icon::Play };
+                if icon_button(
+                    ui,
+                    34.0,
+                    play_icon,
+                    if playing { "pausar" } else { "tocar" },
+                    true,
+                )
+                .clicked()
+                {
                     self.toggle_play();
                 }
-                if ui.button("⏭").on_hover_text("ir pro fim").clicked() {
+                if icon_button(ui, 34.0, Icon::ToEnd, "ir pro fim", false).clicked() {
                     let total = self.project.total_duration();
                     self.seek((total - 0.05).max(0.0));
                 }
