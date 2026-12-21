@@ -35,13 +35,8 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Eyesync";
 const RELEASE_NOTES: &[&str] = &[
-    "Preview de mesclagem no hover: passa o mouse e vê como fica antes de aplicar.",
-    "GERAR cresceu: fundo animado, contagem regressiva, texto animado e visualizer da música.",
-    "Beat sync: detectar batidas, BPM, marcadores na timeline e cortar nas batidas.",
-    "Velocidade do clipe em destaque, com a duração na timeline mudando junto.",
-    "Ctrl+G agrupa clipes: efeito num membro vale pra todos do grupo.",
-    "J/K/L, preset teu salvo com nome, máscara na camada e chroma key de verdade.",
-    "Fila de exportação 9:16 + 1:1 + Spotify Canvas, autosave e histórico de versões.",
+    "Correção da verificação de atualização: fura o cache do GitHub, tem plano B pelo PowerShell e mostra erro no status.",
+    "Eyesync: preview de mesclagem no hover, beat sync, GERAR crescido, Ctrl+G, máscara, chroma key e mais.",
 ];
 
 fn accent() -> egui::Color32 {
@@ -372,8 +367,9 @@ impl App {
         self.status = "verificando atualização no GitHub...".into();
     }
 
-    fn poll_update(&mut self) {
+    fn poll_update(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.update_rx else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(300));
         match rx.try_recv() {
             Ok(Ok(remote)) => {
                 self.update_rx = None;
@@ -390,8 +386,8 @@ impl App {
             }
             Ok(Err(e)) => {
                 self.update_rx = None;
+                self.status = format!("não consegui verificar atualização: {e}");
                 if self.update_manual {
-                    self.status = format!("não consegui verificar atualização: {e}");
                 }
                 self.update_manual = false;
             }
@@ -4581,7 +4577,7 @@ impl eframe::App for App {
                 }
             }
         }
-        self.poll_update();
+        self.poll_update(ctx);
         self.poll_channels(ctx);
         self.tick(ctx);
         self.keyboard(ctx);

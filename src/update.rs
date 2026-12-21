@@ -16,7 +16,7 @@
 /// nova sobe o meio (2.1.0), correção de bug sobe o fim (2.0.01...).
 /// Subir junto com o arquivo VERSION.
 pub(crate) type Version = (u32, u32, u32);
-pub(crate) const APP_VERSION: Version = (0, 36, 0);
+pub(crate) const APP_VERSION: Version = (0, 36, 1);
 
 /// "2.0.01" — correção sempre com dois dígitos.
 pub(crate) fn fmt_version(v: Version) -> String {
@@ -54,14 +54,44 @@ pub(crate) fn check_update() -> Result<Version, String> {
 /// Baixa um texto curto pela URL com o curl (vem no Windows 10+ e
 /// no Linux) — sem dependência nova.
 fn download_text(url: &str) -> Result<String, String> {
-    let out = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "10", url])
-        .output()
-        .map_err(|e| format!("não consegui rodar o curl: {}", e))?;
-    if !out.status.success() {
-        return Err("download falhou (sem internet?)".to_string());
+    // cache-buster: o CDN do raw.githubusercontent segura versão velha
+    let bust = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let url = format!("{url}?t={bust}");
+    let curl = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "15", &url])
+        .output();
+    if let Ok(out) = &curl {
+        if out.status.success() {
+            if let Ok(text) = String::from_utf8(out.stdout.clone()) {
+                if !text.trim().is_empty() {
+                    return Ok(text);
+                }
+            }
+        }
     }
-    String::from_utf8(out.stdout).map_err(|e| e.to_string())
+    // plano B no Windows: PowerShell (curl pode faltar/falhar)
+    #[cfg(windows)]
+    {
+        let ps = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 '{url}').Content"),
+            ])
+            .output();
+        if let Ok(out) = ps {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !text.trim().is_empty() {
+                    return Ok(text);
+                }
+            }
+        }
+    }
+    Err("download falhou (sem internet?)".to_string())
 }
 
 /// Caminho do atualizador, ao lado do .exe principal.
