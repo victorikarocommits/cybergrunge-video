@@ -125,7 +125,7 @@ fn audio_chain(clip: &crate::model::Clip) -> Vec<String> {
     if clip.normalize {
         chain.push("dynaudnorm=f=150:g=15".to_string());
     }
-    chain.push(format!("volume={:.2}", clip.volume));
+    chain.push(format!("volume={:.2}", if clip.muted { 0.0 } else { clip.volume }));
     chain.push("aresample=48000".to_string());
     chain
 }
@@ -155,7 +155,7 @@ fn audio_filter(project: &Project, first_input: usize) -> String {
     } else {
         filters.push(format!("{labels}concat=n={base_count}:v=0:a=1[abase]"));
     }
-    // trilhas extras (V2/V3 com áudio e A2): mixadas no tempo certo
+    // trilhas extras (V2/V3 com áudio, A2 e A3): mixadas no tempo certo
     let mut mix_labels = String::from("[abase]");
     let mut mix_count = 1usize;
     for (i, clip) in project.clips.iter().enumerate() {

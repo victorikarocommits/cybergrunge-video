@@ -35,8 +35,9 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Eyesync";
 const RELEASE_NOTES: &[&str] = &[
-    "Correção da verificação de atualização: fura o cache do GitHub, tem plano B pelo PowerShell e mostra erro no status.",
-    "Eyesync: preview de mesclagem no hover, beat sync, GERAR crescido, Ctrl+G, máscara, chroma key e mais.",
+    "Menu do botão direito corrigido: não some mais ao sair do clipe; desvincular áudio funciona (A2/A3).",
+    "Ctrl+arrastar seleciona vários clipes; A2/A3 tocam na prévia; altura das trilhas ajustável.",
+    "Preset sincronizado na batida (escolhe o clipe da música) e botão de mutar por clipe.",
 ];
 
 fn accent() -> egui::Color32 {
@@ -76,6 +77,15 @@ enum DragKind {
     // índice, x de origem, in/out originais
     TrimL(usize, f32, f64),
     TrimR(usize, f32, f64),
+    // Ctrl+arrastar: retângulo de seleção a partir deste ponto
+    RubberBand(egui::Pos2),
+    // arrastar borda inferior da faixa: (faixa, y origem, altura origem)
+    TrackResize(usize, f32, f32),
+}
+
+/// Nome da trilha pelo número guardado no clipe.
+fn track_name(track: u8) -> &'static str {
+    ["V1", "V2", "V3", "A2", "A3"].get(track as usize).copied().unwrap_or("V1")
 }
 
 struct App {
@@ -92,6 +102,8 @@ struct App {
     audio: AudioPreview,
     audio_on: bool,
     audio_clip: Option<usize>,
+    /// ffplay das trilhas extras (A2/A3/V2/V3 com áudio), por id do clipe.
+    extra_audio: HashMap<u64, AudioPreview>,
     thumbs: HashMap<u64, egui::TextureHandle>,
     thumb_tx: Sender<(u64, Frame)>,
     thumb_rx: Receiver<(u64, Frame)>,
@@ -174,6 +186,13 @@ struct App {
     autosave_offer: Option<Project>,
     export_queue: Vec<(Project, ExportOpts)>,
     versions_open: bool,
+    /// Clipe fixado do menu de contexto (não some ao mover o mouse).
+    context_clip: Option<usize>,
+    /// Alturas das faixas V3/V2/V1/A1/A2/A3 (arrastáveis na borda).
+    track_heights: [f32; 6],
+    /// Preset na batida: clipe da música escolhido e alvo do pulso.
+    beat_music_clip: Option<usize>,
+    beat_pulse_target: Option<usize>,
 }
 
 impl App {
@@ -201,6 +220,7 @@ impl App {
             audio: AudioPreview::new(),
             audio_on: true,
             audio_clip: None,
+            extra_audio: HashMap::new(),
             thumbs: HashMap::new(),
             thumb_tx,
             thumb_rx,
@@ -298,6 +318,10 @@ impl App {
             autosave_offer: load_autosave_offer(),
             export_queue: Vec::new(),
             versions_open: false,
+            context_clip: None,
+            track_heights: [24.0, 24.0, 62.0, 30.0, 24.0, 24.0],
+            beat_music_clip: None,
+            beat_pulse_target: None,
         }
     }
 
@@ -314,7 +338,7 @@ impl App {
         self.transform_backup = Some((clip.transform_scale, clip.transform_x, clip.transform_y));
         self.transform_mode = true;
         self.playing = false;
-        self.audio.stop();
+        self.stop_all_audio();
         let start = self.project.clip_start(sel);
         self.seek(start);
         self.status =
@@ -572,17 +596,25 @@ impl App {
                     self.beat_rx = None;
                     self.beat_markers = beats.iter().map(|b| b + offset).collect();
                     self.beat_bpm = bpm;
-                    self.status = format!(
-                        "{} batidas detectadas · ~{:.0} BPM — marcadores na régua",
-                        self.beat_markers.len(),
-                        bpm
-                    );
+                    if let Some(target) = self.beat_pulse_target.take() {
+                        self.apply_beat_pulse(target, bpm);
+                    } else {
+                        self.status = format!(
+                            "{} batidas detectadas · ~{:.0} BPM — marcadores na régua",
+                            self.beat_markers.len(),
+                            bpm
+                        );
+                    }
                 }
                 Ok(Err(e)) => {
                     self.beat_rx = None;
+                    self.beat_pulse_target = None;
                     self.status = e;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.beat_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.beat_rx = None;
+                    self.beat_pulse_target = None;
+                }
                 Err(_) => {}
             }
         }
@@ -594,6 +626,10 @@ impl App {
             self.status = "seleciona um clipe com áudio pra detectar as batidas".into();
             return;
         };
+        self.detect_beats_of(sel);
+    }
+
+    fn detect_beats_of(&mut self, sel: usize) {
         let clip = self.project.clips[sel].clone();
         if !clip.has_audio && clip.kind != MediaKind::Audio {
             self.status = "esse clipe não tem áudio".into();
@@ -611,6 +647,83 @@ impl App {
         });
         self.beat_rx = Some(rx);
         self.status = "detectando batidas...".into();
+    }
+
+    /// Preset "sincronizado na batida": keyframes de escala pulsando
+    /// (zoom rápido no beat, volta ao normal logo depois).
+    fn apply_beat_pulse(&mut self, target: usize, bpm: f64) {
+        let Some(clip) = self.project.clips.get(target).cloned() else { return };
+        let start = self.project.clip_start(target);
+        let dur = clip.duration();
+        let beats: Vec<f64> = self
+            .beat_markers
+            .iter()
+            .map(|b| b - start)
+            .filter(|b| *b >= 0.0 && *b < dur - 0.05)
+            .take(240)
+            .collect();
+        if beats.is_empty() {
+            self.status = "nenhuma batida caiu dentro do clipe de vídeo".into();
+            return;
+        }
+        self.snapshot();
+        let base = clip.transform_scale;
+        let mut kfs: Vec<model::Keyframe> = Vec::new();
+        let kf = |t: f64, scale: f32| model::Keyframe {
+            t,
+            scale,
+            x: clip.transform_x,
+            y: clip.transform_y,
+            opacity: clip.opacity,
+        };
+        if beats[0] > 0.03 {
+            kfs.push(kf(0.0, base));
+        }
+        for (n, &b) in beats.iter().enumerate() {
+            let next = beats.get(n + 1).copied().unwrap_or(dur);
+            let back = (b + ((next - b) * 0.45).min(0.18)).min(dur);
+            kfs.push(kf(b, base * 1.12));
+            if back > b + 0.02 {
+                kfs.push(kf(back, base));
+            }
+        }
+        let count = beats.len();
+        self.project.clips[target].keyframes = kfs;
+        self.selected = Some(target);
+        self.status = format!(
+            "sincronizado na batida: {count} pulso(s) de zoom em \"{}\" · ~{bpm:.0} BPM",
+            clip.name
+        );
+        self.seek(self.playhead);
+    }
+
+    fn beat_preset_sync(&mut self) {
+        // música: a escolhida no seletor, ou o primeiro clipe com áudio
+        let music = self
+            .beat_music_clip
+            .filter(|&i| i < self.project.clips.len() && self.project.clips[i].has_audio)
+            .or_else(|| self.project.clips.iter().position(|c| c.has_audio));
+        let Some(music) = music else {
+            self.status = "nenhum clipe com áudio pra usar de música".into();
+            return;
+        };
+        // alvo: vídeo selecionado (V1/V2/V3), senão o primeiro da V1
+        let target = self
+            .selected
+            .filter(|&i| i < self.project.clips.len() && self.project.clips[i].track <= 2)
+            .or_else(|| self.project.clips.iter().position(|c| c.track == 0));
+        let Some(target) = target else {
+            self.status = "nenhum clipe de vídeo pra pulsar".into();
+            return;
+        };
+        if self.selected != Some(target) {
+            self.status = format!(
+                "sem vídeo selecionado — vou pulsar o primeiro da V1 (\"{}\")",
+                self.project.clips[target].name
+            );
+        }
+        self.beat_pulse_target = Some(target);
+        self.detect_beats_of(music);
     }
 
     fn cut_at_beats(&mut self) {
@@ -887,28 +1000,76 @@ impl App {
         }
     }
 
-    fn start_audio(&mut self) {
+    fn stop_all_audio(&mut self) {
         self.audio.stop();
         self.audio_clip = None;
+        for (_, mut a) in self.extra_audio.drain() {
+            a.stop();
+        }
+    }
+
+    /// Liga os ffplay das trilhas extras ativas no playhead e desliga
+    /// os que saíram (clipe que entra no meio começa no ponto certo).
+    fn sync_extra_audio(&mut self) {
+        if !self.audio_on || !self.playing || !self.ffplay_ok {
+            for (_, mut a) in self.extra_audio.drain() {
+                a.stop();
+            }
+            return;
+        }
+        let active = self.project.extra_audio_at(self.playhead);
+        let active_ids: Vec<u64> = active.iter().map(|&i| self.project.clips[i].id).collect();
+        let stale: Vec<u64> = self
+            .extra_audio
+            .keys()
+            .filter(|id| !active_ids.contains(id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(mut a) = self.extra_audio.remove(&id) {
+                a.stop();
+            }
+        }
+        for i in active {
+            let clip = self.project.clips[i].clone();
+            if self.extra_audio.contains_key(&clip.id) {
+                continue;
+            }
+            let local = (self.playhead - clip.start_time).max(0.0);
+            let source_start = clip.in_sec + local * clip.speed;
+            let mut player = AudioPreview::new();
+            player.play(
+                &clip.path,
+                source_start,
+                (clip.out_sec - source_start).max(0.0),
+                clip.speed,
+                clip.volume,
+            );
+            self.extra_audio.insert(clip.id, player);
+        }
+    }
+
+    fn start_audio(&mut self) {
+        self.stop_all_audio();
         if !self.audio_on || !self.playing || !self.ffplay_ok {
             return;
         }
-        let Some((idx, _start, local)) = self.project.clip_at(self.playhead) else {
-            return;
-        };
-        let clip = &self.project.clips[idx];
-        if !clip.has_audio || clip.reverse {
-            return;
+        if let Some((idx, _start, local)) = self.project.clip_at(self.playhead) {
+            let clip = &self.project.clips[idx];
+            if clip.has_audio && !clip.reverse && !clip.muted {
+                let source_start = clip.in_sec + local * clip.speed;
+                self.audio.play(
+                    &clip.path,
+                    source_start,
+                    clip.out_sec - source_start,
+                    clip.speed,
+                    clip.volume,
+                );
+                self.audio_clip = Some(idx);
+            }
         }
-        let source_start = clip.in_sec + local * clip.speed;
-        self.audio.play(
-            &clip.path,
-            source_start,
-            clip.out_sec - source_start,
-            clip.speed,
-            clip.volume,
-        );
-        self.audio_clip = Some(idx);
+        // A2/A3 (e V2/V3 com áudio) tocam junto da base
+        self.sync_extra_audio();
     }
 
     fn toggle_play(&mut self) {
@@ -918,7 +1079,7 @@ impl App {
         }
         if self.playing {
             self.playing = false;
-            self.audio.stop();
+            self.stop_all_audio();
             self.start_preview(); // congela no frame atual
         } else {
             if self.playhead >= self.project.total_duration() - 0.05 {
@@ -978,7 +1139,7 @@ impl App {
                 } else {
                     self.playhead = total;
                     self.playing = false;
-                    self.audio.stop();
+                    self.stop_all_audio();
                     self.seek(total - 0.04);
                     self.status = "fim — aperta play pra ver de novo".into();
                 }
@@ -1010,6 +1171,7 @@ impl App {
                 if active.iter().any(|id| !self.overlay_previews.contains_key(id)) {
                     self.start_preview();
                 }
+                self.sync_extra_audio();
             }
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -1256,17 +1418,25 @@ impl App {
         self.next_id += 1;
         audio.kind = MediaKind::Audio;
         audio.name = format!("{} (áudio)", clip.name);
-        audio.track = 3;
+        // A2 se estiver livre no trecho, senão A3
+        audio.track = self.project.free_audio_track(start, clip.duration());
         audio.start_time = start;
         audio.effects.clear();
         audio.text.clear();
         audio.keyframes.clear();
+        audio.muted = false;
+        audio.group = 0;
+        let track = audio.track;
         self.spawn_thumb(&audio);
         self.project.clips[idx].has_audio = false;
         self.project.clips[idx].volume = 0.0;
         self.project.clips.push(audio);
         self.selected = Some(self.project.clips.len() - 1);
-        self.status = "áudio desvinculado — tá na trilha A2, arrasta ele pra onde quiser".into();
+        self.status = format!(
+            "áudio desvinculado — tá na trilha {}, arrasta ele pra onde quiser",
+            track_name(track)
+        );
+        self.seek(self.playhead);
     }
 
     fn split_at_playhead(&mut self) {
@@ -1315,7 +1485,7 @@ impl App {
             Some(sel.min(self.project.clips.len() - 1))
         };
         self.playing = false;
-        self.audio.stop();
+        self.stop_all_audio();
         let _ = self.preview.cmd_tx.send(PreviewCmd::Stop);
         self.raw_frame = None;
         self.seek(self.playhead.min(self.project.total_duration()));
@@ -1490,7 +1660,7 @@ impl App {
                     if self.audio_on {
                         self.start_audio();
                     } else {
-                        self.audio.stop();
+                        self.stop_all_audio();
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1720,7 +1890,7 @@ impl App {
                             ui.close();
                         }
                         ui.separator();
-                        for (track, label) in [(0u8, "Mover clipe pra V1 base"), (1, "Mover clipe pra V2"), (2, "Mover clipe pra V3"), (3, "Mover clipe pra A2 áudio")] {
+                        for (track, label) in [(0u8, "Mover clipe pra V1 base"), (1, "Mover clipe pra V2"), (2, "Mover clipe pra V3"), (3, "Mover clipe pra A2 áudio"), (4, "Mover clipe pra A3 áudio")] {
                             if ui.button(label).clicked() {
                                 if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
                                     self.snapshot();
@@ -2061,6 +2231,67 @@ impl App {
                     }
                     return;
                 }
+                section(ui, "SINCRONIZADO NA BATIDA");
+                {
+                    let music_options: Vec<usize> = self
+                        .project
+                        .clips
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.has_audio)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if music_options.is_empty() {
+                        ui.label("importa uma música pra sincronizar o zoom nas batidas");
+                    } else {
+                        if self.beat_music_clip.map_or(true, |i| !music_options.contains(&i)) {
+                            self.beat_music_clip = Some(music_options[0]);
+                        }
+                        ui.label("música:");
+                        let current = self.beat_music_clip.unwrap();
+                        egui::ComboBox::from_id_salt("beat-music")
+                            .selected_text(format!(
+                                "{} ({})",
+                                self.project.clips[current].name,
+                                track_name(self.project.clips[current].track)
+                            ))
+                            .show_ui(ui, |ui| {
+                                for &i in &music_options {
+                                    let label = format!(
+                                        "{} ({})",
+                                        self.project.clips[i].name,
+                                        track_name(self.project.clips[i].track)
+                                    );
+                                    if ui
+                                        .selectable_label(self.beat_music_clip == Some(i), label)
+                                        .clicked()
+                                    {
+                                        self.beat_music_clip = Some(i);
+                                    }
+                                }
+                            });
+                        if self.beat_rx.is_some() {
+                            ui.label("detectando batidas...");
+                        } else if ui.button("Sincronizar na batida").clicked() {
+                            self.beat_preset_sync();
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "pulso de zoom no clipe de vídeo selecionado (ou no primeiro da V1)",
+                            )
+                            .small()
+                            .color(muted()),
+                        );
+                        if !self.beat_markers.is_empty() {
+                            ui.label(format!(
+                                "{} batidas · ~{:.0} BPM",
+                                self.beat_markers.len(),
+                                self.beat_bpm
+                            ));
+                        }
+                    }
+                }
+                ui.add_space(6.0);
                 ui.label(egui::RichText::new("PRESETS · 1 CLIQUE").strong().color(muted()));
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical().id_salt("presets").max_height(430.0).show(ui, |ui| {
@@ -2227,6 +2458,24 @@ impl App {
                         if ui.button("Congelar frame").on_hover_text("cria um clipe de imagem parado neste frame").clicked() {
                             self.freeze_frame();
                         }
+                        if self.project.clips[sel].has_audio {
+                            let muted = self.project.clips[sel].muted;
+                            if ui
+                                .button(if muted { "Desmutar" } else { "Mutar" })
+                                .on_hover_text("silencia só este clipe (prévia e exportação)")
+                                .clicked()
+                            {
+                                self.project.clips[sel].muted = !muted;
+                                self.status = if muted {
+                                    "clipe desmutado".into()
+                                } else {
+                                    "clipe mutado".into()
+                                };
+                                if self.playing {
+                                    self.start_audio();
+                                }
+                            }
+                        }
                     });
                     let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
                         return;
@@ -2241,6 +2490,19 @@ impl App {
                             let mut vol = clip.volume * 100.0;
                             if ui.add(egui::Slider::new(&mut vol, 0.0..=150.0).suffix("%")).changed() {
                                 clip.volume = vol / 100.0;
+                            }
+                            let muted = clip.muted;
+                            if ui
+                                .button(if muted { "Desmutar clipe" } else { "Mutar clipe" })
+                                .clicked()
+                            {
+                                clip.muted = !muted;
+                                if self.playing {
+                                    self.start_audio();
+                                }
+                            }
+                            if muted {
+                                ui.label("mutado — silêncio na prévia e na exportação");
                             }
                         } else {
                             ui.label("este clipe não tem áudio");
@@ -2273,7 +2535,7 @@ impl App {
                             if self.audio_on {
                                 self.start_audio();
                             } else {
-                                self.audio.stop();
+                                self.stop_all_audio();
                             }
                         }
                         return;
@@ -2356,7 +2618,7 @@ impl App {
                         // ---------- TRILHA / CAMADA
                         section(ui, "TRILHA / CAMADA");
                         ui.horizontal_wrapped(|ui| {
-                            for (track, label) in [(0u8, "V1 base"), (1, "V2"), (2, "V3"), (3, "A2 áudio")] {
+                            for (track, label) in [(0u8, "V1 base"), (1, "V2"), (2, "V3"), (3, "A2 áudio"), (4, "A3 áudio")] {
                                 let active = self.project.clips[sel].track == track;
                                 if ui.selectable_label(active, label).clicked() {
                                     self.snapshot();
@@ -3142,8 +3404,8 @@ impl App {
     fn timeline(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("timeline")
             .resizable(true)
-            .default_height(256.0)
-            .height_range(170.0..=460.0)
+            .default_height(300.0)
+            .height_range(190.0..=560.0)
             .frame(panel_frame(panel()))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -3209,7 +3471,34 @@ impl App {
         let total = self.project.total_duration();
         let pad = 68.0f32; // coluna dos cabeçalhos de trilha
         let content_w = (total as f32 * self.zoom + pad * 2.0 + 60.0).max(ui.available_width());
-        let height = 196.0f32;
+        // faixas V3/V2/V1/A1/A2/A3 com altura ajustável (borda inferior)
+        let lane_labels = ["V3", "V2", "V1", "A1", "A2", "A3"];
+        let mut lanes: Vec<(&str, f32, f32)> = Vec::new(); // nome, y rel, altura
+        let mut ly = 26.0f32;
+        for (n, label) in lane_labels.iter().enumerate() {
+            let h = self.track_heights[n];
+            lanes.push((label, ly, h));
+            ly += h + 2.0;
+        }
+        let height = ly + 2.0;
+        let lane_of_track = |track: u8| -> (f32, f32) {
+            let n = match track {
+                2 => 0,
+                1 => 1,
+                3 => 4,
+                4 => 5,
+                _ => 2,
+            };
+            (lanes[n].1, lanes[n].2)
+        };
+        let track_at_y = |rel_y: f32| -> u8 {
+            for (n, (_, y, h)) in lanes.iter().enumerate() {
+                if rel_y < y + h + 1.0 {
+                    return [2u8, 1, 0, 3, 3, 4][n];
+                }
+            }
+            4
+        };
         egui::ScrollArea::horizontal().id_salt("tl-scroll").show(ui, |ui| {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(content_w, height), egui::Sense::click_and_drag());
@@ -3258,15 +3547,8 @@ impl App {
                 );
             }
 
-            // trilhas V3/V2/V1/A1/A2 (referência NOISE)
-            let tracks: [(&str, f32, f32); 5] = [
-                ("V3", 28.0, 24.0),
-                ("V2", 54.0, 24.0),
-                ("V1", 80.0, 62.0),
-                ("A1", 144.0, 30.0),
-                ("A2", 176.0, 18.0),
-            ];
-            for (label, ty, th) in tracks {
+            // trilhas V3/V2/V1/A1/A2/A3
+            for (label, ty, th) in lanes.iter().copied() {
                 let row = egui::Rect::from_min_size(
                     egui::pos2(origin.x, origin.y + ty),
                     egui::vec2(content_w, th),
@@ -3279,6 +3561,14 @@ impl App {
                 // cabeçalho: olho, cadeado, nome
                 painter.text(egui::pos2(origin.x + 8.0, origin.y + ty + th / 2.0), egui::Align2::LEFT_CENTER, "", egui::FontId::proportional(11.0), muted());
                 painter.text(egui::pos2(origin.x + 28.0, origin.y + ty + th / 2.0), egui::Align2::LEFT_CENTER, "", egui::FontId::proportional(10.0), muted());
+                // alça da borda inferior (arrasta pra mudar a grossura)
+                painter.line_segment(
+                    [
+                        egui::pos2(origin.x + 6.0, origin.y + ty + th),
+                        egui::pos2(origin.x + pad - 8.0, origin.y + ty + th),
+                    ],
+                    egui::Stroke::new(2.0_f32, border()),
+                );
                 painter.text(
                     egui::pos2(origin.x + 48.0, origin.y + ty + th / 2.0),
                     egui::Align2::LEFT_CENTER,
@@ -3288,16 +3578,14 @@ impl App {
                 );
             }
 
-            // clipes nas trilhas: V1 sequencial, V2/V3/A2 no start_time
+            // clipes nas trilhas: V1 sequencial, resto no start_time
             let mut clip_rects: Vec<egui::Rect> = Vec::new();
+            let mut mute_rects: Vec<Option<egui::Rect>> = Vec::new();
             let mut start = 0.0f64;
             for (i, clip) in self.project.clips.iter().enumerate() {
-                let (lane_y, lane_h, clip_start) = match clip.track {
-                    1 => (origin.y + 54.0, 24.0, clip.start_time),
-                    2 => (origin.y + 28.0, 24.0, clip.start_time),
-                    3 => (origin.y + 176.0, 18.0, clip.start_time),
-                    _ => (origin.y + 80.0, 62.0, start),
-                };
+                let (lane_rel, lane_h) = lane_of_track(clip.track);
+                let lane_y = origin.y + lane_rel;
+                let clip_start = if clip.track == 0 { start } else { clip.start_time };
                 let x0 = x_of(clip_start);
                 let x1 = x_of(clip_start + clip.duration()).max(x0 + 26.0);
                 let crect = egui::Rect::from_min_max(
@@ -3306,7 +3594,16 @@ impl App {
                 );
                 clip_rects.push(crect);
                 let selected = self.selected == Some(i);
-                painter.rect_filled(crect, 2.0, egui::Color32::from_rgb(0x3B, 0x1D, 0x5E));
+                let marked = selected || self.extra_selected.contains(&i);
+                painter.rect_filled(
+                    crect,
+                    2.0,
+                    if clip.muted {
+                        egui::Color32::from_rgb(0x2A, 0x2A, 0x30)
+                    } else {
+                        egui::Color32::from_rgb(0x3B, 0x1D, 0x5E)
+                    },
+                );
                 // filmstrip
                 if let Some(tex) = self.thumbs.get(&clip.id) {
                     let clip_painter = painter.with_clip_rect(crect);
@@ -3321,30 +3618,56 @@ impl App {
                             tex.id(),
                             tile,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::from_white_alpha(150),
+                            egui::Color32::from_white_alpha(if clip.muted { 60 } else { 150 }),
                         );
                         tx += tile_w;
                     }
                 }
                 // faixa do nome
+                let name_h = lane_h.min(30.0);
                 let name_rect = egui::Rect::from_min_max(
-                    egui::pos2(crect.min.x, crect.max.y - 30.0),
+                    egui::pos2(crect.min.x, crect.max.y - name_h),
                     crect.max,
                 );
                 painter.rect_filled(name_rect, 0.0, egui::Color32::from_black_alpha(180));
                 let fx = clip.effects.iter().filter(|e| e.enabled).count();
-                let label = if fx > 0 {
+                let mut label = if fx > 0 {
                     format!("{} {}  ·  {:.1}s  ·  {fx} efeito(s)", clip.kind.badge(), clip.name, clip.duration())
                 } else {
                     format!("{} {}  ·  {:.1}s", clip.kind.badge(), clip.name, clip.duration())
                 };
+                if clip.muted {
+                    label = format!("mutado · {label}");
+                }
                 painter.with_clip_rect(crect).text(
-                    egui::pos2(crect.min.x + 7.0, crect.max.y - 22.0),
+                    egui::pos2(crect.min.x + 7.0, (crect.max.y - 22.0).max(crect.min.y + 3.0)),
                     egui::Align2::LEFT_TOP,
                     label,
                     egui::FontId::proportional(12.5),
-                    egui::Color32::WHITE,
+                    if clip.muted { muted() } else { egui::Color32::WHITE },
                 );
+                // botão mutar/desmutar no canto do clipe com áudio
+                if clip.has_audio && crect.width() > 44.0 {
+                    let mrect = egui::Rect::from_min_size(
+                        egui::pos2(crect.max.x - 24.0, crect.min.y + 3.0),
+                        egui::vec2(20.0, 16.0),
+                    );
+                    painter.rect_filled(
+                        mrect,
+                        2.0,
+                        if clip.muted { accent() } else { egui::Color32::from_black_alpha(170) },
+                    );
+                    painter.text(
+                        mrect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "M",
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::WHITE,
+                    );
+                    mute_rects.push(Some(mrect));
+                } else {
+                    mute_rects.push(None);
+                }
                 if !clip.text.trim().is_empty() {
                     painter.text(
                         egui::pos2(crect.min.x + 7.0, crect.min.y + 5.0),
@@ -3358,8 +3681,8 @@ impl App {
                     crect,
                     3.0,
                     egui::Stroke::new(
-                        if selected { 2.0_f32 } else { 1.0_f32 },
-                        if selected { accent() } else { border() },
+                        if marked { 2.0_f32 } else { 1.0_f32 },
+                        if marked { accent() } else { border() },
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -3385,12 +3708,13 @@ impl App {
                     if clip.has_audio {
                         let x0 = x_of(start);
                         let x1 = x_of(start + clip.duration());
-                        let cy = origin.y + 144.0 + 15.0;
+                        let cy = origin.y + lanes[3].1 + lanes[3].2 / 2.0;
                         let mut x = x0 + 2.0;
                         let mut k = clip.id as f32 * 7.0;
                         while x < x1 - 2.0 {
                             k += 1.0;
-                            let amp = 3.0 + 11.0 * (k * 0.37).sin().abs() * (k * 0.11).cos().abs();
+                            let amp = (2.0 + (lanes[3].2 / 2.0 - 3.0).max(2.0) * (k * 0.37).sin().abs() * (k * 0.11).cos().abs())
+                                * if clip.muted { 0.25 } else { 1.0 };
                             painter.line_segment(
                                 [egui::pos2(x, cy - amp), egui::pos2(x, cy + amp)],
                                 egui::Stroke::new(1.5_f32, muted()),
@@ -3434,8 +3758,28 @@ impl App {
             let pointer = response.interact_pointer_pos();
             if response.drag_started() {
                 if let Some(pos) = pointer {
-                    let mut kind = DragKind::Playhead;
+                    let ctrl = ui.input(|i| i.modifiers.ctrl);
+                    // borda inferior da faixa (na coluna do cabeçalho):
+                    // arrastar muda a grossura da trilha
+                    let resize_lane = if !ctrl && pos.x < origin.x + pad {
+                        lanes.iter().position(|(_, y, h)| {
+                            (pos.y - (origin.y + y + h)).abs() <= 5.0
+                        })
+                    } else {
+                        None
+                    };
+                    let mut kind = if ctrl {
+                        // Ctrl+arrastar: selecionar vários clipes
+                        DragKind::RubberBand(pos)
+                    } else if let Some(n) = resize_lane {
+                        DragKind::TrackResize(n, pos.y, self.track_heights[n])
+                    } else {
+                        DragKind::Playhead
+                    };
                     for (i, crect) in clip_rects.iter().enumerate() {
+                        if !matches!(kind, DragKind::Playhead) {
+                            break;
+                        }
                         if crect.contains(pos) {
                             self.selected = Some(i);
                             kind = if pos.x - crect.min.x < 14.0 {
@@ -3522,18 +3866,24 @@ impl App {
                             clip.out_sec = new_out
                                 .clamp(clip.in_sec + 0.2, clip.source_duration.max(clip.in_sec + 0.2));
                         }
+                        DragKind::RubberBand(from) => {
+                            let sel_rect = egui::Rect::from_two_pos(from, pos);
+                            let hits: Vec<usize> = clip_rects
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, r)| r.intersects(sel_rect))
+                                .map(|(i, _)| i)
+                                .collect();
+                            self.selected = hits.first().copied();
+                            self.extra_selected = hits.iter().skip(1).copied().collect();
+                        }
+                        DragKind::TrackResize(n, origin_y, orig_h) => {
+                            self.track_heights[n] =
+                                (orig_h + (pos.y - origin_y)).clamp(16.0, 160.0);
+                        }
                         DragKind::Move(i) => {
                             // arrastar pra cima/baixo troca de trilha
-                            let rel_y = pos.y - origin.y;
-                            let target_track: u8 = if rel_y < 53.0 {
-                                2 // V3
-                            } else if rel_y < 79.0 {
-                                1 // V2
-                            } else if rel_y < 143.0 {
-                                0 // V1
-                            } else {
-                                3 // A1/A2
-                            };
+                            let target_track = track_at_y(pos.y - origin.y);
                             if self.project.clips[i].track != target_track {
                                 let start = self.project.clip_start(i);
                                 let clip = &mut self.project.clips[i];
@@ -3541,10 +3891,8 @@ impl App {
                                     clip.start_time = start;
                                 }
                                 clip.track = target_track;
-                                self.status = format!(
-                                    "clipe na trilha {}",
-                                    ["V1", "V2", "V3", "A2"][target_track as usize]
-                                );
+                                self.status =
+                                    format!("clipe na trilha {}", track_name(target_track));
                             }
                             if self.project.clips[i].track > 0 {
                                 // sobreposto: arrastar na horizontal move o início
@@ -3575,18 +3923,76 @@ impl App {
                     }
                 }
             }
+            if let (Some(DragKind::RubberBand(from)), Some(pos)) = (self.drag, pointer) {
+                let sel_rect = egui::Rect::from_two_pos(from, pos);
+                painter.rect_filled(sel_rect, 0.0, accent().gamma_multiply(0.18));
+                painter.rect_stroke(
+                    sel_rect,
+                    0.0,
+                    egui::Stroke::new(1.5_f32, accent()),
+                    egui::StrokeKind::Inside,
+                );
+            }
             if response.drag_stopped() {
                 self.snap_guide = None;
                 let was = self.drag.take();
-                if was == Some(DragKind::Playhead) {
-                    self.pending_seek = None;
-                    self.seek(self.playhead);
-                } else if was.is_some() {
-                    self.seek(self.playhead.min(self.project.total_duration()));
+                match was {
+                    Some(DragKind::Playhead) => {
+                        self.pending_seek = None;
+                        self.seek(self.playhead);
+                    }
+                    Some(DragKind::RubberBand(_)) => {
+                        let n = self.extra_selected.len()
+                            + usize::from(self.selected.is_some());
+                        self.status = format!("{n} clipe(s) selecionados — Ctrl+G agrupa");
+                    }
+                    Some(DragKind::TrackResize(..)) => {}
+                    Some(_) => {
+                        self.seek(self.playhead.min(self.project.total_duration()));
+                    }
+                    None => {}
                 }
             }
             if response.clicked() {
                 if let Some(pos) = pointer {
+                    // botão M do clipe: muta/desmuta sem buscar
+                    let mute_hit = mute_rects
+                        .iter()
+                        .position(|r| r.map_or(false, |r| r.contains(pos)));
+                    if let Some(i) = mute_hit {
+                        self.selected = Some(i);
+                        self.project.clips[i].muted = !self.project.clips[i].muted;
+                        self.status = if self.project.clips[i].muted {
+                            "clipe mutado".into()
+                        } else {
+                            "clipe desmutado".into()
+                        };
+                        if self.playing {
+                            self.start_audio();
+                        }
+                    } else if ui.input(|i| i.modifiers.ctrl) {
+                        // Ctrl+clique: marca/desmarca pra seleção múltipla
+                        for (i, crect) in clip_rects.iter().enumerate() {
+                            if crect.contains(pos) {
+                                if self.selected == Some(i) {
+                                    if let Some(first) = self.extra_selected.first().copied() {
+                                        self.selected = Some(first);
+                                        self.extra_selected.remove(0);
+                                        self.extra_selected.push(i);
+                                    }
+                                } else if let Some(p) =
+                                    self.extra_selected.iter().position(|&x| x == i)
+                                {
+                                    self.extra_selected.remove(p);
+                                } else if self.selected.is_none() {
+                                    self.selected = Some(i);
+                                } else {
+                                    self.extra_selected.push(i);
+                                }
+                                break;
+                            }
+                        }
+                    } else {
                     let mut on_clip = None;
                     for (i, crect) in clip_rects.iter().enumerate() {
                         if crect.contains(pos) {
@@ -3597,24 +4003,33 @@ impl App {
                     match on_clip {
                         Some(i) => {
                             self.selected = Some(i);
+                            self.extra_selected.clear();
                             self.seek(t_of(pos.x).clamp(0.0, total));
                         }
                         None => self.seek(t_of(pos.x).clamp(0.0, total)),
                     }
+                    }
                 }
             }
-            // botão direito no clipe: menu de contexto
+            // botão direito no clipe: menu de contexto.
+            // O clipe é fixado no clique direito — antes ele era
+            // recalculado pela posição do mouse a cada frame, então
+            // ao mover o mouse pras opções (fora do clipe) o menu
+            // esvaziava/sumia e não dava pra clicar em nada.
+            if response.secondary_clicked() {
+                self.context_clip = pointer.and_then(|pos| {
+                    clip_rects.iter().position(|r| r.contains(pos))
+                });
+                if let Some(i) = self.context_clip {
+                    self.selected = Some(i);
+                }
+            }
             let mut context_action: Option<&str> = None;
             let mut context_idx: Option<usize> = None;
             response.context_menu(|ui| {
-                if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                    for (i, crect) in clip_rects.iter().enumerate() {
-                        if crect.contains(pos) {
-                            context_idx = Some(i);
-                            break;
-                        }
-                    }
-                }
+                context_idx = self
+                    .context_clip
+                    .filter(|&i| i < self.project.clips.len());
                 if let Some(i) = context_idx {
                     ui.label(egui::RichText::new(&self.project.clips[i].name).strong());
                     if self.project.clips[i].has_audio
@@ -3635,8 +4050,19 @@ impl App {
                         context_action = Some("freeze");
                         ui.close();
                     }
+                    if self.project.clips[i].has_audio {
+                        let label = if self.project.clips[i].muted {
+                            "Desmutar clipe"
+                        } else {
+                            "Mutar clipe"
+                        };
+                        if ui.button(label).clicked() {
+                            context_action = Some("mute");
+                            ui.close();
+                        }
+                    }
                     ui.separator();
-                    for (track, label) in [(0u8, "Mover pra V1"), (1, "Mover pra V2"), (2, "Mover pra V3"), (3, "Mover pra A2")] {
+                    for (track, label) in [(0u8, "Mover pra V1"), (1, "Mover pra V2"), (2, "Mover pra V3"), (3, "Mover pra A2"), (4, "Mover pra A3")] {
                         if ui.button(label).clicked() {
                             self.snapshot();
                             let start = self.project.clip_start(i);
@@ -3659,11 +4085,23 @@ impl App {
             });
             if let (Some(action), Some(i)) = (context_action, context_idx) {
                 self.selected = Some(i);
+                self.context_clip = None;
                 match action {
                     "unlink" => self.unlink_audio(i),
                     "split" => self.split_at_playhead(),
                     "dup" => self.duplicate_selected(),
                     "freeze" => self.freeze_frame(),
+                    "mute" => {
+                        self.project.clips[i].muted = !self.project.clips[i].muted;
+                        self.status = if self.project.clips[i].muted {
+                            "clipe mutado".into()
+                        } else {
+                            "clipe desmutado".into()
+                        };
+                        if self.playing {
+                            self.start_audio();
+                        }
+                    }
                     "del" => self.delete_selected(),
                     _ => {}
                 }
@@ -3677,16 +4115,7 @@ impl App {
                     clip.id = self.next_id;
                     self.next_id += 1;
                     if let Some(pos) = pointer {
-                        let rel_y = pos.y - origin.y;
-                        clip.track = if rel_y < 53.0 {
-                            2
-                        } else if rel_y < 79.0 {
-                            1
-                        } else if rel_y < 143.0 {
-                            0
-                        } else {
-                            3
-                        };
+                        clip.track = track_at_y(pos.y - origin.y);
                         if clip.track > 0 {
                             clip.start_time = t_of(pos.x).max(0.0);
                         }
@@ -3695,18 +4124,22 @@ impl App {
                     self.spawn_thumb(&clip);
                     self.project.clips.push(clip);
                     self.selected = Some(self.project.clips.len() - 1);
-                    self.status = format!(
-                        "mídia adicionada na trilha {}",
-                        ["V1", "V2", "V3", "A2"][track as usize]
-                    );
+                    self.status =
+                        format!("mídia adicionada na trilha {}", track_name(track));
                 }
             }
             if response.hovered() {
                 if let Some(pos) = pointer {
+                    let on_lane_edge = pos.x < origin.x + pad
+                        && lanes
+                            .iter()
+                            .any(|(_, y, h)| (pos.y - (origin.y + y + h)).abs() <= 5.0);
                     let on_edge = clip_rects.iter().any(|r| {
                         r.contains(pos) && (pos.x - r.min.x < 14.0 || r.max.x - pos.x < 14.0)
                     });
-                    ui.ctx().set_cursor_icon(if on_edge {
+                    ui.ctx().set_cursor_icon(if on_lane_edge {
+                        egui::CursorIcon::ResizeVertical
+                    } else if on_edge {
                         egui::CursorIcon::ResizeHorizontal
                     } else {
                         egui::CursorIcon::Grab
@@ -3827,7 +4260,7 @@ impl App {
                                 ));
                             }
                             self.playing = false;
-                            self.audio.stop();
+                            self.stop_all_audio();
                             self.start_next_queued_export();
                         }
                     }
@@ -3865,7 +4298,7 @@ impl App {
                             self.export_started = Some(Instant::now());
                             self.export_progress = (0, 0);
                             self.playing = false;
-                            self.audio.stop();
+                            self.stop_all_audio();
                         }
                     }
                 }
@@ -4310,7 +4743,7 @@ impl App {
                 self.playing = true;
                 self.last_tick = Instant::now();
             }
-            self.audio.stop();
+            self.stop_all_audio();
             self.status = format!("ré {:.0}x (J de novo acelera, K pausa)", self.play_rate.abs());
         }
         let (space, split, delete, undo, left, right, shift) = ctx.input(|i| {
@@ -4343,7 +4776,7 @@ impl App {
                     Some(self.selected.unwrap_or(0).min(self.project.clips.len() - 1))
                 };
                 self.playing = false;
-                self.audio.stop();
+                self.stop_all_audio();
                 self.seek(self.playhead.min(self.project.total_duration()));
                 self.status = "desfeito".into();
             }

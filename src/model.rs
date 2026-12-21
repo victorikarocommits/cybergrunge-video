@@ -664,7 +664,8 @@ pub struct Clip {
     pub opacity: f32, // 0..1 (inspector)
     #[serde(default)]
     pub blend: BlendMode,
-    /// Trilha: 0=V1 (base), 1=V2, 2=V3 (sobrepostas), 3=A2 (áudio extra)
+    /// Trilha: 0=V1 (base), 1=V2, 2=V3 (sobrepostas),
+    /// 3=A2 e 4=A3 (áudio extra)
     #[serde(default)]
     pub track: u8,
     /// Início absoluto na timeline p/ trilhas sobrepostas (segundos)
@@ -699,6 +700,9 @@ pub struct Clip {
     /// Suavidade da borda da máscara (0..0.5)
     #[serde(default)]
     pub mask_feather: f32,
+    /// Mutado: silêncio na prévia e na exportação (sem apagar o volume).
+    #[serde(default)]
+    pub muted: bool,
 }
 
 impl Clip {
@@ -781,6 +785,7 @@ impl Clip {
             mask_size: 0.8,
             mask_feather: 0.05,
             group: 0,
+            muted: false,
         }
     }
     pub fn duration(&self) -> f64 {
@@ -913,6 +918,30 @@ impl Project {
         v.sort_by_key(|&i| self.clips[i].track);
         v
     }
+    /// Clipes de áudio fora da base ativos no tempo t (V2/V3 com
+    /// áudio, A2 e A3) — os que a prévia/exportação mixam por cima.
+    pub fn extra_audio_at(&self, t: f64) -> Vec<usize> {
+        self.clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.track > 0
+                    && c.has_audio
+                    && !c.muted
+                    && !c.reverse
+                    && t >= c.start_time
+                    && t < c.start_time + c.duration()
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+    /// Trilha de áudio livre no trecho: A2 se couber, senão A3.
+    pub fn free_audio_track(&self, start: f64, dur: f64) -> u8 {
+        let busy = self.clips.iter().any(|c| {
+            c.track == 3 && start < c.start_time + c.duration() && c.start_time < start + dur
+        });
+        if busy { 4 } else { 3 }
+    }
     pub fn split_at(&mut self, t: f64, new_id: u64) -> Option<usize> {
         let (idx, _start, local) = self.clip_at(t)?;
         let clip = &self.clips[idx];
@@ -1035,6 +1064,35 @@ mod tests {
         let c = Clip::new(1, PathBuf::from("capa.png"), MediaKind::Image, 0.0, 1000, 1000, false);
         assert!((c.duration() - 5.0).abs() < 1e-9);
         assert_eq!(c.source_duration, 60.0);
+    }
+
+    #[test]
+    fn a3_extra_audio_and_free_track() {
+        let mut p = Project::default();
+        let mut a2 = clip(2, 5.0);
+        a2.track = 3;
+        a2.start_time = 0.0;
+        let mut a3 = clip(3, 5.0);
+        a3.track = 4;
+        a3.start_time = 1.0;
+        let mut muted = clip(4, 5.0);
+        muted.track = 4;
+        muted.muted = true;
+        p.clips = vec![clip(1, 10.0), a2, a3, muted];
+        assert_eq!(p.extra_audio_at(2.0), vec![1, 2]);
+        assert_eq!(p.free_audio_track(0.0, 5.0), 4);
+        assert_eq!(p.free_audio_track(6.0, 2.0), 3);
+        assert!((p.total_duration() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn old_project_without_muted_opens() {
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 5.0)];
+        let mut v: serde_json::Value = serde_json::to_value(&p).unwrap();
+        v["clips"][0].as_object_mut().unwrap().remove("muted");
+        let back: Project = serde_json::from_value(v).unwrap();
+        assert!(!back.clips[0].muted);
     }
 
     #[test]
