@@ -1004,8 +1004,19 @@ impl Project {
     }
     pub fn split_at(&mut self, t: f64, new_id: u64) -> Option<usize> {
         let (idx, _start, local) = self.clip_at(t)?;
-        let clip = &self.clips[idx];
-        if local < 0.15 || local > clip.duration() - 0.15 {
+        if local < 0.15 || local > self.clips[idx].duration() - 0.15 {
+            return None;
+        }
+        self.split_clip_at(idx, t, new_id)
+    }
+
+    /// Corta um clipe específico (qualquer trilha) no tempo absoluto
+    /// t da timeline — a lâmina (S) estilo FL Studio. Respeita
+    /// velocidade e in/out; sobreposto: a segunda metade começa em t.
+    pub fn split_clip_at(&mut self, idx: usize, t: f64, new_id: u64) -> Option<usize> {
+        let clip = self.clips.get(idx)?;
+        let local = t - self.clip_start(idx);
+        if local < 0.05 || local > clip.duration() - 0.05 {
             return None;
         }
         let cut_source = clip.in_sec + local * clip.speed;
@@ -1014,6 +1025,9 @@ impl Project {
         second.in_sec = cut_source;
         second.fade_in = 0.0;
         second.transition = Transition::None;
+        if second.track > 0 {
+            second.start_time = t;
+        }
         self.clips[idx].out_sec = cut_source;
         self.clips[idx].fade_out = 0.0;
         self.clips.insert(idx + 1, second);
@@ -1120,6 +1134,22 @@ mod tests {
         assert_eq!(idx, 1);
         assert!((start - 5.0).abs() < 1e-9);
         assert!((local - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn blade_splits_overlay_at_exact_time() {
+        let mut p = Project::default();
+        let mut a = clip(1, 10.0);
+        a.track = 3; // A2
+        a.start_time = 2.0;
+        a.speed = 2.0; // dura 5s na timeline: 2..7
+        p.clips = vec![a];
+        let idx = p.split_clip_at(0, 4.0, 99).unwrap();
+        assert_eq!(idx, 1);
+        assert!((p.clips[0].duration() - 2.0).abs() < 1e-9);
+        assert!((p.clips[1].start_time - 4.0).abs() < 1e-9);
+        assert!((p.clips[1].in_sec - 4.0).abs() < 1e-9); // 2s locais a 2x
+        assert!(p.split_clip_at(0, 2.01, 100).is_none()); // colado na borda
     }
 
     #[test]

@@ -36,12 +36,13 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Topo limpo: segunda linha removida e o seletor de formato foi pra barra da timeline, perto do ajustar.",
-    "Violetcut: ícone novo, ícones próprios, barra estilo Illustrator, Max Headroom.",
+    "Lâmina de corte estilo FL: S vira a lâmina, clica no clipe e corta ali; Shift+S corta no playhead.",
+    "Painel direito recolhe sem clipe selecionado e o transporte fica centralizado sob a prévia.",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
-/// tema, cor de destaque e zoom, em .cgv-prefs.json ao lado do exe.
+/// tema, cor de destaque, zoom e painel direito recolhido,
+/// em .cgv-prefs.json ao lado do exe.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Prefs {
     #[serde(default)]
@@ -50,12 +51,25 @@ struct Prefs {
     accent_rgb: u32,
     #[serde(default = "default_ui_zoom")]
     zoom: f32,
+    /// Painel direito (inspector/efeitos/áudio) recolhido.
+    /// Ausente em prefs antigas = expandido, como sempre foi.
+    #[serde(default)]
+    right_collapsed: bool,
 }
+/// Espelho do `right_collapsed` do App, no mesmo padrão do tema e
+/// do destaque: é daqui que o `save_prefs` lê, então qualquer
+/// caminho que já salva prefs preserva o estado do painel.
+static RIGHT_COLLAPSED: AtomicBool = AtomicBool::new(false);
 fn default_accent_rgb() -> u32 { 0xA855F7 }
 fn default_ui_zoom() -> f32 { 1.0 }
 impl Default for Prefs {
     fn default() -> Self {
-        Self { theme: 0, accent_rgb: default_accent_rgb(), zoom: default_ui_zoom() }
+        Self {
+            theme: 0,
+            accent_rgb: default_accent_rgb(),
+            zoom: default_ui_zoom(),
+            right_collapsed: false,
+        }
     }
 }
 /// Lê as prefs e aplica tema/destaque nos atômicos; devolve o zoom.
@@ -67,6 +81,7 @@ fn load_prefs() -> f32 {
         .unwrap_or_default();
     THEME.store(prefs.theme.min(6), Ordering::Relaxed);
     ACCENT_RGB.store(prefs.accent_rgb & 0xFF_FFFF, Ordering::Relaxed);
+    RIGHT_COLLAPSED.store(prefs.right_collapsed, Ordering::Relaxed);
     if prefs.zoom.is_finite() { prefs.zoom.clamp(0.6, 1.8) } else { 1.0 }
 }
 fn save_prefs(zoom: f32) {
@@ -74,6 +89,7 @@ fn save_prefs(zoom: f32) {
         theme: theme(),
         accent_rgb: ACCENT_RGB.load(Ordering::Relaxed),
         zoom: zoom.clamp(0.6, 1.8),
+        right_collapsed: RIGHT_COLLAPSED.load(Ordering::Relaxed),
     };
     if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
         let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
@@ -302,11 +318,68 @@ enum DragKind {
     RubberBand(egui::Pos2),
     // arrastar borda inferior da faixa: (faixa, y origem, altura origem)
     TrackResize(usize, f32, f32),
+    // lâmina (S) arrastando: já cortou algum clipe neste arrasto?
+    Blade(bool),
 }
 
 /// Nome da trilha pelo número guardado no clipe.
 fn track_name(track: u8) -> &'static str {
     ["V1", "V2", "V3", "A2", "A3"].get(track as usize).copied().unwrap_or("V1")
+}
+
+/// Clipe sob o mouse pra lâmina (S): qualquer trilha; na faixa A1
+/// (forma de onda da base) vale o clipe da V1 naquele tempo.
+fn blade_hit(
+    project: &Project,
+    clip_rects: &[egui::Rect],
+    a1_lane: egui::Rect,
+    pos: egui::Pos2,
+    t: f64,
+) -> Option<usize> {
+    // de trás pra frente: o desenhado por cima ganha
+    for (i, r) in clip_rects.iter().enumerate().rev() {
+        if r.contains(pos) {
+            return Some(i);
+        }
+    }
+    if a1_lane.contains(pos) {
+        if let Some((idx, start, _)) = project.clip_at(t) {
+            if t >= start && t < start + project.clips[idx].duration() {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+/// Ícone da lâmina seguindo o mouse (estilo slice do FL Studio):
+/// lâmina diagonal azul com cabo, ponta no ponto de corte.
+fn draw_blade(painter: &egui::Painter, pos: egui::Pos2) {
+    let blue = egui::Color32::from_rgb(0x38, 0xBD, 0xF8);
+    let dark = egui::Color32::from_rgb(0x0C, 0x4A, 0x6E);
+    // lâmina: triângulo curvo aproximado, ponta embaixo-esquerda
+    let blade = vec![
+        pos + egui::vec2(-2.0, 10.0),
+        pos + egui::vec2(3.0, -4.0),
+        pos + egui::vec2(9.0, -12.0),
+        pos + egui::vec2(13.0, -13.0),
+        pos + egui::vec2(7.0, -2.0),
+        pos + egui::vec2(2.0, 8.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        blade,
+        blue,
+        egui::Stroke::new(1.2_f32, egui::Color32::WHITE),
+    ));
+    // cabo
+    painter.line_segment(
+        [pos + egui::vec2(10.0, -11.0), pos + egui::vec2(17.0, -18.0)],
+        egui::Stroke::new(4.5_f32, dark),
+    );
+    painter.line_segment(
+        [pos + egui::vec2(10.0, -11.0), pos + egui::vec2(17.0, -18.0)],
+        egui::Stroke::new(2.0_f32, blue),
+    );
 }
 
 struct App {
@@ -371,6 +444,13 @@ struct App {
     // UI estilo NOISE (referência do Victor)
     left_mode: u8,   // 0 mídia, 1 presets
     right_tab: u8,   // 0 inspector, 1 efeitos, 2 áudio
+    /// Painel direito recolhido numa faixa fina (só o botão de
+    /// mostrar): sem clipe selecionado ele só ocupa lugar, e
+    /// recolhido a prévia ganha a largura. Persistido nas prefs.
+    right_collapsed: bool,
+    /// Seleção válida no frame anterior, pra recolher/expandir o
+    /// painel direito automaticamente só na transição.
+    prev_has_selection: Option<bool>,
     settings_open: bool,
     show_start: bool,
     export_started: Option<Instant>,
@@ -510,6 +590,9 @@ impl App {
             update_manual: false,
             left_mode: 0,
             right_tab: 0,
+            // load_prefs roda antes do App::new e deixa o valor aqui
+            right_collapsed: RIGHT_COLLAPSED.load(Ordering::Relaxed),
+            prev_has_selection: None,
             settings_open: false,
             show_start: true,
             export_started: None,
@@ -1710,6 +1793,23 @@ impl App {
         }
     }
 
+    /// Lâmina (S): corta o clipe idx no tempo t. Quem chama cuida
+    /// do snapshot (um por clique/arrasto inteiro).
+    fn blade_cut(&mut self, idx: usize, t: f64) -> bool {
+        let id = self.next_id;
+        match self.project.split_clip_at(idx, t, id) {
+            Some(new_idx) => {
+                self.next_id += 1;
+                self.selected = Some(new_idx);
+                let clip = self.project.clips[new_idx].clone();
+                self.spawn_thumb(&clip);
+                self.status = "cortado ✂ (S de novo ou Esc volta pra selecionar)".into();
+                true
+            }
+            None => false,
+        }
+    }
+
     fn duplicate_selected(&mut self) {
         let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
             return;
@@ -1955,7 +2055,7 @@ impl App {
                                 self.status = "desfeito".into();
                             }
                         }
-                        if ui.button("Cortar no playhead (S)").clicked() {
+                        if ui.button("Cortar no playhead (Shift+S)").clicked() {
                             self.split_at_playhead();
                             ui.close();
                         }
@@ -1982,9 +2082,9 @@ impl App {
                         if ui.button("Presets").clicked() { self.left_mode = 1; ui.close(); }
                         if ui.button("Ferramentas").clicked() { self.left_mode = 2; ui.close(); }
                         ui.separator();
-                        if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close(); }
-                        if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close(); }
-                        if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close(); }
+                        if ui.button("Inspector").clicked() { self.open_right_tab(ctx, 0); ui.close(); }
+                        if ui.button("Efeitos").clicked() { self.open_right_tab(ctx, 1); ui.close(); }
+                        if ui.button("Áudio").clicked() { self.open_right_tab(ctx, 2); ui.close(); }
                         ui.separator();
                         let audio_label = if self.audio_on {
                             "Áudio da prévia: ligado"
@@ -2020,9 +2120,9 @@ impl App {
                         if ui.button("Presets").clicked() { self.left_mode = 1; ui.close(); }
                         if ui.button("Ferramentas").clicked() { self.left_mode = 2; ui.close(); }
                         ui.separator();
-                        if ui.button("Inspector").clicked() { self.right_tab = 0; ui.close(); }
-                        if ui.button("Efeitos").clicked() { self.right_tab = 1; ui.close(); }
-                        if ui.button("Áudio").clicked() { self.right_tab = 2; ui.close(); }
+                        if ui.button("Inspector").clicked() { self.open_right_tab(ctx, 0); ui.close(); }
+                        if ui.button("Efeitos").clicked() { self.open_right_tab(ctx, 1); ui.close(); }
+                        if ui.button("Áudio").clicked() { self.open_right_tab(ctx, 2); ui.close(); }
                         ui.separator();
                         if ui.button("Configurações").clicked() {
                             self.settings_open = true;
@@ -2039,7 +2139,7 @@ impl App {
                             self.freeze_frame();
                             ui.close();
                         }
-                        if ui.button("Cortar no playhead (S)").clicked() {
+                        if ui.button("Cortar no playhead (Shift+S)").clicked() {
                             self.split_at_playhead();
                             ui.close();
                         }
@@ -2093,19 +2193,19 @@ impl App {
                     ui.menu_button("Ajustes", |ui| {
                         ui.set_min_width(240.0);
                         if ui.button("Cor e exposição (inspector)").clicked() {
-                            self.right_tab = 0;
+                            self.open_right_tab(ctx, 0);
                             ui.close();
                         }
                         if ui.button("Áudio: EQ, compressor, ruído").clicked() {
-                            self.right_tab = 2;
+                            self.open_right_tab(ctx, 2);
                             ui.close();
                         }
                         if ui.button("Crop — recorte livre").clicked() {
-                            self.right_tab = 0;
+                            self.open_right_tab(ctx, 0);
                             ui.close();
                         }
                         if ui.button("Keyframes").clicked() {
-                            self.right_tab = 0;
+                            self.open_right_tab(ctx, 0);
                             ui.close();
                         }
                         ui.separator();
@@ -2346,8 +2446,10 @@ impl App {
                             1 => self.left_mode == 1,
                             2 => self.left_mode == 3,
                             3 => self.left_mode == 2,
-                            4 => self.right_tab == 0,
-                            5 => self.right_tab == 1,
+                            // recolhido, nenhuma aba está "acesa":
+                            // clicar em TEXTO/EFEITOS reabre o painel
+                            4 => !self.right_collapsed && self.right_tab == 0,
+                            5 => !self.right_collapsed && self.right_tab == 1,
                             _ => self.settings_open,
                         };
                         let _ = icon;
@@ -2365,8 +2467,8 @@ impl App {
                                 1 => self.left_mode = 1,
                                 2 => self.left_mode = 3,
                                 3 => self.left_mode = 2,
-                                4 => self.right_tab = 0,
-                                5 => self.right_tab = 1,
+                                4 => self.open_right_tab(ctx, 0),
+                                5 => self.open_right_tab(ctx, 1),
                                 _ => self.settings_open = true,
                             }
                         }
@@ -2444,7 +2546,7 @@ impl App {
                     ui.add_space(4.0);
                     for (i, (name, desc)) in [
                         ("Selecionar", "clica nos clipes e painéis"),
-                        ("Cortar", "corta o clipe no playhead (S)"),
+                        ("Cortar", "lâmina: clica no clipe pra cortar (S)"),
                         ("Crop", "recorte livre no inspector"),
                         ("Texto", "legenda do clipe no inspector"),
                         ("Mover / Transformar", "Ctrl+T: escala e posição"),
@@ -2464,9 +2566,13 @@ impl App {
                         if ui.add(btn).clicked() {
                             self.tool = i as u8;
                             match i {
-                                1 => self.split_at_playhead(),
-                                2 => self.right_tab = 0,
-                                3 => self.right_tab = 0,
+                                1 => {
+                                    self.status =
+                                        "lâmina ativa — clica no clipe pra cortar (Esc volta)"
+                                            .into()
+                                }
+                                2 => self.open_right_tab(ctx, 0),
+                                3 => self.open_right_tab(ctx, 0),
                                 4 => self.enter_transform(),
                                 5 => self.freeze_frame(),
                                 _ => {}
@@ -2740,7 +2846,70 @@ impl App {
             });
     }
 
+    /// Recolhe/expande o painel direito e persiste a preferência.
+    /// Automático na transição de seleção (sync_right_panel): sem
+    /// clipe selecionado recolhe pra prévia ganhar largura, ao
+    /// selecionar expande de volta. Expandir manualmente sem
+    /// seleção fica aberto até desselecionar de novo ou recolher
+    /// no botão — a sincronização só age quando a seleção muda.
+    fn set_right_collapsed(&mut self, ctx: &egui::Context, collapsed: bool) {
+        if self.right_collapsed != collapsed {
+            self.right_collapsed = collapsed;
+            RIGHT_COLLAPSED.store(collapsed, Ordering::Relaxed);
+            save_prefs(ctx.zoom_factor());
+        }
+    }
+
+    /// Vai pra uma aba do painel direito mostrando o painel: pedir
+    /// Inspector/Efeitos/Áudio em qualquer menu com o painel
+    /// recolhido tem que abrir o painel, não só trocar a aba
+    /// escondida.
+    fn open_right_tab(&mut self, ctx: &egui::Context, tab: u8) {
+        self.right_tab = tab;
+        self.set_right_collapsed(ctx, false);
+    }
+
+    fn sync_right_panel(&mut self, ctx: &egui::Context) {
+        let has = self
+            .selected
+            .is_some_and(|i| i < self.project.clips.len());
+        if self.prev_has_selection != Some(has) {
+            self.prev_has_selection = Some(has);
+            self.set_right_collapsed(ctx, !has);
+        }
+    }
+
     fn right_panel(&mut self, ctx: &egui::Context) {
+        if self.right_collapsed {
+            // Faixa fina com o botão de mostrar sempre alcançável.
+            // Id próprio ("right-collapsed") pra largura arrastada
+            // do painel expandido ("right") não ser sobrescrita:
+            // ao expandir, volta a largura que o usuário deixou.
+            egui::SidePanel::right("right-collapsed")
+                .resizable(false)
+                .exact_width(36.0)
+                .frame(
+                    egui::Frame::default()
+                        .fill(panel())
+                        .inner_margin(egui::Margin::same(4)),
+                )
+                .show(ctx, |ui| {
+                    let btn = egui::Button::new(
+                        egui::RichText::new("◀").strong().color(text()),
+                    )
+                    .fill(panel2())
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .min_size(egui::vec2(28.0, 36.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Mostrar painel do clipe (inspector, efeitos e áudio)")
+                        .clicked()
+                    {
+                        self.set_right_collapsed(ctx, false);
+                    }
+                });
+            return;
+        }
         egui::SidePanel::right("right")
             .resizable(true)
             .default_width(320.0)
@@ -2758,6 +2927,22 @@ impl App {
                             self.right_tab = i as u8;
                         }
                     }
+                    // recolher o painel: a prévia ganha a largura
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            egui::RichText::new("▶").strong().color(muted()),
+                        )
+                        .fill(panel2())
+                        .corner_radius(egui::CornerRadius::ZERO)
+                        .min_size(egui::vec2(28.0, 26.0));
+                        if ui
+                            .add(btn)
+                            .on_hover_text("Recolher painel do clipe — a prévia ganha largura")
+                            .clicked()
+                        {
+                            self.set_right_collapsed(ctx, true);
+                        }
+                    });
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().id_salt("right-scroll").show(ui, |ui| {
@@ -2783,7 +2968,7 @@ impl App {
                             .color(muted()),
                     );
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Cortar").on_hover_text("corta no playhead (S)").clicked() {
+                        if ui.button("Cortar").on_hover_text("corta no playhead (Shift+S)").clicked() {
                             self.split_at_playhead();
                         }
                         if ui.button("Duplicar").clicked() {
@@ -3725,8 +3910,10 @@ impl App {
                 }
             });
 
-            // transporte
+            // transporte centralizado em relação à prévia
             ui.horizontal(|ui| {
+                let group_w = 34.0 * 3.0 + ui.spacing().item_spacing.x * 2.0;
+                ui.add_space(((ui.available_width() - group_w) / 2.0).max(0.0));
                 // transporte com os ícones do Victor, todos do mesmo tamanho
                 if icon_button(ui, 34.0, Icon::BackStart, "voltar pro início", false).clicked() {
                     self.seek(0.0);
@@ -3749,6 +3936,8 @@ impl App {
                     let total = self.project.total_duration();
                     self.seek((total - 0.05).max(0.0));
                 }
+            });
+            ui.horizontal(|ui| {
                 let total = self.project.total_duration();
                 ui.label(
                     egui::RichText::new(format!(
@@ -3789,8 +3978,25 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("TIMELINE").strong().color(accent_light()));
                     ui.separator();
-                    if ui.button("Cortar (S)").clicked() {
-                        self.split_at_playhead();
+                    let blade_btn = egui::Button::new(
+                        egui::RichText::new("Cortar (S)").strong().color(if self.tool == 1 {
+                            egui::Color32::WHITE
+                        } else {
+                            text()
+                        }),
+                    )
+                    .fill(if self.tool == 1 { accent() } else { panel2() });
+                    if ui
+                        .add(blade_btn)
+                        .on_hover_text("lâmina: clica no clipe pra cortar ali (S liga/desliga, Shift+S corta no playhead)")
+                        .clicked()
+                    {
+                        self.tool = if self.tool == 1 { 0 } else { 1 };
+                        self.status = if self.tool == 1 {
+                            "lâmina ativa — clica no clipe pra cortar (Esc volta)".into()
+                        } else {
+                            "selecionar".into()
+                        };
                     }
                     if ui.button("Duplicar").clicked() {
                         self.duplicate_selected();
@@ -4148,11 +4354,58 @@ impl App {
                 accent(),
             );
 
+            // lâmina (S): cursor do sistema some, guia no ponto de
+            // corte e ícone da lâmina seguindo o mouse
+            let a1_rect = egui::Rect::from_min_size(
+                egui::pos2(origin.x + pad, origin.y + lanes[3].1),
+                egui::vec2(content_w, lanes[3].2),
+            );
+            if self.tool == 1 {
+                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                    if rect.contains(pos) {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                        let hit = blade_hit(
+                            &self.project,
+                            &clip_rects,
+                            a1_rect,
+                            pos,
+                            t_of(pos.x),
+                        );
+                        if let Some(i) = hit {
+                            let r = clip_rects[i];
+                            painter.line_segment(
+                                [
+                                    egui::pos2(pos.x, r.min.y),
+                                    egui::pos2(pos.x, r.max.y),
+                                ],
+                                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0x38, 0xBD, 0xF8)),
+                            );
+                        }
+                        draw_blade(&painter, pos);
+                    }
+                }
+            }
+
             // interação
             let pointer = response.interact_pointer_pos();
             if response.drag_started() {
                 if let Some(pos) = pointer {
                     let ctrl = ui.input(|i| i.modifiers.ctrl);
+                    if self.tool == 1 && !ctrl {
+                        // lâmina: corta já e segue cortando no arrasto;
+                        // um snapshot pro arrasto inteiro
+                        self.snapshot();
+                        let cut = blade_hit(
+                            &self.project,
+                            &clip_rects,
+                            a1_rect,
+                            pos,
+                            t_of(pos.x),
+                        )
+                        .map(|i| self.blade_cut(i, t_of(pos.x)))
+                        .unwrap_or(false);
+                        self.drag = Some(DragKind::Blade(cut));
+                    } else {
                     // borda inferior da faixa (na coluna do cabeçalho):
                     // arrastar muda a grossura da trilha
                     let resize_lane = if !ctrl && pos.x < origin.x + pad {
@@ -4194,6 +4447,7 @@ impl App {
                         self.playhead = t_of(pos.x).clamp(0.0, total);
                         self.pending_seek = Some(self.playhead);
                     }
+                    }
                 }
             }
             if response.dragged() {
@@ -4202,6 +4456,20 @@ impl App {
                         DragKind::Playhead => {
                             self.playhead = t_of(pos.x).clamp(0.0, total);
                             self.pending_seek = Some(self.playhead);
+                        }
+                        DragKind::Blade(cut_any) => {
+                            let cut = blade_hit(
+                                &self.project,
+                                &clip_rects,
+                                a1_rect,
+                                pos,
+                                t_of(pos.x),
+                            )
+                            .map(|i| self.blade_cut(i, t_of(pos.x)))
+                            .unwrap_or(false);
+                            if cut && !cut_any {
+                                self.drag = Some(DragKind::Blade(true));
+                            }
                         }
                         DragKind::TrimL(i, origin_x, orig_in) => {
                             // posição absoluta desde o início do arrasto
@@ -4341,6 +4609,13 @@ impl App {
                         self.status = format!("{n} clipe(s) selecionados — Ctrl+G agrupa");
                     }
                     Some(DragKind::TrackResize(..)) => {}
+                    Some(DragKind::Blade(cut_any)) => {
+                        if cut_any {
+                            self.seek(self.playhead.min(self.project.total_duration()));
+                        } else {
+                            self.undo.pop();
+                        }
+                    }
                     Some(_) => {
                         self.seek(self.playhead.min(self.project.total_duration()));
                     }
@@ -4349,6 +4624,23 @@ impl App {
             }
             if response.clicked() {
                 if let Some(pos) = pointer {
+                    if self.tool == 1 {
+                        self.snapshot();
+                        let cut = blade_hit(
+                            &self.project,
+                            &clip_rects,
+                            a1_rect,
+                            pos,
+                            t_of(pos.x),
+                        )
+                        .map(|i| self.blade_cut(i, t_of(pos.x)))
+                        .unwrap_or(false);
+                        if cut {
+                            self.seek(self.playhead.min(self.project.total_duration()));
+                        } else {
+                            self.undo.pop();
+                        }
+                    } else {
                     // botão M do clipe: muta/desmuta sem buscar
                     let mute_hit = mute_rects
                         .iter()
@@ -4405,6 +4697,7 @@ impl App {
                     }
                 }
             }
+                    }
             // botão direito no clipe: menu de contexto.
             // O clipe é fixado no clique direito — antes ele era
             // recalculado pela posição do mouse a cada frame, então
@@ -4910,7 +5203,8 @@ impl App {
                 for line in [
                     "Espaço — play / pause",
                     "J / K / L — ré / pausa / play (J e L repetidos aceleram 2x, 4x)",
-                    "S — cortar no playhead",
+                    "S — lâmina de corte (clica no clipe) · Shift+S — cortar no playhead",
+                    "V ou Esc — voltar pra selecionar",
                     "Ctrl+T — transformar mídia",
                     "Ctrl+Z — desfazer · Delete — apagar clipe",
                     "Setas — navegar 1s (Shift = 5s)",
@@ -5165,8 +5459,28 @@ impl App {
             self.play_rate = 1.0;
             self.toggle_play();
         }
-        if split && !self.project.clips.is_empty() {
+        // S = lâmina de corte estilo FL (liga/desliga); Shift+S
+        // corta direto no playhead, como era antes
+        let (s_plain, v_key, esc_key) = ctx.input(|i| {
+            (
+                !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::S),
+                !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::V),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if split && shift && !self.project.clips.is_empty() {
             self.split_at_playhead();
+        } else if s_plain && !shift {
+            self.tool = if self.tool == 1 { 0 } else { 1 };
+            self.status = if self.tool == 1 {
+                "lâmina ativa — clica no clipe pra cortar (Esc volta)".into()
+            } else {
+                "selecionar".into()
+            };
+        }
+        if (v_key || esc_key) && self.tool == 1 && !self.transform_mode {
+            self.tool = 0;
+            self.status = "selecionar".into();
         }
         if delete {
             self.delete_selected();
@@ -5422,6 +5736,7 @@ impl eframe::App for App {
         self.top_bar(ctx);
         self.icon_rail(ctx);
         self.left_panel(ctx);
+        self.sync_right_panel(ctx);
         self.right_panel(ctx);
         self.timeline(ctx);
         self.center(ctx);
@@ -5668,4 +5983,27 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(App::new(initial_files)))
         }),
     )
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::Prefs;
+
+    #[test]
+    fn prefs_antigas_sem_painel_recolhido_abrem_expandidas() {
+        // .cgv-prefs.json de antes desta mudança: sem o campo novo,
+        // o painel tem que abrir expandido, como sempre foi.
+        let old = r#"{"theme":5,"accent_rgb":11032055,"zoom":1.25}"#;
+        let prefs: Prefs = serde_json::from_str(old).unwrap();
+        assert!(!prefs.right_collapsed);
+        assert_eq!(prefs.theme, 5);
+    }
+
+    #[test]
+    fn painel_recolhido_sobrevive_ao_roundtrip_das_prefs() {
+        let prefs = Prefs { right_collapsed: true, ..Prefs::default() };
+        let text = serde_json::to_string(&prefs).unwrap();
+        let back: Prefs = serde_json::from_str(&text).unwrap();
+        assert!(back.right_collapsed);
+    }
 }
