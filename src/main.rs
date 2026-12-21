@@ -35,10 +35,8 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Mesclagem dentro de todos os efeitos, com preview no hover.",
-    "12 visualizers: Trap Nation, Equalizador, Player Clássico e mais.",
-    "8 presets novos com Gross Beat e o efeito Glitch virou Max Headroom.",
-    "Botões retos, zoom e tema salvos, 3 temas roxos (um claro).",
+    "Barra de cima estilo Illustrator: ícone, menus até o Misc, pílula com o nome da versão e botões de janela.",
+    "Violetcut: mesclagem nos efeitos, 12 visualizers, presets Gross Beat, Max Headroom, temas roxos.",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -1821,10 +1819,7 @@ impl App {
 
     /// Rail de ícones da esquerda (referência NOISE).
     /// Barra de menus com dropdown (Arquivo/Editar/Exibir/Efeitos/Ajuda).
-    fn menu_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("menu")
-            .frame(panel_frame(bg()))
-            .show(ctx, |ui| {
+    fn menus(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("Arquivo", |ui| {
                         ui.set_min_width(240.0);
@@ -2048,7 +2043,7 @@ impl App {
                             ui.close();
                         }
                     });
-                    ui.menu_button("Ajuda", |ui| {
+                    ui.menu_button("Misc", |ui| {
                         ui.set_min_width(240.0);
                         if ui.button("Verificar atualizações").clicked() {
                             self.check_updates_manual();
@@ -2063,7 +2058,206 @@ impl App {
                         ui.label("Ctrl+scroll zoom da UI · setas navegam");
                     });
                 });
+    }
+
+    /// Barra de título estilo Illustrator: ícone, separador, menus;
+    /// à direita pílula com nome+versão e botões da janela.
+    /// Janela sem decoração do sistema: arrastar a área vazia move,
+    /// duplo clique maximiza/restaura.
+    fn title_bar(&mut self, ctx: &egui::Context) {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        egui::TopBottomPanel::top("title")
+            .frame(panel_frame(bg()))
+            .exact_height(40.0)
+            .show(ctx, |ui| {
+                let bar = ui.max_rect();
+                // área de arrasto atrás dos widgets (menus/botões têm prioridade)
+                let drag = ui.interact(
+                    bar,
+                    egui::Id::new("title-drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if drag.drag_started() {
+                    if let Some(pos) = drag.interact_pointer_pos() {
+                        // só arrasta da área vazia (depois dos menus, antes da pílula)
+                        if pos.x > bar.left() + 600.0 && pos.x < bar.right() - 300.0 {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                    }
+                }
+                if drag.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                ui.horizontal_centered(|ui| {
+                    // ícone do app: olho roxo desenhado
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                    let c = rect.center();
+                    let painter = ui.painter();
+                    painter.circle_filled(c, 13.0, accent());
+                    painter.circle_filled(c, 8.5, egui::Color32::WHITE);
+                    painter.circle_filled(c, 4.5, egui::Color32::from_rgb(0x1A, 0x0B, 0x2E));
+                    painter.circle_filled(
+                        c + egui::vec2(1.8, -1.8),
+                        1.6,
+                        egui::Color32::WHITE,
+                    );
+                    ui.separator();
+                    self.menus(ctx, ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // fechar (hover vermelho), maximizar/restaurar, minimizar
+                        let close = egui::Button::new(
+                            egui::RichText::new("✕").size(14.0).color(text()),
+                        )
+                        .min_size(egui::vec2(42.0, 30.0));
+                        let resp = ui.add(close);
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                resp.rect,
+                                0.0,
+                                egui::Color32::from_rgb(0xC4, 0x2B, 0x1C),
+                            );
+                            ui.painter().text(
+                                resp.rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "✕",
+                                egui::FontId::proportional(14.0),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                        if resp.clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        let max_label = if maximized { "❐" } else { "□" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(max_label).size(13.0).color(text()),
+                                )
+                                .min_size(egui::vec2(42.0, 30.0)),
+                            )
+                            .on_hover_text(if maximized { "restaurar" } else { "maximizar" })
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                !maximized,
+                            ));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("—").size(13.0).color(text()),
+                                )
+                                .min_size(egui::vec2(42.0, 30.0)),
+                            )
+                            .on_hover_text("minimizar")
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        ui.add_space(6.0);
+                        // pílula nome+versão (única coisa arredondada)
+                        let pill_text = format!(
+                            "{}  v{}",
+                            RELEASE_NAME.to_uppercase(),
+                            update::fmt_version(update::APP_VERSION)
+                        );
+                        let pill = egui::Button::new(
+                            egui::RichText::new(pill_text)
+                                .size(12.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(accent())
+                        .corner_radius(egui::CornerRadius::same(255))
+                        .min_size(egui::vec2(0.0, 24.0));
+                        if ui
+                            .add(pill)
+                            .on_hover_text("verificar atualização no GitHub")
+                            .clicked()
+                        {
+                            self.check_updates_manual();
+                        }
+                    });
+                });
             });
+    }
+
+    /// Alças de resize nas bordas/cantos (janela sem decoração).
+    fn resize_handles(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        let e = 6.0;
+        let c = 14.0;
+        use egui::ResizeDirection::*;
+        let zones: [(egui::Rect, egui::ResizeDirection, egui::CursorIcon); 8] = [
+            (
+                egui::Rect::from_min_max(screen.min, egui::pos2(screen.max.x, screen.min.y + e)),
+                North,
+                egui::CursorIcon::ResizeNorth,
+            ),
+            (
+                egui::Rect::from_min_max(egui::pos2(screen.min.x, screen.max.y - e), screen.max),
+                South,
+                egui::CursorIcon::ResizeSouth,
+            ),
+            (
+                egui::Rect::from_min_max(screen.min, egui::pos2(screen.min.x + e, screen.max.y)),
+                West,
+                egui::CursorIcon::ResizeWest,
+            ),
+            (
+                egui::Rect::from_min_max(egui::pos2(screen.max.x - e, screen.min.y), screen.max),
+                East,
+                egui::CursorIcon::ResizeEast,
+            ),
+            (
+                egui::Rect::from_min_size(screen.min, egui::vec2(c, c)),
+                NorthWest,
+                egui::CursorIcon::ResizeNorthWest,
+            ),
+            (
+                egui::Rect::from_min_size(
+                    egui::pos2(screen.max.x - c, screen.min.y),
+                    egui::vec2(c, c),
+                ),
+                NorthEast,
+                egui::CursorIcon::ResizeNorthEast,
+            ),
+            (
+                egui::Rect::from_min_size(
+                    egui::pos2(screen.min.x, screen.max.y - c),
+                    egui::vec2(c, c),
+                ),
+                SouthWest,
+                egui::CursorIcon::ResizeSouthWest,
+            ),
+            (
+                egui::Rect::from_min_size(
+                    egui::pos2(screen.max.x - c, screen.max.y - c),
+                    egui::vec2(c, c),
+                ),
+                SouthEast,
+                egui::CursorIcon::ResizeSouthEast,
+            ),
+        ];
+        for (rect, dir, cursor) in zones {
+            let resp = egui::Area::new(egui::Id::new(("resize", dir as u8)))
+                .fixed_pos(rect.min)
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.allocate_exact_size(rect.size(), egui::Sense::drag()).1
+                })
+                .inner;
+            if resp.hovered() || resp.dragged() {
+                ctx.set_cursor_icon(cursor);
+            }
+            if resp.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
     }
 
     fn pick_media(&mut self) {
@@ -5157,8 +5351,8 @@ impl eframe::App for App {
         self.poll_channels(ctx);
         self.tick(ctx);
         self.keyboard(ctx);
+        self.title_bar(ctx);
         self.top_bar(ctx);
-        self.menu_bar(ctx);
         self.icon_rail(ctx);
         self.left_panel(ctx);
         self.right_panel(ctx);
@@ -5166,6 +5360,7 @@ impl eframe::App for App {
         self.center(ctx);
         self.poll_cover();
         self.poll_gen();
+        self.resize_handles(ctx);
         self.autosave_tick();
         for (id, preview) in &self.overlay_previews {
             let mut latest = None;
@@ -5392,7 +5587,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1080.0, 680.0])
             .with_title(format!("cybergrunge video v{}", update::fmt_version(update::APP_VERSION)))
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_decorations(false),
         ..Default::default()
     };
     eframe::run_native(
