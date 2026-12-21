@@ -66,6 +66,11 @@ pub enum MediaKind {
     Image,
     Gif,
     Audio,
+    /// Clipe de texto gerado (geradores Movie Maker/Brat): sem
+    /// arquivo, o frame é sintético e o texto é desenhado em
+    /// Rust sobre fundo transparente (ou opaco, se o Victor
+    /// desligar o toggle). Mora em V2/V3 sobre o vídeo.
+    Text,
 }
 
 impl MediaKind {
@@ -75,6 +80,7 @@ impl MediaKind {
             Self::Image => "🖼",
             Self::Gif => "GIF",
             Self::Audio => "♪",
+            Self::Text => "T",
         }
     }
     pub fn label(self) -> &'static str {
@@ -83,6 +89,7 @@ impl MediaKind {
             Self::Image => "imagem",
             Self::Gif => "GIF",
             Self::Audio => "áudio",
+            Self::Text => "texto",
         }
     }
 }
@@ -298,6 +305,8 @@ impl TextPreset {
             Self::Brat => "verde brat, minúsculo e borradinho, igual à capa",
         }
     }
+    /// Geradores do painel TEXTO. O Brat saiu daqui: mora no
+    /// GERAR (palavra por palavra, igual à trend).
     pub fn all() -> &'static [TextPreset] {
         &[
             Self::Typewriter,
@@ -313,7 +322,6 @@ impl TextPreset {
             Self::MovingTitlesLayered,
             Self::FadeInOut,
             Self::Scroll,
-            Self::Brat,
         ]
     }
 }
@@ -816,6 +824,11 @@ pub struct Clip {
     pub text_font: String,
     #[serde(default)]
     pub text_preset: TextPreset,
+    /// Clipe de texto gerado com fundo transparente (só o texto
+    /// sobre o vídeo de baixo). false = fundo escuro opaco.
+    /// Brat ignora: a capa é verde sempre.
+    #[serde(default)]
+    pub text_transparent_bg: bool,
     // ajustes base (antes da pilha de efeitos)
     #[serde(default)]
     pub brightness: f32,
@@ -978,6 +991,7 @@ impl Clip {
             text_anim: TextAnim::None,
             text_font: String::new(),
             text_preset: TextPreset::None,
+            text_transparent_bg: false,
             brightness: 0.0,
             contrast: 0.0,
             saturation: 0.0,
@@ -1026,6 +1040,32 @@ impl Clip {
             pitch_follow: false,
         }
     }
+    /// Clipe de texto de um gerador: nasce na trilha sobreposta
+    /// `track` (V2/V3) começando em `start_time`, 4s de duração
+    /// (ajustável pelas bordas como clipe normal — a "fonte" é
+    /// longa, então estica sem loop). `transparent` é o toggle
+    /// do painel; Brat mantém o fundo verde da capa sempre.
+    pub fn new_text(
+        id: u64,
+        preset: TextPreset,
+        track: u8,
+        start_time: f64,
+        transparent: bool,
+    ) -> Self {
+        let mut clip = Self::new(id, PathBuf::new(), MediaKind::Text, 3600.0, 1920, 1080, false);
+        clip.name = preset.label().to_string();
+        clip.out_sec = 4.0;
+        clip.track = track;
+        clip.start_time = start_time.max(0.0);
+        clip.text = if preset == TextPreset::Brat {
+            "brat".into()
+        } else {
+            "seu texto aqui".into()
+        };
+        clip.text_transparent_bg = transparent && preset != TextPreset::Brat;
+        clip.apply_text_preset(preset);
+        clip
+    }
     pub fn duration(&self) -> f64 {
         ((self.out_sec - self.in_sec) / self.speed.max(0.05)).max(0.05)
     }
@@ -1034,7 +1074,7 @@ impl Clip {
     /// do fim dela: [in_sec, source_duration). None pra imagem
     /// (estática, só estica) e quando o trecho é inválido.
     pub fn loop_segment_len(&self) -> Option<f64> {
-        if self.kind == MediaKind::Image {
+        if matches!(self.kind, MediaKind::Image | MediaKind::Text) {
             return None;
         }
         let seg = self.source_duration - self.in_sec;
@@ -1118,6 +1158,7 @@ impl Clip {
         other.text_anim = self.text_anim;
         other.text_font = self.text_font.clone();
         other.text_preset = self.text_preset;
+        other.text_transparent_bg = self.text_transparent_bg;
         other.brightness = self.brightness;
         other.contrast = self.contrast;
         other.saturation = self.saturation;
@@ -1333,6 +1374,41 @@ impl Project {
         clip.join_transition_dur = dur.clamp(0.1, 3.0);
         true
     }
+    /// Junção da V1 mais perto do tempo `t` (soltar a transição
+    /// arrastada entre dois clipes): devolve o índice do clipe
+    /// que entra na junção, se a distância for <= `tol` segundos.
+    /// O primeiro clipe da base não é junção; overlays não contam.
+    pub fn nearest_join(&self, t: f64, tol: f64) -> Option<usize> {
+        let mut best: Option<(usize, f64)> = None;
+        let mut start = 0.0f64;
+        let mut seen_base = false;
+        for (i, clip) in self.clips.iter().enumerate() {
+            if clip.track != 0 {
+                continue;
+            }
+            if seen_base {
+                let dist = (start - t).abs();
+                if dist <= tol && best.map_or(true, |(_, d)| dist < d) {
+                    best = Some((i, dist));
+                }
+            }
+            seen_base = true;
+            start += clip.duration();
+        }
+        best.map(|(i, _)| i)
+    }
+    /// Próxima trilha de vídeo livre no trecho [start, start+dur):
+    /// V2 (1) se nenhum clipe dela sobrepõe o trecho, senão V3
+    /// (2), senão None — é onde o clipe de texto gerado nasce.
+    pub fn free_overlay_track(&self, start: f64, dur: f64) -> Option<u8> {
+        [1u8, 2].into_iter().find(|&track| {
+            !self.clips.iter().any(|c| {
+                c.track == track
+                    && start < c.start_time + c.duration()
+                    && c.start_time < start + dur
+            })
+        })
+    }
     /// Clipes sobrepostos (V2/V3) ativos no tempo t, em ordem de trilha.
     pub fn overlays_at(&self, t: f64) -> Vec<usize> {
         let mut v: Vec<usize> = self
@@ -1464,6 +1540,10 @@ impl Project {
         let mut seen: Vec<&PathBuf> = Vec::new();
         let mut indices = Vec::new();
         for (i, clip) in self.clips.iter().enumerate() {
+            // clipe de texto gerado não é mídia de arquivo
+            if clip.kind == MediaKind::Text {
+                continue;
+            }
             if !seen.contains(&&clip.path) {
                 seen.push(&clip.path);
                 indices.push(i);
@@ -1932,12 +2012,85 @@ mod tests {
             o.remove("join_transition_dur");
             o.remove("text_font");
             o.remove("text_preset");
+            o.remove("text_transparent_bg");
         }
         let back: Project = serde_json::from_value(v).unwrap();
         assert_eq!(back.clips[1].join_transition, Transition::None);
         assert_eq!(back.clips[1].join_transition_dur, 0.5);
         assert!(back.clips[1].text_font.is_empty());
         assert_eq!(back.clips[1].text_preset, TextPreset::None);
+        assert!(!back.clips[1].text_transparent_bg);
+    }
+
+    #[test]
+    fn nearest_join_picks_closest_junction_within_tolerance() {
+        let mut p = Project::default();
+        // V1: [0..4) [4..8) [8..12); overlay no meio não é junção
+        p.clips = vec![clip(1, 4.0), clip(2, 4.0), clip(3, 4.0)];
+        let mut over = clip(4, 4.0);
+        over.track = 1;
+        over.start_time = 6.0;
+        p.clips.push(over);
+        // soltou em cima da junção
+        assert_eq!(p.nearest_join(4.0, 0.8), Some(1));
+        assert_eq!(p.nearest_join(8.0, 0.8), Some(2));
+        // perto o bastante pega a mais próxima
+        assert_eq!(p.nearest_join(4.6, 0.8), Some(1));
+        assert_eq!(p.nearest_join(7.5, 0.8), Some(2));
+        // longe de qualquer junção: nada
+        assert_eq!(p.nearest_join(6.0, 0.8), None);
+        // começo da timeline não é junção (primeiro clipe)
+        assert_eq!(p.nearest_join(0.0, 0.8), None);
+        // um clipe só: sem junção
+        let mut solo = Project::default();
+        solo.clips = vec![clip(1, 4.0)];
+        assert_eq!(solo.nearest_join(4.0, 2.0), None);
+    }
+
+    #[test]
+    fn free_overlay_track_v2_then_v3_then_none() {
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 10.0)];
+        assert_eq!(p.free_overlay_track(2.0, 4.0), Some(1));
+        // V2 ocupada no trecho: vai pra V3
+        let mut v2 = clip(2, 4.0);
+        v2.track = 1;
+        v2.start_time = 1.0;
+        p.clips.push(v2);
+        assert_eq!(p.free_overlay_track(2.0, 4.0), Some(2));
+        // V2 ocupada mas fora do trecho: V2 livre
+        assert_eq!(p.free_overlay_track(6.0, 4.0), Some(1));
+        // as duas ocupadas no trecho: nenhuma
+        let mut v3 = clip(3, 4.0);
+        v3.track = 2;
+        v3.start_time = 3.0;
+        p.clips.push(v3);
+        assert_eq!(p.free_overlay_track(2.0, 4.0), None);
+        // encostando na borda não sobrepõe
+        assert_eq!(p.free_overlay_track(5.0, 2.0), Some(1));
+    }
+
+    #[test]
+    fn new_text_clip_defaults() {
+        let c = Clip::new_text(7, TextPreset::Typewriter, 1, 2.5, true);
+        assert_eq!(c.kind, MediaKind::Text);
+        assert_eq!(c.track, 1);
+        assert_eq!(c.start_time, 2.5);
+        assert_eq!(c.duration(), 4.0);
+        assert!(c.text_transparent_bg);
+        assert!(!c.has_audio);
+        assert_eq!(c.text_preset, TextPreset::Typewriter);
+        // toggle desligado: fundo opaco
+        let c = Clip::new_text(8, TextPreset::Scroll, 2, 0.0, false);
+        assert!(!c.text_transparent_bg);
+        // Brat é a capa: verde sempre, toggle não manda
+        let c = Clip::new_text(9, TextPreset::Brat, 1, 0.0, true);
+        assert!(!c.text_transparent_bg);
+        assert_eq!(c.text, "brat");
+        // texto não entra na biblioteca de mídia
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 5.0), Clip::new_text(2, TextPreset::Scroll, 1, 0.0, true)];
+        assert_eq!(p.media_library_indices(), vec![0]);
     }
 
     #[test]

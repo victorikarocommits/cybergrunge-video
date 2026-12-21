@@ -6,7 +6,21 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Textlude: 0.38.5 — atual
+## Interlude: 0.38.51 — atual
+
+[ TRANSIÇÕES ]
+
+- Transição agora é arrastando da lista e soltando entre os dois
+  clipes na timeline
+- Adicionado marcador com o nome da transição na junção
+
+[ TEXTO ]
+
+- Gerador de texto agora cria clipe novo na próxima trilha livre
+- Adicionada opção de fundo transparente no texto gerado
+- Brat movido para o GERAR, com o texto palavra por palavra
+
+### Textlude: 0.38.5
 
 [ TRANSIÇÕES ]
 

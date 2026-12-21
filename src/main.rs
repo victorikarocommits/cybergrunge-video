@@ -35,31 +35,23 @@ use std::time::{Duration, Instant};
 static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xA855F7);
 /// Cada atualização tem número e nome (estilo Hydra Launcher):
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
-const RELEASE_NAME: &str = "Textlude";
+const RELEASE_NAME: &str = "Interlude";
 /// Notas da versão por categoria, estilo Counter-Strike:
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
         "TRANSIÇÕES",
         &[
-            "Adicionadas 10 transições estilo Movie Maker: Page Peel, Sticker Peel, Page Turn, Star Wipe, Heart Wipe, Checkerboard, Clock Wipe, Blinds, Spiral Wipe e Iris Wipe",
+            "Transição agora é arrastando da lista e soltando entre os dois clipes",
+            "Adicionado marcador com o nome da transição na junção",
         ],
     ),
     (
         "TEXTO",
         &[
-            "Corrigida a aba TEXTO, com painel próprio refletindo na prévia na hora",
-            "Adicionados 13 geradores de texto estilo Movie Maker",
-            "Adicionado gerador Brat",
-        ],
-    ),
-    (
-        "INTERFACE",
-        &[
-            "Atualização grande agora aplica o tema dela automaticamente",
-            "Corrigidos botões cortados nas Configurações",
-            "Barra lateral agora desliza suavemente",
-            "Adicionada seção Animações com liga/desliga por tipo",
+            "Gerador de texto agora cria clipe novo na próxima trilha livre",
+            "Adicionada opção de fundo transparente no texto gerado",
+            "Brat movido para o GERAR, com o texto palavra por palavra",
         ],
     ),
 ];
@@ -743,6 +735,8 @@ struct App {
     extra_selected: Vec<usize>,
     // GERAR / beat sync / presets do usuário / autosave / fila
     gen_text: String,
+    /// Campo de texto do gerador Brat (GERAR).
+    gen_brat_text: String,
     gen_visual: AudioVisual,
     gen_rx: Option<Receiver<Result<PathBuf, String>>>,
     beat_markers: Vec<f64>,
@@ -757,6 +751,13 @@ struct App {
     versions_open: bool,
     /// Clipe fixado do menu de contexto (não some ao mover o mouse).
     context_clip: Option<usize>,
+    /// Menu de contexto aberto pelo marcador de transição na
+    /// junção: mostra duração/tirar transição no topo do menu.
+    context_join: bool,
+    /// Toggle "fundo transparente" do painel TEXTO: decide se o
+    /// próximo gerador nasce transparente ou com fundo escuro.
+    /// Com um clipe de texto selecionado, o mesmo toggle edita ele.
+    text_transparent_next: bool,
     /// Alturas das faixas V3/V2/V1/A1/A2/A3 (arrastáveis na borda).
     track_heights: [f32; 6],
     /// Preset na batida: clipe da música escolhido e alvo do pulso.
@@ -929,6 +930,7 @@ impl App {
             fx_blend_preview: None,
             extra_selected: Vec::new(),
             gen_text: String::new(),
+            gen_brat_text: String::new(),
             gen_visual: AudioVisual::TrapNation,
             gen_rx: None,
             beat_markers: Vec::new(),
@@ -942,6 +944,8 @@ impl App {
             export_queue: Vec::new(),
             versions_open: false,
             context_clip: None,
+            context_join: false,
+            text_transparent_next: true,
             track_heights: [24.0, 24.0, 62.0, 30.0, 24.0, 24.0],
             beat_music_clip: None,
             beat_pulse_target: None,
@@ -1625,6 +1629,116 @@ impl App {
         }
     }
 
+    /// Aplica a transição na junção do clipe `idx` (o que entra),
+    /// com a duração do painel, e busca o meio da transição pra
+    /// prévia mostrar ela acontecendo na hora. Devolve false (com
+    /// status explicando) se não há junção ali.
+    fn apply_join_transition(&mut self, idx: usize, kind: Transition) -> bool {
+        self.snapshot();
+        if !self.project.set_join_transition(idx, kind, self.join_dur) {
+            self.undo.pop();
+            self.status = if self.project.clips.get(idx).map(|c| c.track) != Some(0) {
+                "transição de junção é entre dois clipes da V1 — arrasta pra junção na V1".into()
+            } else {
+                "esse é o primeiro clipe da V1, não tem junção antes dele — \
+                 seleciona o clipe que entra depois da junção ou arrasta a transição pra entre os dois"
+                    .into()
+            };
+            return false;
+        }
+        self.selected = Some(idx);
+        self.extra_selected.clear();
+        let start = self.project.clip_start(idx);
+        if kind == Transition::None {
+            self.seek(start);
+            self.status = "transição removida — corte seco".into();
+        } else {
+            // meio da transição: a prévia já mostra os dois misturando
+            self.seek(start + self.join_dur * 0.5);
+            self.status = format!(
+                "transição {} de {:.1}s na junção — play pra ver",
+                kind.label(),
+                self.join_dur
+            );
+        }
+        true
+    }
+
+    /// Gerador de texto clicado: NÃO aplica no clipe selecionado —
+    /// cria um clipe de texto novo de 4s no playhead, na próxima
+    /// trilha V livre (V2, senão V3), transparente ou com fundo
+    /// conforme o toggle (Brat sempre verde). O clipe novo fica
+    /// selecionado pra editar o texto aqui no painel.
+    fn create_text_clip(&mut self, preset: TextPreset) {
+        let start = self.playhead;
+        let Some(track) = self.project.free_overlay_track(start, 4.0) else {
+            self.status =
+                "V2 e V3 ocupadas nesse trecho — move o playhead ou libera uma trilha".into();
+            return;
+        };
+        self.snapshot();
+        let clip = Clip::new_text(
+            self.next_id,
+            preset,
+            track,
+            start,
+            self.text_transparent_next,
+        );
+        self.next_id += 1;
+        self.spawn_thumb(&clip);
+        self.project.clips.push(clip);
+        self.selected = Some(self.project.clips.len() - 1);
+        self.extra_selected.clear();
+        self.last_sig.clear();
+        self.seek(start);
+        self.status = format!(
+            "clipe de texto {} criado na {} no playhead — escreve nele aqui no painel TEXTO",
+            preset.label(),
+            track_name(track)
+        );
+    }
+
+    /// Gerador Brat (GERAR): clipe de texto verde com as palavras
+    /// surgindo uma a uma. Vai pra V1 se a base estiver vazia,
+    /// senão pra próxima V livre no playhead (V2, depois V3).
+    /// Duração pelo nº de palavras (~2 por segundo), ajustável
+    /// pelas bordas como clipe normal.
+    fn create_brat_clip(&mut self) {
+        let text = self.gen_brat_text.trim().to_string();
+        let text = if text.is_empty() { "brat".to_string() } else { text };
+        let words = text.split_whitespace().count().max(1);
+        let dur = (words as f64 * 0.5).clamp(2.0, 15.0);
+        let has_base = self.project.clips.iter().any(|c| c.track == 0);
+        let (track, start) = if !has_base {
+            (0, 0.0)
+        } else {
+            match self.project.free_overlay_track(self.playhead, dur) {
+                Some(track) => (track, self.playhead),
+                None => {
+                    self.status =
+                        "V2 e V3 ocupadas nesse trecho — move o playhead ou libera uma trilha"
+                            .into();
+                    return;
+                }
+            }
+        };
+        self.snapshot();
+        let mut clip = Clip::new_text(self.next_id, TextPreset::Brat, track, start, false);
+        self.next_id += 1;
+        clip.text = text;
+        clip.out_sec = dur;
+        self.spawn_thumb(&clip);
+        self.project.clips.push(clip);
+        self.selected = Some(self.project.clips.len() - 1);
+        self.extra_selected.clear();
+        self.last_sig.clear();
+        self.seek(start);
+        self.status = format!(
+            "Brat criado na {} — palavras surgindo uma a uma, play pra ver",
+            track_name(track)
+        );
+    }
+
     fn seek(&mut self, t: f64) {
         self.fx_state.reset();
         self.fx_state_before.reset();
@@ -2034,7 +2148,30 @@ impl App {
             format!("{:?}", clip.text_preset).hash(&mut hasher);
             format!("{:?}", clip.join_transition).hash(&mut hasher);
             ((clip.join_transition_dur * 100.0) as i32).hash(&mut hasher);
-            self.project.overlays_at(*timeline_t).len().hash(&mut hasher);
+            clip.text_transparent_bg.hash(&mut hasher);
+            // camadas V2/V3 ativas: editar o clipe de texto (ou
+            // qualquer overlay) com o vídeo pausado tem que
+            // atualizar a prévia na hora
+            for idx in self.project.overlays_at(*timeline_t) {
+                let o = &self.project.clips[idx];
+                o.id.hash(&mut hasher);
+                o.text.hash(&mut hasher);
+                ((o.text_size * 10.0) as i32).hash(&mut hasher);
+                format!("{:?}", o.text_pos).hash(&mut hasher);
+                o.text_color.hash(&mut hasher);
+                o.text_bg.hash(&mut hasher);
+                format!("{:?}", o.text_anim).hash(&mut hasher);
+                o.text_font.hash(&mut hasher);
+                format!("{:?}", o.text_preset).hash(&mut hasher);
+                o.text_transparent_bg.hash(&mut hasher);
+                ((o.opacity * 100.0) as i32).hash(&mut hasher);
+                format!("{:?}", o.blend).hash(&mut hasher);
+                ((o.start_time * 100.0) as i32).hash(&mut hasher);
+                ((o.duration() * 100.0) as i32).hash(&mut hasher);
+                o.effects.len().hash(&mut hasher);
+                o.mask_shape.hash(&mut hasher);
+                ((o.mask_size * 100.0) as i32).hash(&mut hasher);
+            }
             format!("{:?}", self.blend_preview).hash(&mut hasher);
             format!("{:?}", self.fx_blend_preview).hash(&mut hasher);
             format!("{:x}", hasher.finish())
@@ -3048,12 +3185,11 @@ impl App {
                     let sel = self.selected.filter(|&i| i < self.project.clips.len());
                     match sel {
                         None => {
-                            ui.label(egui::RichText::new("seleciona um clipe na timeline pra escrever nele").color(muted()));
+                            ui.label(egui::RichText::new("seleciona um clipe pra escrever nele, ou clica num gerador aqui embaixo").color(muted()));
                         }
                         Some(sel) => {
                             ui.label(egui::RichText::new(format!("clipe: {}", self.project.clips[sel].name)).small().color(muted()));
                             ui.add_space(4.0);
-                            let mut apply_preset: Option<TextPreset> = None;
                             {
                                 let clip = &mut self.project.clips[sel];
                                 ui.add(
@@ -3153,59 +3289,80 @@ impl App {
                                         });
                                 });
                             }
-                            ui.add_space(8.0);
-                            section(ui, "GERADORES DE TEXTO");
-                            ui.label(egui::RichText::new("estilo Movie Maker — clica e aplica no clipe").small().color(muted()));
-                            ui.add_space(4.0);
-                            let current_preset = self.project.clips[sel].text_preset;
-                            for &preset in TextPreset::all() {
-                                let active = current_preset == preset;
-                                let (fill, fg) = if preset == TextPreset::Brat {
-                                    (egui::Color32::from_rgb(138, 206, 0), egui::Color32::BLACK)
-                                } else if active {
-                                    (accent(), on_accent())
-                                } else {
-                                    (panel2(), text())
-                                };
-                                let btn = egui::Button::new(
-                                    egui::RichText::new(format!("{}\n{}", preset.label(), preset.desc()))
-                                        .size(12.0)
-                                        .color(fg),
-                                )
-                                .fill(fill)
-                                .min_size(egui::vec2(ui.available_width(), 46.0));
-                                if ui.add(btn).clicked() {
-                                    apply_preset = Some(preset);
-                                }
-                                ui.add_space(4.0);
-                            }
-                            if current_preset != TextPreset::None
-                                && ui.button("Tirar gerador (texto normal)").clicked()
-                            {
-                                apply_preset = Some(TextPreset::None);
-                            }
-                            if let Some(preset) = apply_preset {
-                                self.snapshot();
-                                let clip = &mut self.project.clips[sel];
-                                if clip.text.trim().is_empty() {
-                                    clip.text = if preset == TextPreset::Brat {
-                                        "brat".into()
-                                    } else {
-                                        "seu texto aqui".into()
-                                    };
-                                }
-                                clip.apply_text_preset(preset);
-                                let start = self.project.clip_start(sel);
-                                self.seek(start);
-                                self.status = format!("gerador {} aplicado — play pra ver", preset.label());
-                            }
                         }
+                    }
+                    ui.add_space(8.0);
+                    section(ui, "GERADORES DE TEXTO");
+                    ui.label(egui::RichText::new("estilo Movie Maker — clica e cria um clipe de texto novo no playhead, na V2/V3 livre").small().color(muted()));
+                    ui.add_space(4.0);
+                    // toggle do fundo: decide o nascimento do próximo
+                    // gerador e edita o clipe de texto selecionado
+                    let sel_text = sel.filter(|&i| self.project.clips[i].kind == MediaKind::Text);
+                    let sel_brat = sel_text
+                        .map(|i| self.project.clips[i].text_preset == TextPreset::Brat)
+                        .unwrap_or(false);
+                    let mut transparent = sel_text
+                        .map(|i| self.project.clips[i].text_transparent_bg)
+                        .unwrap_or(self.text_transparent_next);
+                    let before_transparent = transparent;
+                    ui.add_enabled(
+                        !sel_brat,
+                        egui::Checkbox::new(&mut transparent, "fundo transparente"),
+                    )
+                    .on_hover_text("ligado: só o texto sobre o vídeo de baixo · desligado: fundo escuro opaco");
+                    if sel_brat {
+                        ui.label(egui::RichText::new("Brat mantém o fundo verde da capa").small().color(muted()));
+                    }
+                    if transparent != before_transparent {
+                        if let Some(i) = sel_text {
+                            self.project.clips[i].text_transparent_bg = transparent;
+                        }
+                        self.text_transparent_next = transparent;
+                        self.last_sig.clear();
+                    }
+                    ui.add_space(4.0);
+                    let current_preset = sel.map(|i| self.project.clips[i].text_preset);
+                    let mut create_preset: Option<TextPreset> = None;
+                    for &preset in TextPreset::all() {
+                        let active = current_preset == Some(preset)
+                            && sel_text.is_some();
+                        let (fill, fg) = if preset == TextPreset::Brat {
+                            (egui::Color32::from_rgb(138, 206, 0), egui::Color32::BLACK)
+                        } else if active {
+                            (accent(), on_accent())
+                        } else {
+                            (panel2(), text())
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("{}\n{}", preset.label(), preset.desc()))
+                                .size(12.0)
+                                .color(fg),
+                        )
+                        .fill(fill)
+                        .min_size(egui::vec2(ui.available_width(), 46.0));
+                        if ui.add(btn).clicked() {
+                            create_preset = Some(preset);
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if current_preset.map_or(false, |p| p != TextPreset::None)
+                        && ui.button("Tirar gerador (texto normal)").clicked()
+                    {
+                        if let Some(i) = sel {
+                            self.snapshot();
+                            self.project.clips[i].apply_text_preset(TextPreset::None);
+                            self.last_sig.clear();
+                            self.status = "gerador removido — texto normal".into();
+                        }
+                    }
+                    if let Some(preset) = create_preset {
+                        self.create_text_clip(preset);
                     }
                     return;
                 }
                 if self.left_mode == 4 {
                     section(ui, "TRANSIÇÕES");
-                    ui.label(egui::RichText::new("clica pra aplicar na junção do clipe selecionado com o anterior da V1").small().color(muted()));
+                    ui.label(egui::RichText::new("arrasta a transição pra timeline, entre dois clipes da V1 — ou clica com o clipe que entra selecionado").small().color(muted()));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label("Duração");
@@ -3234,14 +3391,46 @@ impl App {
                         (Transition::Iris, "círculo abrindo igual lente de câmera"),
                     ] {
                         let active = current == Some(kind);
-                        let btn = egui::Button::new(
-                            egui::RichText::new(format!("{}\n{desc}", kind.label()))
-                                .size(12.0)
-                                .color(if active { on_accent() } else { text() }),
-                        )
-                        .fill(if active { accent() } else { panel2() })
-                        .min_size(egui::vec2(ui.available_width(), 46.0));
-                        if ui.add(btn).clicked() {
+                        // item arrastável: solta na timeline entre
+                        // dois clipes da V1 (payload Transition);
+                        // clique continua aplicando no selecionado
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 46.0),
+                            egui::Sense::click_and_drag(),
+                        );
+                        resp.dnd_set_drag_payload(kind);
+                        let painter = ui.painter_at(rect);
+                        painter.rect_filled(
+                            rect,
+                            0.0,
+                            if active { accent() } else { panel2() },
+                        );
+                        if resp.hovered() || resp.dragged() {
+                            painter.rect_stroke(
+                                rect,
+                                0.0,
+                                egui::Stroke::new(1.5_f32, accent_light()),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        let fg = if active { on_accent() } else { text() };
+                        let clip_painter = painter.with_clip_rect(rect);
+                        clip_painter.text(
+                            egui::pos2(rect.min.x + 10.0, rect.min.y + 7.0),
+                            egui::Align2::LEFT_TOP,
+                            kind.label(),
+                            egui::FontId::proportional(12.5),
+                            fg,
+                        );
+                        clip_painter.text(
+                            egui::pos2(rect.min.x + 10.0, rect.min.y + 25.0),
+                            egui::Align2::LEFT_TOP,
+                            desc,
+                            egui::FontId::proportional(11.0),
+                            if active { fg } else { muted() },
+                        );
+                        if resp.clicked() {
                             apply = Some(kind);
                         }
                         ui.add_space(4.0);
@@ -3252,28 +3441,17 @@ impl App {
                         apply = Some(Transition::None);
                     }
                     if let Some(kind) = apply {
-                        match sel {
+                        // clique: aplica no selecionado; sem seleção
+                        // válida, na junção mais perto do playhead
+                        let target = sel
+                            .filter(|&i| self.project.prev_base_clip(i).is_some())
+                            .or_else(|| self.project.nearest_join(self.playhead, 2.0));
+                        match target {
                             Some(i) => {
-                                self.snapshot();
-                                if self.project.set_join_transition(i, kind, self.join_dur) {
-                                    let start = self.project.clip_start(i);
-                                    self.seek(start);
-                                    self.status = if kind == Transition::None {
-                                        "transição removida — corte seco".into()
-                                    } else {
-                                        format!(
-                                            "transição {} de {:.1}s na junção — play pra ver",
-                                            kind.label(),
-                                            self.join_dur
-                                        )
-                                    };
-                                } else {
-                                    self.undo.pop();
-                                    self.status = "seleciona um clipe da V1 que tenha outro antes dele".into();
-                                }
+                                self.apply_join_transition(i, kind);
                             }
                             None => {
-                                self.status = "seleciona um clipe na timeline pra aplicar a transição".into();
+                                self.status = "sem junção pra aplicar: arrasta a transição pra entre dois clipes da V1 na timeline".into();
                             }
                         }
                     }
@@ -3289,15 +3467,23 @@ impl App {
                         (2, "Contagem regressiva", "5, 4, 3, 2, 1 em roxo"),
                         (3, "Texto animado", "texto subindo sobre fundo escuro, 4s"),
                         (4, "Visualizer da música", "estilo escolhido abaixo, do clipe de áudio selecionado"),
+                        (5, "Brat", "verde brat, palavra por palavra igual à trend"),
                     ] {
+                        let (fill, fg) = if kind == 5 {
+                            (egui::Color32::from_rgb(138, 206, 0), egui::Color32::BLACK)
+                        } else {
+                            (panel2(), text())
+                        };
                         let btn = egui::Button::new(
-                            egui::RichText::new(format!("{name}\n{desc}")).size(12.0).color(text()),
+                            egui::RichText::new(format!("{name}\n{desc}")).size(12.0).color(fg),
                         )
-                        .fill(panel2())
+                        .fill(fill)
                         .min_size(egui::vec2(ui.available_width(), 46.0));
                         if ui.add_enabled(self.gen_rx.is_none(), btn).clicked() {
                             if kind == 0 {
                                 self.cover_open = true;
+                            } else if kind == 5 {
+                                self.create_brat_clip();
                             } else {
                                 self.generate(kind);
                             }
@@ -3324,6 +3510,14 @@ impl App {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.gen_text)
                                     .hint_text("texto do clipe animado...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                        }
+                        if kind == 5 {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.gen_brat_text)
+                                    .hint_text("texto do brat, palavra por palavra...")
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(4.0);
@@ -5365,6 +5559,53 @@ impl App {
                     start += clip.duration();
                 }
             }
+            // marcadores de transição nas junções da V1: bloco com
+            // o nome da transição entre os dois clipes, clicável
+            let mut join_marker_rects: Vec<(usize, egui::Rect)> = Vec::new();
+            {
+                let (v1_y, v1_h) = (origin.y + lanes[2].1, lanes[2].2);
+                let mut start = 0.0f64;
+                let mut seen_base = false;
+                for (i, clip) in self.project.clips.iter().enumerate() {
+                    if clip.track != 0 {
+                        continue;
+                    }
+                    if seen_base && clip.join_transition != Transition::None {
+                        let jx = x_of(start);
+                        let label = clip.join_transition.label();
+                        let w = (label.chars().count() as f32 * 6.8 + 16.0).clamp(52.0, 150.0);
+                        let mrect = egui::Rect::from_center_size(
+                            egui::pos2(jx, v1_y + 11.0),
+                            egui::vec2(w, 18.0),
+                        );
+                        join_marker_rects.push((i, mrect));
+                        painter.rect_filled(mrect, 0.0, accent());
+                        painter.rect_stroke(
+                            mrect,
+                            0.0,
+                            egui::Stroke::new(1.0_f32, accent_light()),
+                            egui::StrokeKind::Inside,
+                        );
+                        // linha da junção descendo pela faixa V1
+                        painter.line_segment(
+                            [
+                                egui::pos2(jx, v1_y + 20.0),
+                                egui::pos2(jx, v1_y + v1_h),
+                            ],
+                            egui::Stroke::new(2.0_f32, accent_light()),
+                        );
+                        painter.with_clip_rect(mrect).text(
+                            mrect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            egui::FontId::proportional(11.0),
+                            on_accent(),
+                        );
+                    }
+                    seen_base = true;
+                    start += clip.duration();
+                }
+            }
             // forma de onda na trilha A1
             {
                 let mut start = 0.0f64;
@@ -5467,6 +5708,65 @@ impl App {
                 }
             }
 
+            // arrastando uma transição sobre a timeline: destaca a
+            // junção da V1 onde ela vai cair ao soltar
+            if let Some(kind) = response.dnd_hover_payload::<Transition>() {
+                if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                    let tol = 56.0 / zoom as f64;
+                    let (v1_y, v1_h) = (origin.y + lanes[2].1, lanes[2].2);
+                    match self.project.nearest_join(t_of(pos.x), tol) {
+                        Some(idx) => {
+                            let jx = x_of(self.project.clip_start(idx));
+                            painter.line_segment(
+                                [
+                                    egui::pos2(jx, origin.y + 24.0),
+                                    egui::pos2(jx, v1_y + v1_h),
+                                ],
+                                egui::Stroke::new(3.0_f32, accent_light()),
+                            );
+                            let label = kind.label();
+                            let w = (label.chars().count() as f32 * 6.8 + 16.0)
+                                .clamp(52.0, 150.0);
+                            let grect = egui::Rect::from_center_size(
+                                egui::pos2(jx, v1_y + 11.0),
+                                egui::vec2(w, 18.0),
+                            );
+                            painter.rect_filled(grect, 0.0, accent());
+                            painter.rect_stroke(
+                                grect,
+                                0.0,
+                                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.with_clip_rect(grect).text(
+                                grect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                label,
+                                egui::FontId::proportional(11.0),
+                                on_accent(),
+                            );
+                        }
+                        None => {
+                            // longe de junção: guia cinza no mouse
+                            painter.line_segment(
+                                [
+                                    egui::pos2(pos.x, origin.y + 24.0),
+                                    egui::pos2(pos.x, v1_y + v1_h),
+                                ],
+                                egui::Stroke::new(1.5_f32, muted()),
+                            );
+                            painter.text(
+                                egui::pos2(pos.x + 8.0, v1_y + 4.0),
+                                egui::Align2::LEFT_TOP,
+                                "solta entre dois clipes da V1",
+                                egui::FontId::proportional(11.0),
+                                muted(),
+                            );
+                        }
+                    }
+                }
+            }
+
             // interação
             let pointer = response.interact_pointer_pos();
             if response.drag_started() {
@@ -5512,8 +5812,12 @@ impl App {
                     } else {
                         DragKind::Playhead
                     };
+                    // marcador de transição: arrastar dali só move
+                    // o playhead, não corta nem move o clipe
+                    let on_marker = !ctrl
+                        && join_marker_rects.iter().any(|(_, r)| r.contains(pos));
                     for (i, crect) in clip_rects.iter().enumerate() {
-                        if !matches!(kind, DragKind::Playhead) {
+                        if on_marker || !matches!(kind, DragKind::Playhead) {
                             break;
                         }
                         if crect.contains(pos) {
@@ -5754,11 +6058,30 @@ impl App {
                             self.undo.pop();
                         }
                     } else {
+                    // marcador de transição: seleciona o clipe que
+                    // entra, abre o painel TRANSIÇÕES e mostra o
+                    // meio da transição na prévia
+                    let marker_hit = join_marker_rects
+                        .iter()
+                        .find(|(_, r)| r.contains(pos))
+                        .map(|(i, _)| *i);
                     // botão M do clipe: muta/desmuta sem buscar
                     let mute_hit = mute_rects
                         .iter()
                         .position(|r| r.map_or(false, |r| r.contains(pos)));
-                    if let Some(i) = mute_hit {
+                    if let Some(i) = marker_hit {
+                        self.selected = Some(i);
+                        self.extra_selected.clear();
+                        self.left_mode = 4;
+                        self.join_dur = self.project.clips[i].join_transition_dur;
+                        let start = self.project.clip_start(i);
+                        self.seek(start + self.join_dur * 0.5);
+                        self.status = format!(
+                            "transição {} de {:.1}s — ajusta a duração no painel TRANSIÇÕES; botão direito no marcador tira",
+                            self.project.clips[i].join_transition.label(),
+                            self.join_dur
+                        );
+                    } else if let Some(i) = mute_hit {
                         self.selected = Some(i);
                         self.project.clips[i].muted = !self.project.clips[i].muted;
                         self.status = if self.project.clips[i].muted {
@@ -5817,8 +6140,19 @@ impl App {
             // ao mover o mouse pras opções (fora do clipe) o menu
             // esvaziava/sumia e não dava pra clicar em nada.
             if response.secondary_clicked() {
-                self.context_clip = pointer.and_then(|pos| {
-                    clip_rects.iter().position(|r| r.contains(pos))
+                // botão direito no marcador de transição abre o
+                // menu da transição (duração/tirar) pro clipe que entra
+                let marker_hit = pointer.and_then(|pos| {
+                    join_marker_rects
+                        .iter()
+                        .find(|(_, r)| r.contains(pos))
+                        .map(|(i, _)| *i)
+                });
+                self.context_join = marker_hit.is_some();
+                self.context_clip = marker_hit.or_else(|| {
+                    pointer.and_then(|pos| {
+                        clip_rects.iter().position(|r| r.contains(pos))
+                    })
                 });
                 if let Some(i) = self.context_clip {
                     self.selected = Some(i);
@@ -5831,6 +6165,41 @@ impl App {
                     .context_clip
                     .filter(|&i| i < self.project.clips.len());
                 if let Some(i) = context_idx {
+                    if self.context_join
+                        && self.project.clips[i].join_transition != Transition::None
+                    {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Transição: {}",
+                                self.project.clips[i].join_transition.label()
+                            ))
+                            .strong(),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Duração");
+                            let resp = ui.add(
+                                egui::Slider::new(
+                                    &mut self.project.clips[i].join_transition_dur,
+                                    0.1..=3.0,
+                                )
+                                .suffix("s"),
+                            );
+                            if resp.changed() {
+                                self.join_dur =
+                                    self.project.clips[i].join_transition_dur;
+                                self.last_sig.clear();
+                            }
+                        });
+                        if ui.button("Trocar no painel TRANSIÇÕES").clicked() {
+                            context_action = Some("join_panel");
+                            ui.close();
+                        }
+                        if ui.button("Tirar transição").clicked() {
+                            context_action = Some("join_remove");
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
                     ui.label(egui::RichText::new(&self.project.clips[i].name).strong());
                     if self.project.clips[i].has_audio
                         && ui.button("Desvincular áudio").clicked()
@@ -5923,7 +6292,36 @@ impl App {
                         }
                     }
                     "del" => self.delete_selected(),
+                    "join_panel" => {
+                        self.left_mode = 4;
+                        self.join_dur = self.project.clips[i].join_transition_dur;
+                        self.status =
+                            "escolhe outra transição no painel TRANSIÇÕES".into();
+                    }
+                    "join_remove" => {
+                        self.apply_join_transition(i, Transition::None);
+                    }
                     _ => {}
+                }
+            }
+            // soltar transição arrastada do painel: aplica na
+            // junção da V1 mais perto do ponto de soltura
+            if let Some(kind) = response.dnd_release_payload::<Transition>() {
+                let kind = *kind;
+                let target = pointer.and_then(|pos| {
+                    if pos.x < origin.x + pad {
+                        None
+                    } else {
+                        self.project.nearest_join(t_of(pos.x), 56.0 / zoom as f64)
+                    }
+                });
+                match target {
+                    Some(idx) => {
+                        self.apply_join_transition(idx, kind);
+                    }
+                    None => {
+                        self.status = "solta a transição entre dois clipes da V1, bem na junção deles".into();
+                    }
                 }
             }
             // soltar mídia da biblioteca na timeline

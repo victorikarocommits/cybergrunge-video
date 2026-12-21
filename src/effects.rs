@@ -3,7 +3,8 @@
 
 use crate::font;
 use crate::model::{
-    BlendMode, Clip, EffectInstance, EffectKind, TextAnim, TextPos, TextPreset, Transition,
+    BlendMode, Clip, EffectInstance, EffectKind, MediaKind, TextAnim, TextPos, TextPreset,
+    Transition,
 };
 use std::collections::VecDeque;
 use rayon::prelude::*;
@@ -484,8 +485,19 @@ pub fn process_clip_frame(
         );
         draw_visualizer(frame, clip.audio_visual, src_offset, amp, &bands);
     }
+    // clipe de texto gerado: o frame que vem do decoder é só um
+    // placeholder preto — o fundo é transparente (só o texto
+    // sobre o vídeo de baixo) ou escuro opaco, conforme o toggle
+    // do painel TEXTO. Brat preenche o verde no desenho do texto.
+    let is_text = clip.kind == MediaKind::Text;
+    if is_text {
+        frame.data.fill(0);
+        if !clip.text_transparent_bg && clip.text_preset != TextPreset::Brat {
+            fill_solid(frame, [18, 18, 24]);
+        }
+    }
     // recorte livre (crop) antes de tudo
-    if clip.crop.iter().any(|v| *v > 0.001) {
+    if !is_text && clip.crop.iter().any(|v| *v > 0.001) {
         apply_crop(frame, clip.crop);
     }
     // keyframes animam escala/posição/opacidade
@@ -519,16 +531,18 @@ pub fn process_clip_frame(
         ty = mix(a.y, b.y, k);
         kf_opacity = mix(a.opacity, b.opacity, k);
     }
-    if (scale - 1.0).abs() > 0.001 || tx.abs() > 0.001 || ty.abs() > 0.001 {
+    if !is_text && ((scale - 1.0).abs() > 0.001 || tx.abs() > 0.001 || ty.abs() > 0.001) {
         apply_transform(frame, scale, tx, ty);
     }
-    if clip.adjustments_active() {
+    if !is_text && clip.adjustments_active() {
         adjust(frame, clip);
     }
-    apply_effects(frame, &clip.effects, timeline_t, state);
+    if !is_text {
+        apply_effects(frame, &clip.effects, timeline_t, state);
+    }
 
     // transição de entrada (primeiros 0,45s do clipe)
-    if clip.transition != Transition::None && local_t < 0.45 {
+    if !is_text && clip.transition != Transition::None && local_t < 0.45 {
         let k = (1.0 - local_t / 0.45) as f32; // 1 -> 0
         match clip.transition {
             Transition::Fade => fade_to_black(frame, 1.0 - k),
@@ -582,18 +596,20 @@ pub fn process_clip_frame(
     if clip.fade_out > 0.01 && local_t > dur - clip.fade_out {
         f = f.min(((dur - local_t) / clip.fade_out).max(0.0));
     }
-    if f < 0.999 {
+    if !is_text && f < 0.999 {
         fade_to_black(frame, f as f32);
     }
 
     // opacidade (keyframe manda) sobre o fundo preto; a mesclagem
-    // de verdade acontece na composição de trilhas (blend_frames)
+    // de verdade acontece na composição de trilhas (blend_frames).
+    // No clipe de texto, fade/opacidade viram alpha de verdade
+    // depois do desenho (mais abaixo).
     let op = kf_opacity.clamp(0.0, 1.0);
-    if clip.track == 0 && op < 0.999 {
+    if !is_text && clip.track == 0 && op < 0.999 {
         fade_to_black(frame, op);
     }
 
-    if clip.mask_shape != 0 {
+    if !is_text && clip.mask_shape != 0 {
         apply_mask(frame, clip.mask_shape, clip.mask_size, clip.mask_feather);
     }
 
@@ -712,7 +728,16 @@ pub fn process_clip_frame(
             }
             TextPreset::Brat => {
                 fill_solid(frame, [138, 206, 0]);
-                text = text.to_lowercase();
+                // trend Brat: as palavras surgem uma a uma ao
+                // longo do clipe, acumulando na tela
+                let words: Vec<&str> = text.split_whitespace().collect();
+                text = if words.is_empty() {
+                    text.to_lowercase()
+                } else {
+                    let n = ((progress * words.len() as f32).floor() as usize + 1)
+                        .min(words.len());
+                    words[..n].join(" ").to_lowercase()
+                };
                 color = [0, 0, 0];
                 bg = false;
                 if font_path.trim().is_empty() {
@@ -808,15 +833,37 @@ pub fn process_clip_frame(
         draw_once(frame, &text, y, size, color, bg, x_off);
         if let Some(before) = before {
             let a = text_alpha.clamp(0.0, 1.0);
-            for (px, old) in frame.data.chunks_exact_mut(4).zip(before.chunks_exact(4)) {
-                for c in 0..3 {
-                    px[c] = clamp255(mix(old[c] as f32, px[c] as f32, a));
+            if is_text {
+                // clipe de texto: o fade do gerador é alpha de
+                // verdade, não mistura com preto
+                for px in frame.data.chunks_exact_mut(4) {
+                    px[3] = (px[3] as f32 * a) as u8;
+                }
+            } else {
+                for (px, old) in frame.data.chunks_exact_mut(4).zip(before.chunks_exact(4)) {
+                    for c in 0..3 {
+                        px[c] = clamp255(mix(old[c] as f32, px[c] as f32, a));
+                    }
                 }
             }
         }
         if clip.text_preset == TextPreset::Brat {
             // borradinho igual à capa
             blur_frame(frame, (frame.h as i32 / 360).clamp(1, 3));
+        }
+    }
+
+    if is_text {
+        // fade in/out + opacidade (keyframe) como alpha, e a
+        // máscara cortando o texto já desenhado
+        let a = (f as f32 * op).clamp(0.0, 1.0);
+        if a < 0.999 {
+            for px in frame.data.chunks_exact_mut(4) {
+                px[3] = (px[3] as f32 * a) as u8;
+            }
+        }
+        if clip.mask_shape != 0 {
+            apply_mask(frame, clip.mask_shape, clip.mask_size, clip.mask_feather);
         }
     }
 }
@@ -3529,6 +3576,62 @@ mod tests {
         for &preset in TextPreset::all() {
             let _ = render(preset, 1.3);
         }
+    }
+
+    #[test]
+    fn clipe_de_texto_transparente_compoe_com_alpha() {
+        let render_text = |preset: TextPreset, transparent: bool, t: f64| {
+            let clip = Clip::new_text(1, preset, 1, 0.0, transparent);
+            // frame placeholder preto opaco, igual ao decoder lavfi
+            let mut f = Frame::new(320, 180);
+            for px in f.data.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            process_clip_frame(&mut f, &clip, t, t, &mut FxState::default());
+            f
+        };
+        // transparente: canto sem alpha, texto com alpha
+        let f = render_text(TextPreset::Typewriter, true, 2.0);
+        assert_eq!(f.data[3], 0, "canto devia ser transparente");
+        let opaque = f.data.chunks_exact(4).filter(|p| p[3] == 255).count();
+        assert!(opaque > 100, "texto sem alpha: {opaque} pixels opacos");
+        // compõe sobre o vídeo de baixo sem apagar o fundo
+        let mut base = Frame::new(320, 180);
+        for px in base.data.chunks_exact_mut(4) {
+            px[0] = 200;
+            px[3] = 255;
+        }
+        blend_frames(&mut base, &f, BlendMode::Normal, 1.0, 0);
+        assert_eq!(&base.data[0..4], &[200, 0, 0, 255], "fundo apagado");
+        let changed = base.data.chunks_exact(4).filter(|p| p[0] != 200).count();
+        assert!(changed > 100, "texto não compôs: {changed}");
+        // toggle desligado: fundo escuro opaco
+        let f = render_text(TextPreset::Typewriter, false, 2.0);
+        assert_eq!(f.data[3], 255);
+        assert!(f.data[0] < 60 && f.data[1] < 60);
+        // Brat: verde mesmo com o toggle ligado
+        let f = render_text(TextPreset::Brat, true, 1.0);
+        assert_eq!(f.data[3], 255);
+        assert!(f.data[1] > 150, "brat não ficou verde: {:?}", &f.data[0..4]);
+        // Fade In and Out no começo: alpha parcial, não preto
+        let f = render_text(TextPreset::FadeInOut, true, 0.2);
+        let max_alpha = f.data.chunks_exact(4).map(|p| p[3]).max().unwrap();
+        assert!(max_alpha > 0 && max_alpha < 255, "fade sem alpha parcial: {max_alpha}");
+        // Brat palavra por palavra: mais texto escuro no fim
+        let dark_at = |t: f64| {
+            let mut clip = Clip::new_text(1, TextPreset::Brat, 1, 0.0, false);
+            clip.text = "um dois tres quatro cinco seis".into();
+            let mut f = Frame::new(320, 180);
+            process_clip_frame(&mut f, &clip, t, t, &mut FxState::default());
+            f.data
+                .chunks_exact(4)
+                .filter(|p| p[0] < 60 && p[1] < 90 && p[2] < 60)
+                .count()
+        };
+        let (inicio, meio, fim) = (dark_at(0.1), dark_at(2.0), dark_at(3.9));
+        assert!(inicio > 0, "primeira palavra não apareceu");
+        assert!(meio > inicio, "palavras não acumularam: {inicio} -> {meio}");
+        assert!(fim > meio, "palavras não acumularam: {meio} -> {fim}");
     }
 
     #[test]
