@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod effects;
+mod icon_top;
 mod font;
 mod media;
 mod model;
@@ -35,8 +36,8 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Ícones próprios do Victor no transporte e nos botões de janela, tamanhos normalizados e cores seguindo o tema.",
-    "Violetcut: barra estilo Illustrator, mesclagem nos efeitos, visualizers, Max Headroom, temas roxos.",
+    "Ícone novo do app e no topo da barra; retângulo só com o nome da versão, sem número.",
+    "Violetcut: ícones próprios, barra estilo Illustrator, mesclagem nos efeitos, Max Headroom.",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -318,6 +319,7 @@ struct App {
     preview_clip: Option<usize>,
     raw_frame: Option<(u64, f64, f64, Frame)>, // clip_id, timeline_t, local_t
     texture: Option<egui::TextureHandle>,
+    icon_tex: Option<egui::TextureHandle>,
     last_sig: String,
     audio: AudioPreview,
     audio_on: bool,
@@ -439,6 +441,7 @@ impl App {
             preview_clip: None,
             raw_frame: None,
             texture: None,
+            icon_tex: None,
             last_sig: String::new(),
             audio: AudioPreview::new(),
             audio_on: true,
@@ -2227,7 +2230,7 @@ impl App {
     }
 
     /// Barra de título estilo Illustrator: ícone, separador, menus;
-    /// à direita pílula com nome+versão e botões da janela.
+    /// à direita retângulo com o nome da atualização e botões da janela.
     /// Janela sem decoração do sistema: arrastar a área vazia move,
     /// duplo clique maximiza/restaura.
     fn title_bar(&mut self, ctx: &egui::Context) {
@@ -2245,7 +2248,7 @@ impl App {
                 );
                 if drag.drag_started() {
                     if let Some(pos) = drag.interact_pointer_pos() {
-                        // só arrasta da área vazia (depois dos menus, antes da pílula)
+                        // só arrasta da área vazia (depois dos menus, antes do retângulo)
                         if pos.x > bar.left() + 600.0 && pos.x < bar.right() - 300.0 {
                             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
@@ -2255,18 +2258,18 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
                 ui.horizontal_centered(|ui| {
-                    // ícone do app: olho roxo desenhado
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                    let c = rect.center();
-                    let painter = ui.painter();
-                    painter.circle_filled(c, 13.0, accent());
-                    painter.circle_filled(c, 8.5, egui::Color32::WHITE);
-                    painter.circle_filled(c, 4.5, egui::Color32::from_rgb(0x1A, 0x0B, 0x2E));
-                    painter.circle_filled(
-                        c + egui::vec2(1.8, -1.8),
-                        1.6,
-                        egui::Color32::WHITE,
+                    // ícone do app: imagem nova do Victor (動画 roxo),
+                    // RGBA cru embutido, textura criada uma vez
+                    let tex = self.icon_tex.get_or_insert_with(|| {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [64, 64],
+                            crate::icon_top::ICON_TOP_RGBA,
+                        );
+                        ctx.load_texture("app-icon", img, egui::TextureOptions::LINEAR)
+                    });
+                    ui.add(
+                        egui::Image::new((tex.id(), egui::vec2(26.0, 26.0)))
+                            .corner_radius(egui::CornerRadius::ZERO),
                     );
                     ui.separator();
                     self.menus(ctx, ui);
@@ -2296,24 +2299,23 @@ impl App {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
                         ui.add_space(6.0);
-                        // pílula nome+versão (única coisa arredondada)
-                        let pill_text = format!(
-                            "{}  v{}",
-                            RELEASE_NAME.to_uppercase(),
-                            update::fmt_version(update::APP_VERSION)
-                        );
+                        // retângulo só com o nome da atualização
                         let pill = egui::Button::new(
-                            egui::RichText::new(pill_text)
+                            egui::RichText::new(RELEASE_NAME.to_uppercase())
                                 .size(12.0)
                                 .strong()
-                                .color(egui::Color32::WHITE),
+                                .color(on_accent()),
                         )
                         .fill(accent())
-                        .corner_radius(egui::CornerRadius::same(255))
+                        .corner_radius(egui::CornerRadius::ZERO)
                         .min_size(egui::vec2(0.0, 24.0));
                         if ui
                             .add(pill)
-                            .on_hover_text("verificar atualização no GitHub")
+                            .on_hover_text(format!(
+                                "{} v{} — verificar atualização no GitHub",
+                                RELEASE_NAME,
+                                update::fmt_version(update::APP_VERSION)
+                            ))
                             .clicked()
                         {
                             self.check_updates_manual();
