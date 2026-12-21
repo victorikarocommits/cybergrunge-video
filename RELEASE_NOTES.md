@@ -1,0 +1,72 @@
+# Release notes — cybergrunge video
+
+A versão mais nova fica sempre no topo. Cada atualização tem nome +
+número (estilo Hydra Launcher): funcionalidade nova ganha nome novo
+pelo tema; correção na mesma linha mantém o nome e sobe o fim
+(0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
+essas novidades uma vez.
+
+## Violetcut: 0.37.05 — atual
+
+- Lâmina de corte estilo FL Studio: apertou **S**, o cursor vira a
+  lâmina azul com linha guia; clica no clipe e corta ali, em
+  qualquer trilha (V1/V2/V3/A1/A2/A3); arrastar corta vários ao
+  passar. **Esc/V** volta pra selecionar, **Shift+S** corta no
+  playhead.
+- Painel direito recolhível: sem clipe selecionado ele recolhe
+  sozinho e a prévia ganha largura; selecionou, volta na largura
+  que você deixou.
+- Play, voltar e ir pro fim centralizados sob a prévia.
+
+### Violetcut: 0.37.04
+- Topo limpo: segunda linha removida e o seletor de formato foi
+  pra barra da timeline, perto do ajustar.
+
+### Violetcut: 0.37.03
+- Ícone novo do app (動画 roxo) e no topo da barra; retângulo só
+  com o nome da versão, sem número.
+
+### Violetcut: 0.37.02
+- Ícones próprios no transporte e nos botões de janela, tamanhos
+  normalizados e cores seguindo o tema.
+
+### Violetcut: 0.37.01
+- Barra de cima estilo Illustrator: ícone, menus até o Misc,
+  retângulo com o nome da versão e botões de janela próprios.
+
+## Violetcut: 0.37.0
+
+- Mesclagem dentro de todos os efeitos (27 modos), com preview no
+  hover igual ao do clipe.
+- 12 visualizers: Círculo Trap Nation, Equalizador, Player
+  Clássico, Anel Pulsante, Barras Radiais, Espelho, Partículas,
+  Grade de Pulso, Linha Neon, Onda, Espectro e Barras — reagem ao
+  áudio real do clipe.
+- 8 presets novos com Gross Beat (Half-Time Roxo, Stutter VHS,
+  Reverse Glitch, Freio de Fita, Ping-Pong Neon, Gate Roxo,
+  Scratch CRT, Caos no Tempo).
+- O efeito Glitch virou **Max Headroom**.
+- Botões retos, sem borda arredondada; zoom e tema salvos entre
+  aberturas; 3 temas roxos (escuro, profundo e claro lavanda).
+
+### Eyesync: 0.36.02
+- Ctrl+arrastar seleciona vários clipes; menu do botão direito
+  corrigido (desvincular áudio funciona, vai pra A2/A3); A2/A3
+  tocam na prévia; altura das trilhas ajustável; preset
+  sincronizado na batida escolhendo o clipe da música; mutar por
+  clipe.
+
+### Eyesync: 0.36.01
+- Correção da verificação de atualização (fura o cache do GitHub,
+  plano B pelo PowerShell, erro aparece no status).
+
+## Eyesync: 0.36.0
+
+- Preview de mesclagem no hover; GERAR crescido (fundo animado,
+  contagem regressiva, texto animado, visualizer da música, capa
+  3D); beat sync (detectar batidas, BPM, marcadores, cortar nas
+  batidas); velocidade do clipe em destaque com a duração mudando
+  na timeline; Ctrl+G agrupa clipes (efeito num vale pra todos);
+  J/K/L; preset teu salvo com nome; máscara na camada; chroma key
+  de verdade; fila de exportação 9:16 + 1:1 + Spotify Canvas;
+  autosave e histórico de versões.
