@@ -16,7 +16,7 @@
 /// nova sobe o meio (2.1.0), correção de bug sobe o fim (2.0.01...).
 /// Subir junto com o arquivo VERSION.
 pub(crate) type Version = (u32, u32, u32);
-pub(crate) const APP_VERSION: Version = (0, 37, 7);
+pub(crate) const APP_VERSION: Version = (0, 37, 8);
 
 /// "2.0.01" — correção sempre com dois dígitos.
 pub(crate) fn fmt_version(v: Version) -> String {

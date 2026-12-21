@@ -644,6 +644,100 @@ impl AudioPreview {
     }
 }
 
+
+/// Mp3 do som de sucesso (embutido em base64 em
+/// `export_done_sound.rs`), decodificado uma vez pra arquivo ao
+/// lado do exe — ou na pasta temporária, se lá não der pra gravar.
+fn export_done_mp3_path() -> Option<PathBuf> {
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let bytes = crate::export_done_sound::export_done_mp3_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join(".cgv-export-done.mp3"));
+            }
+        }
+        candidates.push(std::env::temp_dir().join("cybergrunge-video-export-done.mp3"));
+        for path in candidates {
+            let ja_gravado = std::fs::metadata(&path)
+                .map(|m| m.len() as usize == bytes.len())
+                .unwrap_or(false);
+            if ja_gravado || std::fs::write(&path, &bytes).is_ok() {
+                return Some(path);
+            }
+        }
+        None
+    })
+    .clone()
+}
+
+/// Sobe o processo solto e recolhe numa thread pra não virar zumbi.
+fn spawn_detached(cmd: &mut Command) -> bool {
+    cmd.stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    hide_console(cmd);
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Sem ffplay no Windows, cai pro beep do console via PowerShell
+/// escondido.
+fn beep_fallback(success: bool) {
+    #[cfg(windows)]
+    {
+        let beeps = if success {
+            "[console]::beep(880,150);[console]::beep(1318,220)"
+        } else {
+            "[console]::beep(220,200);[console]::beep(165,280)"
+        };
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", beeps]);
+        spawn_detached(&mut cmd);
+    }
+    #[cfg(not(windows))]
+    let _ = success;
+}
+
+/// Aviso sonoro ao terminar a exportação, sem travar a UI:
+/// sucesso toca o mp3 do Victor (ffplay solto); erro continua os
+/// dois tons graves via lavfi (220→165Hz).
+pub fn play_export_done_sound(success: bool) {
+    if success {
+        if let Some(path) = export_done_mp3_path() {
+            let mut cmd = Command::new(tool_path("ffplay"));
+            cmd.args(["-v", "error", "-nodisp", "-autoexit"]).arg(&path);
+            if spawn_detached(&mut cmd) {
+                return;
+            }
+        }
+        beep_fallback(true);
+        return;
+    }
+    let expr =
+        r"aevalsrc=exprs='sin(2*PI*220*t)*lt(t\,0.2)+sin(2*PI*165*t)*gte(t\,0.2)':duration=0.5:sample_rate=44100";
+    let mut cmd = Command::new(tool_path("ffplay"));
+    cmd.args([
+        "-v", "error", "-nodisp", "-autoexit",
+        "-f", "lavfi", "-i", expr,
+        "-af", "volume=0.25,afade=t=in:d=0.01,afade=t=out:st=0.34:d=0.08",
+    ]);
+    if !spawn_detached(&mut cmd) {
+        beep_fallback(false);
+    }
+}
+
 /// Cadeia de velocidade do áudio: manter pitch (atempo) ou
 /// pitch junto (resample — chipmunk acelerando, grave desacelerando).
 pub fn speed_chain(speed: f64, pitch_follow: bool) -> Vec<String> {

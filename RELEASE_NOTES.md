@@ -6,7 +6,13 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Violetcut: 0.37.07 — atual
+## Violetcut: 0.37.08 — atual
+
+- Som ao terminar de exportar (som escolhido pelo Victor, embutido
+  no app); erro tem som grave diferente; dá pra desligar nas
+  Configurações.
+
+### Violetcut: 0.37.07
 
 - Biblioteca de mídia sem duplicar: cada arquivo aparece uma vez
   só, mesmo com o clipe duplicado/vinculado várias vezes.

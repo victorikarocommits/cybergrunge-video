@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod effects;
+mod export_done_sound;
 mod icon_top;
 mod font;
 mod media;
@@ -36,8 +37,7 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Biblioteca de mídia sem duplicar: cada arquivo aparece uma vez só.",
-    "Duplicar coloca a cópia logo depois em qualquer trilha, V2/V3/A2/A3 também.",
+    "Som ao terminar de exportar (dá pra desligar nas Configurações).",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -55,11 +55,18 @@ struct Prefs {
     /// Ausente em prefs antigas = expandido, como sempre foi.
     #[serde(default)]
     right_collapsed: bool,
+    /// Som ao terminar de exportar. Ausente em prefs antigas =
+    /// ligado, que é o padrão pedido.
+    #[serde(default = "default_export_sound")]
+    export_sound: bool,
 }
 /// Espelho do `right_collapsed` do App, no mesmo padrão do tema e
 /// do destaque: é daqui que o `save_prefs` lê, então qualquer
 /// caminho que já salva prefs preserva o estado do painel.
 static RIGHT_COLLAPSED: AtomicBool = AtomicBool::new(false);
+/// Espelho do `export_sound` das prefs, mesmo padrão acima.
+static EXPORT_SOUND: AtomicBool = AtomicBool::new(true);
+fn default_export_sound() -> bool { true }
 fn default_accent_rgb() -> u32 { 0xA855F7 }
 fn default_ui_zoom() -> f32 { 1.0 }
 impl Default for Prefs {
@@ -69,6 +76,7 @@ impl Default for Prefs {
             accent_rgb: default_accent_rgb(),
             zoom: default_ui_zoom(),
             right_collapsed: false,
+            export_sound: true,
         }
     }
 }
@@ -82,6 +90,7 @@ fn load_prefs() -> f32 {
     THEME.store(prefs.theme.min(6), Ordering::Relaxed);
     ACCENT_RGB.store(prefs.accent_rgb & 0xFF_FFFF, Ordering::Relaxed);
     RIGHT_COLLAPSED.store(prefs.right_collapsed, Ordering::Relaxed);
+    EXPORT_SOUND.store(prefs.export_sound, Ordering::Relaxed);
     if prefs.zoom.is_finite() { prefs.zoom.clamp(0.6, 1.8) } else { 1.0 }
 }
 fn save_prefs(zoom: f32) {
@@ -90,6 +99,7 @@ fn save_prefs(zoom: f32) {
         accent_rgb: ACCENT_RGB.load(Ordering::Relaxed),
         zoom: zoom.clamp(0.6, 1.8),
         right_collapsed: RIGHT_COLLAPSED.load(Ordering::Relaxed),
+        export_sound: EXPORT_SOUND.load(Ordering::Relaxed),
     };
     if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
         let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
@@ -1596,13 +1606,24 @@ impl App {
                         self.status = format!("exportado: {}", path.display());
                         self.last_export = Some(path);
                         finished = true;
+                        // som só no fim da fila inteira
+                        let fila_acabou = self.export_queue.is_empty();
                         self.start_next_queued_export();
+                        if fila_acabou && EXPORT_SOUND.load(Ordering::Relaxed) {
+                            media::play_export_done_sound(true);
+                        }
                     }
                     ExportMsg::Done(Err(e)) => {
+                        // cancelamento do próprio usuário não é erro:
+                        // sem som grave nesse caso
+                        let cancelada = e.contains("cancelada");
                         self.status = format!("exportação: {e}");
                         finished = true;
                         self.export_queue.clear();
                         self.exporting = false;
+                        if !cancelada && EXPORT_SOUND.load(Ordering::Relaxed) {
+                            media::play_export_done_sound(false);
+                        }
                     }
                 }
             }
@@ -5442,6 +5463,11 @@ impl App {
                 ui.checkbox(&mut self.loop_playback, "loop na timeline");
                 ui.checkbox(&mut self.export_hd, "exportar em HD (1080p)");
                 ui.checkbox(&mut self.export_fps60, "exportar em 60 fps");
+                let mut som_export = EXPORT_SOUND.load(Ordering::Relaxed);
+                if ui.checkbox(&mut som_export, "som ao terminar de exportar").changed() {
+                    EXPORT_SOUND.store(som_export, Ordering::Relaxed);
+                    save_prefs(ctx.zoom_factor());
+                }
                 ui.horizontal(|ui| {
                     ui.label("Qualidade");
                     for (i, name) in ["Alta", "Normal", "Leve"].iter().enumerate() {
@@ -6264,6 +6290,7 @@ mod prefs_tests {
         let old = r#"{"theme":5,"accent_rgb":11032055,"zoom":1.25}"#;
         let prefs: Prefs = serde_json::from_str(old).unwrap();
         assert!(!prefs.right_collapsed);
+        assert!(prefs.export_sound);
         assert_eq!(prefs.theme, 5);
     }
 
@@ -6273,6 +6300,14 @@ mod prefs_tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
         assert!(back.right_collapsed);
+    }
+
+    #[test]
+    fn som_de_exportacao_desligado_sobrevive_ao_roundtrip() {
+        let prefs = Prefs { export_sound: false, ..Prefs::default() };
+        let text = serde_json::to_string(&prefs).unwrap();
+        let back: Prefs = serde_json::from_str(&text).unwrap();
+        assert!(!back.export_sound);
     }
 
     #[test]
