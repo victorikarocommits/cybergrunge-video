@@ -332,7 +332,7 @@ impl EffectKind {
             ChannelRed => "Só Vermelho",
             ChannelGreen => "Só Verde",
             ChannelBlue => "Só Azul",
-            ChromaKey => "Chroma Key (verde→roxo)",
+            ChromaKey => "Chroma Key",
             BlurFx => "Desfoque",
             SharpenFx => "Nitidez",
             Grain => "Granulado",
@@ -406,6 +406,8 @@ impl EffectKind {
     }
 }
 
+fn default_mask_size() -> f32 { 0.8 }
+
 fn default_params() -> [f32; 3] {
     [50.0, 50.0, 100.0]
 }
@@ -449,6 +451,7 @@ impl EffectKind {
             HueRotate | HueByLine | Acid => ["Velocidade", "Giro de matiz", "Mistura"],
             RecolorFx => ["Matiz", "Saturação", "Mistura"],
             GrossBeatFx => ["Preset", "Tamanho do ciclo", "Mistura"],
+            ChromaKey => ["Matiz da cor-chave", "Tolerância", "Suavidade"],
             ExposureFx | LevelsFx | CurvesFx | ColorBalanceFx | TemperatureFx
             | VibranceFx | ShadowsHighlightsFx | HdrFx => ["Variação", "Força da cor", "Mistura"],
             BlurFx | SharpenFx => ["Variação", "Raio", "Mistura"],
@@ -683,6 +686,19 @@ pub struct Clip {
     pub normalize: bool,
     #[serde(default)]
     pub audio_visual: AudioVisual,
+    /// Grupo (Ctrl+G): 0 = sem grupo; efeitos aplicados num membro
+    /// valem pra todos do grupo.
+    #[serde(default)]
+    pub group: u64,
+    /// Máscara da camada: 0 nenhuma, 1 retângulo, 2 círculo
+    #[serde(default)]
+    pub mask_shape: u8,
+    /// Tamanho da máscara (fração do canvas, 0.1..1)
+    #[serde(default = "default_mask_size")]
+    pub mask_size: f32,
+    /// Suavidade da borda da máscara (0..0.5)
+    #[serde(default)]
+    pub mask_feather: f32,
 }
 
 impl Clip {
@@ -761,6 +777,10 @@ impl Clip {
             denoise: false,
             normalize: false,
             audio_visual: AudioVisual::Wave,
+            mask_shape: 0,
+            mask_size: 0.8,
+            mask_feather: 0.05,
+            group: 0,
         }
     }
     pub fn duration(&self) -> f64 {
@@ -771,7 +791,12 @@ impl Clip {
     }
     /// Coloca mais uma instância do efeito no fim da pilha (pode repetir).
     pub fn add_effect(&mut self, kind: EffectKind) {
-        self.effects.push(EffectInstance::new(kind, 60.0));
+        let mut e = EffectInstance::new(kind, 60.0);
+        if kind == EffectKind::ChromaKey {
+            e.params = [33.0, 35.0, 20.0]; // verde, tolerância, suavidade
+            e.intensity = 100.0;
+        }
+        self.effects.push(e);
     }
     pub fn transform_active(&self) -> bool {
         (self.transform_scale - 1.0).abs() > 0.001
@@ -905,6 +930,13 @@ impl Project {
         self.clips.insert(idx + 1, second);
         Some(idx + 1)
     }
+}
+
+/// Preset salvo pelo usuário (pilha de efeitos com nome).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserPreset {
+    pub name: String,
+    pub effects: Vec<EffectInstance>,
 }
 
 pub struct Preset {

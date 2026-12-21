@@ -21,7 +21,7 @@ impl Frame {
         let x = x.clamp(0, self.w as i32 - 1) as u32;
         let y = y.clamp(0, self.h as i32 - 1) as u32;
         let i = ((y * self.w + x) * 4) as usize;
-        [self.data[i], self.data[i + 1], self.data[i + 2], 255]
+        [self.data[i], self.data[i + 1], self.data[i + 2], self.data[i + 3]]
     }
 }
 
@@ -95,7 +95,7 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
             let mix_amt = (e.params[2] / 100.0).clamp(0.0, 1.0);
             DETAIL.with(|d| d.set(detail));
             PARAMS.with(|p| p.set(e.params));
-            if mix_amt < 0.999 && e.kind != EffectKind::GrossBeatFx {
+            if mix_amt < 0.999 && e.kind != EffectKind::GrossBeatFx && e.kind != EffectKind::ChromaKey {
                 let before = frame.clone();
                 apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
                 for i in 0..frame.data.len() {
@@ -120,6 +120,28 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
         }
     }
     state.count += 1;
+}
+
+fn sample_bilinear_rgba(frame: &Frame, u: f32, v: f32) -> [f32; 4] {
+    let x = (u * frame.w as f32 - 0.5).clamp(0.0, frame.w as f32 - 1.0);
+    let y = (v * frame.h as f32 - 0.5).clamp(0.0, frame.h as f32 - 1.0);
+    let x0 = x.floor() as i32;
+    let y0 = y.floor() as i32;
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let p00 = frame.px(x0, y0);
+    let p10 = frame.px(x0 + 1, y0);
+    let p01 = frame.px(x0, y0 + 1);
+    let p11 = frame.px(x0 + 1, y0 + 1);
+    let mut out = [0f32; 4];
+    for c in 0..4 {
+        out[c] = mix(
+            mix(p00[c] as f32, p10[c] as f32, fx),
+            mix(p01[c] as f32, p11[c] as f32, fx),
+            fy,
+        );
+    }
+    out
 }
 
 fn sample_bilinear(frame: &Frame, u: f32, v: f32) -> [f32; 3] {
@@ -451,6 +473,10 @@ pub fn process_clip_frame(
         fade_to_black(frame, op);
     }
 
+    if clip.mask_shape != 0 {
+        apply_mask(frame, clip.mask_shape, clip.mask_size, clip.mask_feather);
+    }
+
     if !clip.text.trim().is_empty() {
         let mut size = clip.text_size * (frame.h as f32 / 720.0).max(0.35);
         let mut text = clip.text.clone();
@@ -485,6 +511,35 @@ pub fn process_clip_frame(
             &mut frame.data, frame.w, frame.h, &text, y, size, clip.text_color, clip.text_bg, x_off,
         );
     }
+}
+
+/// Máscara da camada: retângulo ou círculo central com borda suave.
+/// Fora da máscara o alpha cai (blend_frames respeita), então a
+/// camada de baixo aparece — vale na prévia e na exportação.
+fn apply_mask(frame: &mut Frame, shape: u8, size: f32, feather: f32) {
+    let (w, h) = (frame.w as f32, frame.h as f32);
+    let size = size.clamp(0.05, 1.0);
+    let feather = feather.clamp(0.0, 0.5).max(0.001);
+    frame
+        .data
+        .par_chunks_mut((frame.w * 4) as usize)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..frame.w as usize {
+                let u = (x as f32 / w - 0.5).abs() * 2.0; // 0 centro, 1 borda
+                let v = (y as f32 / h - 0.5).abs() * 2.0;
+                let d = if shape == 2 {
+                    // círculo (corrige aspecto pra não virar elipse)
+                    let aspect = w / h;
+                    ((u * aspect).powi(2) + v.powi(2)).sqrt() / aspect.max(1.0)
+                } else {
+                    u.max(v)
+                };
+                let a = (1.0 - ((d - size) / feather).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let i = x * 4;
+                row[i + 3] = (row[i + 3] as f32 * a) as u8;
+            }
+        });
 }
 
 /// Recorte livre: corta as bordas (frações) e estica pro canvas.
@@ -559,7 +614,9 @@ pub fn blend_frames(base: &mut Frame, over: &Frame, mode: BlendMode, opacity: f3
             for x in 0..bw {
                 let u = x as f32 / bw as f32;
                 let v = y as f32 / bh as f32;
-                let o = sample_bilinear(over, u, v);
+                let o4 = sample_bilinear_rgba(over, u, v);
+                let o = [o4[0], o4[1], o4[2]];
+                let over_alpha = (o4[3] / 255.0).clamp(0.0, 1.0);
                 let i = (x * 4) as usize;
                 let b = [row[i] as f32, row[i + 1] as f32, row[i + 2] as f32];
                 let blended: [f32; 3] = match mode {
@@ -643,7 +700,11 @@ pub fn blend_frames(base: &mut Frame, over: &Frame, mode: BlendMode, opacity: f3
                         hsl_to_rgb(h, s, l)
                     }
                 };
-                let a = if mode == BlendMode::Dissolve { 1.0 } else { op };
+                let a = if mode == BlendMode::Dissolve {
+                    if hash01(x as i64, y as i64, seed) < over_alpha { 1.0 } else { 0.0 }
+                } else {
+                    op * over_alpha
+                };
                 row[i] = clamp255(mix(b[0], blended[0], a));
                 row[i + 1] = clamp255(mix(b[1], blended[1], a));
                 row[i + 2] = clamp255(mix(b[2], blended[2], a));
@@ -1944,12 +2005,26 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
                 out
             });
         }
-        ChromaKey => color(frame, |_x, y, rgb| {
-            let greenness = ((rgb[1] - rgb[0].max(rgb[2])) / 90.0).clamp(0.0, 1.0);
-            let k = greenness * amt;
-            let bg = gradient(&[[24.0, 0.0, 64.0], [139.0, 92.0, 246.0], [255.0, 46.0, 166.0]], y / h);
-            [mix(rgb[0], bg[0], k), mix(rgb[1], bg[1], k), mix(rgb[2], bg[2], k)]
-        }),
+        ChromaKey => {
+            // cor-chave por matiz (círculo de cores), tolerância e
+            // suavidade: onde é a cor, vira transparente (alpha 0)
+            let params = PARAMS.with(|p| p.get());
+            let key_hue = params[0] / 100.0; // 0..1
+            let tol = 0.02 + (params[1] / 100.0) * 0.30;
+            let soft = 0.01 + (params[2] / 100.0) * 0.25;
+            frame.data.par_chunks_mut(4).for_each(|px| {
+                let (h, sat, _l) = rgb_to_hsl(px[0] as f32, px[1] as f32, px[2] as f32);
+                let mut dh = (h - key_hue).abs();
+                if dh > 0.5 {
+                    dh = 1.0 - dh;
+                }
+                // cor dessaturada não é chave (protege pele/cinza)
+                let sat_factor = ((sat - 0.15) / 0.35).clamp(0.0, 1.0);
+                let keyness = (1.0 - ((dh - tol) / soft).clamp(0.0, 1.0)) * sat_factor;
+                let alpha = (1.0 - keyness * amt).clamp(0.0, 1.0);
+                px[3] = (px[3] as f32 * alpha) as u8;
+            });
+        }
         BlurFx => {
             let passes = (amt * 7.0).round() as usize;
             for _ in 0..passes.max(1) {
@@ -2247,6 +2322,30 @@ pub fn demo_frame(w: u32, h: u32, t: f64) -> Frame {
 mod tests {
     use super::*;
     use crate::model::EffectKind;
+
+    #[test]
+    fn mask_and_chroma_alpha() {
+        // máscara circular: centro opaco, canto transparente
+        let mut f = Frame::new(64, 64);
+        for px in f.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 200, 200, 255]);
+        }
+        apply_mask(&mut f, 2, 0.6, 0.05);
+        let center = ((32 * 64 + 32) * 4) as usize;
+        assert_eq!(f.data[center + 3], 255);
+        assert_eq!(f.data[3], 0);
+        // blend respeita alpha: overlay transparente não muda a base
+        let mut base = Frame::new(8, 8);
+        for px in base.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        let mut over = Frame::new(8, 8);
+        for px in over.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 0, 0, 0]);
+        }
+        blend_frames(&mut base, &over, BlendMode::Normal, 1.0, 0);
+        assert_eq!(&base.data[0..3], &[10, 20, 30]);
+    }
 
     #[test]
     fn gross_beat_presets() {

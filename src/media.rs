@@ -868,3 +868,221 @@ fn track_point(clip: &Clip, point_uv: (f32, f32)) -> Result<Vec<crate::model::Ke
     }
     Ok(keyframes)
 }
+
+// ------------------------------------------------------------------ GERAR
+fn gen_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("cybergrunge-video-gerados");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn stamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn run_ffmpeg(args: &[String], out: &Path) -> Result<PathBuf, String> {
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args(["-y", "-v", "error"]).args(args).arg(out);
+    hide_console(&mut cmd);
+    let res = cmd.output().map_err(|e| format!("ffmpeg não rodou: {e}"))?;
+    if res.status.success() && out.is_file() {
+        Ok(out.to_path_buf())
+    } else {
+        Err(format!(
+            "não consegui gerar: {}",
+            String::from_utf8_lossy(&res.stderr).lines().last().unwrap_or("erro")
+        ))
+    }
+}
+
+fn font_arg() -> String {
+    for cand in [
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ] {
+        if Path::new(cand).exists() {
+            return format!("fontfile='{}':", cand.replace('\\', "/").replace(':', "\\:"));
+        }
+    }
+    String::new()
+}
+
+fn escape_drawtext(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace(':', "\\:")
+        .replace('\'', "\\'")
+        .replace('%', "\\%")
+        .replace('\n', " ")
+}
+
+/// Fundo animado roxo (gradiente que respira + grão), 5s.
+pub fn generate_background(w: u32, h: u32) -> Result<PathBuf, String> {
+    let out = gen_dir().join(format!("fundo-animado-{}.mp4", stamp()));
+    let filter = format!(
+        "gradients=s={w}x{h}:c0=0x09090D:c1=0x3B1D5E:c2=0xA855F7:c3=0x12081F:nb_colors=4:speed=0.02:d=5:r=30,noise=alls=14:allf=t,vignette=PI/4,format=yuv420p"
+    );
+    run_ffmpeg(
+        &["-f".into(), "lavfi".into(), "-i".into(), filter, "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into()],
+        &out,
+    )
+}
+
+/// Texto animado sobre fundo roxo escuro, 4s (entra subindo e some).
+pub fn generate_text_clip(text: &str, w: u32, h: u32) -> Result<PathBuf, String> {
+    let out = gen_dir().join(format!("texto-animado-{}.mp4", stamp()));
+    let fontsize = (h / 9).max(28);
+    let filter = format!(
+        "color=c=0x09090D:s={w}x{h}:d=4:r=30,drawtext={}text='{}':fontsize={}:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2+60*(1-min(t/0.6\\,1)):alpha='if(lt(t\\,0.5)\\,t/0.5\\,if(gt(t\\,3.5)\\,(4-t)/0.5\\,1))',format=yuv420p",
+        font_arg(),
+        escape_drawtext(text),
+        fontsize
+    );
+    run_ffmpeg(
+        &["-f".into(), "lavfi".into(), "-i".into(), filter, "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into()],
+        &out,
+    )
+}
+
+/// Contagem regressiva 5..1, 1s por número.
+pub fn generate_countdown(w: u32, h: u32) -> Result<PathBuf, String> {
+    let out = gen_dir().join(format!("contagem-{}.mp4", stamp()));
+    let fontsize = (h / 3).max(60);
+    let filter = format!(
+        "color=c=0x09090D:s={w}x{h}:d=5:r=30,drawtext={}text='%{{eif\\:5-floor(t)\\:d}}':fontsize={}:fontcolor=0xC084FC:x=(w-text_w)/2:y=(h-text_h)/2,format=yuv420p",
+        font_arg(),
+        fontsize
+    );
+    run_ffmpeg(
+        &["-f".into(), "lavfi".into(), "-i".into(), filter, "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "20".into()],
+        &out,
+    )
+}
+
+/// Visualizer da música: espectro roxo sobre preto, com o áudio junto.
+pub fn generate_visualizer(audio: &Path, w: u32, h: u32) -> Result<PathBuf, String> {
+    let out = gen_dir().join(format!("visualizer-{}.mp4", stamp()));
+    let filter = format!(
+        "[0:a]showspectrum=s={w}x{h}:mode=combined:color=intensity:scale=log:stop=12000[v]"
+    );
+    run_ffmpeg(
+        &[
+            "-i".into(),
+            audio.to_string_lossy().into_owned(),
+            "-filter_complex".into(),
+            filter,
+            "-map".into(),
+            "[v]".into(),
+            "-map".into(),
+            "0:a".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-crf".into(),
+            "20".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-shortest".into(),
+        ],
+        &out,
+    )
+}
+
+/// Detecção de batidas: PCM mono 22050Hz, onset por energia em
+/// janelas de ~23ms com limiar adaptativo. Retorna (tempos, bpm).
+pub fn detect_beats(path: &Path, start: f64, len: f64) -> Result<(Vec<f64>, f64), String> {
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args(["-v", "error", "-ss", &format!("{start:.3}"), "-t", &format!("{len:.3}"), "-i"])
+        .arg(path)
+        .args(["-vn", "-ac", "1", "-ar", "22050", "-f", "s16le", "-"]);
+    hide_console(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("ffmpeg não rodou: {e}"))?;
+    if !out.status.success() || out.stdout.len() < 4096 {
+        return Err("não consegui ler o áudio desse clipe pra detectar batidas".into());
+    }
+    let samples: Vec<f32> = out
+        .stdout
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    Ok(beats_from_pcm(&samples, 22050.0))
+}
+
+pub fn beats_from_pcm(samples: &[f32], sr: f64) -> (Vec<f64>, f64) {
+    let win = 512usize;
+    let hop = 256usize;
+    let mut energy: Vec<f32> = Vec::new();
+    let mut i = 0;
+    while i + win <= samples.len() {
+        let e: f32 = samples[i..i + win].iter().map(|s| s * s).sum::<f32>() / win as f32;
+        energy.push(e.sqrt());
+        i += hop;
+    }
+    if energy.len() < 20 {
+        return (Vec::new(), 0.0);
+    }
+    // fluxo espectral simplificado: subida de energia
+    let mut beats = Vec::new();
+    let mut last = -1.0f64;
+    for k in 2..energy.len() - 1 {
+        let lo = k.saturating_sub(43); // ~0,5s de contexto
+        let ctx: Vec<f32> = energy[lo..k].to_vec();
+        let mean = ctx.iter().sum::<f32>() / ctx.len().max(1) as f32;
+        let rise = energy[k] - energy[k - 1];
+        let t = k as f64 * hop as f64 / sr;
+        if energy[k] > mean * 1.45 + 0.02
+            && rise > 0.01
+            && energy[k] >= energy[k + 1]
+            && t - last > 0.24
+        {
+            beats.push(t);
+            last = t;
+        }
+    }
+    // BPM pela mediana dos intervalos (dobra/corta pra faixa 70–180)
+    let bpm = if beats.len() > 3 {
+        let mut iv: Vec<f64> = beats.windows(2).map(|w| w[1] - w[0]).collect();
+        iv.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = iv[iv.len() / 2];
+        let mut b = 60.0 / med.max(0.1);
+        while b < 70.0 {
+            b *= 2.0;
+        }
+        while b > 180.0 {
+            b /= 2.0;
+        }
+        b
+    } else {
+        0.0
+    };
+    (beats, bpm)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beats_detect_clicks() {
+        // cliques a cada 0,5s (120 BPM) por 6s
+        let sr = 22050.0;
+        let mut pcm = vec![0.0f32; (sr * 6.0) as usize];
+        for beat in 0..12 {
+            let start = (beat as f64 * 0.5 * sr) as usize;
+            for i in 0..800 {
+                if start + i < pcm.len() {
+                    pcm[start + i] = 0.9 * (1.0 - i as f32 / 800.0);
+                }
+            }
+        }
+        let (beats, bpm) = beats_from_pcm(&pcm, sr);
+        assert!(beats.len() >= 8, "achou {} batidas", beats.len());
+        assert!((bpm - 120.0).abs() < 25.0, "bpm {bpm}");
+    }
+}

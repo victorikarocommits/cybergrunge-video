@@ -16,7 +16,7 @@ use effects::Frame;
 use media::{AudioPreview, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
 use model::{
     fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
-    FitMode, MediaKind, Project, TextAnim, TextPos, Transition, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
+    FitMode, MediaKind, Project, TextAnim, TextPos, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
 };
 use render::{ExportFormat, ExportMsg, ExportOpts};
 use std::collections::HashMap;
@@ -31,10 +31,17 @@ use std::time::{Duration, Instant};
 // elétrico só em seleção/ação principal/indicador ativo.
 /// Cor de destaque (configurações): padrão roxo elétrico #A855F7.
 static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xA855F7);
-/// Novidades mostradas ao abrir depois de atualizar.
-/// Atualizar esta lista a cada versão nova.
+/// Cada atualização tem número e nome (estilo Hydra Launcher):
+/// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
+const RELEASE_NAME: &str = "Eyesync";
 const RELEASE_NOTES: &[&str] = &[
-    "Limiar e Xerox fixos, sem pulsar: o nível do limiar vem do slider e a fotocópia fica estável.",
+    "Preview de mesclagem no hover: passa o mouse e vê como fica antes de aplicar.",
+    "GERAR cresceu: fundo animado, contagem regressiva, texto animado e visualizer da música.",
+    "Beat sync: detectar batidas, BPM, marcadores na timeline e cortar nas batidas.",
+    "Velocidade do clipe em destaque, com a duração na timeline mudando junto.",
+    "Ctrl+G agrupa clipes: efeito num membro vale pra todos do grupo.",
+    "J/K/L, preset teu salvo com nome, máscara na camada e chroma key de verdade.",
+    "Fila de exportação 9:16 + 1:1 + Spotify Canvas, autosave e histórico de versões.",
 ];
 
 fn accent() -> egui::Color32 {
@@ -156,6 +163,22 @@ struct App {
     overlay_cache: std::collections::HashMap<u64, (i64, Frame)>,
     overlay_previews: std::collections::HashMap<u64, media::Preview>,
     snap_guide: Option<f32>,
+    /// Preview de mesclagem no hover: (clipe, modo) sem aplicar.
+    blend_preview: Option<(usize, BlendMode)>,
+    extra_selected: Vec<usize>,
+    // GERAR / beat sync / presets do usuário / autosave / fila
+    gen_text: String,
+    gen_rx: Option<Receiver<Result<PathBuf, String>>>,
+    beat_markers: Vec<f64>,
+    beat_bpm: f64,
+    beat_rx: Option<Receiver<Result<(Vec<f64>, f64, f64), String>>>,
+    play_rate: f64,
+    user_presets: Vec<UserPreset>,
+    preset_name: String,
+    autosave_last: Instant,
+    autosave_offer: Option<Project>,
+    export_queue: Vec<(Project, ExportOpts)>,
+    versions_open: bool,
 }
 
 impl App {
@@ -266,6 +289,20 @@ impl App {
             overlay_cache: std::collections::HashMap::new(),
             overlay_previews: std::collections::HashMap::new(),
             snap_guide: None,
+            blend_preview: None,
+            extra_selected: Vec::new(),
+            gen_text: String::new(),
+            gen_rx: None,
+            beat_markers: Vec::new(),
+            beat_bpm: 0.0,
+            beat_rx: None,
+            play_rate: 1.0,
+            user_presets: load_user_presets(),
+            preset_name: String::new(),
+            autosave_last: Instant::now(),
+            autosave_offer: load_autosave_offer(),
+            export_queue: Vec::new(),
+            versions_open: false,
         }
     }
 
@@ -420,7 +457,8 @@ impl App {
         }
         let mut open = true;
         egui::Window::new(format!(
-            "Novidades da v{}",
+            "{}: v{}",
+            RELEASE_NAME,
             update::fmt_version(update::APP_VERSION)
         ))
         .collapsible(false)
@@ -457,6 +495,280 @@ impl App {
                 );
             }
         }
+    }
+
+
+    fn start_next_queued_export(&mut self) {
+        if self.export_queue.is_empty() {
+            self.exporting = false;
+            return;
+        }
+        let (project, opts) = self.export_queue.remove(0);
+        let label = project.format.label();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_cancel = Arc::new(AtomicBool::new(false));
+        render::spawn_export(project, opts, tx, self.export_cancel.clone());
+        self.export_rx = Some(rx);
+        self.exporting = true;
+        self.export_started = Some(Instant::now());
+        self.export_progress = (0, 0);
+        self.status = format!(
+            "fila de exportação: {label} ({} restante(s) depois)",
+            self.export_queue.len()
+        );
+    }
+
+    // ---------- GERAR ----------
+    fn generate(&mut self, kind: u8) {
+        if self.gen_rx.is_some() {
+            self.status = "já estou gerando um clipe, espera aí".into();
+            return;
+        }
+        let (w, h) = self.project.format.export_size(false);
+        let text = self.gen_text.trim().to_string();
+        let audio_path = self
+            .selected
+            .filter(|&i| i < self.project.clips.len())
+            .map(|i| self.project.clips[i].clone())
+            .filter(|c| c.has_audio || c.kind == MediaKind::Audio)
+            .map(|c| c.path);
+        if kind == 3 && text.is_empty() {
+            self.status = "escreve o texto ali no campo antes de gerar".into();
+            return;
+        }
+        if kind == 4 && audio_path.is_none() {
+            self.status = "seleciona um clipe com áudio pra gerar o visualizer".into();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = match kind {
+                1 => media::generate_background(w, h),
+                2 => media::generate_countdown(w, h),
+                3 => media::generate_text_clip(&text, w, h),
+                _ => media::generate_visualizer(&audio_path.unwrap(), w, h),
+            };
+            let _ = tx.send(r);
+        });
+        self.gen_rx = Some(rx);
+        self.status = "gerando clipe...".into();
+    }
+
+    fn poll_gen(&mut self) {
+        if let Some(rx) = &self.gen_rx {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.gen_rx = None;
+                    self.add_files(vec![path]);
+                    self.status = "clipe gerado e colocado na timeline".into();
+                }
+                Ok(Err(e)) => {
+                    self.gen_rx = None;
+                    self.status = e;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.gen_rx = None,
+                Err(_) => {}
+            }
+        }
+        if let Some(rx) = &self.beat_rx {
+            match rx.try_recv() {
+                Ok(Ok((beats, bpm, offset))) => {
+                    self.beat_rx = None;
+                    self.beat_markers = beats.iter().map(|b| b + offset).collect();
+                    self.beat_bpm = bpm;
+                    self.status = format!(
+                        "{} batidas detectadas · ~{:.0} BPM — marcadores na régua",
+                        self.beat_markers.len(),
+                        bpm
+                    );
+                }
+                Ok(Err(e)) => {
+                    self.beat_rx = None;
+                    self.status = e;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.beat_rx = None,
+                Err(_) => {}
+            }
+        }
+    }
+
+    // ---------- beat sync ----------
+    fn detect_beats_selected(&mut self) {
+        let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+            self.status = "seleciona um clipe com áudio pra detectar as batidas".into();
+            return;
+        };
+        let clip = self.project.clips[sel].clone();
+        if !clip.has_audio && clip.kind != MediaKind::Audio {
+            self.status = "esse clipe não tem áudio".into();
+            return;
+        }
+        let offset = self.project.clip_start(sel);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = media::detect_beats(&clip.path, clip.in_sec, clip.out_sec - clip.in_sec)
+                .map(|(beats, bpm)| {
+                    let beats: Vec<f64> = beats.iter().map(|b| b / clip.speed).collect();
+                    (beats, bpm * clip.speed, offset)
+                });
+            let _ = tx.send(r);
+        });
+        self.beat_rx = Some(rx);
+        self.status = "detectando batidas...".into();
+    }
+
+    fn cut_at_beats(&mut self) {
+        if self.beat_markers.is_empty() {
+            self.status = "detecta as batidas primeiro (aba Áudio)".into();
+            return;
+        }
+        self.snapshot();
+        let mut cuts = 0;
+        // do fim pro começo pra não bagunçar os tempos
+        let mut markers = self.beat_markers.clone();
+        markers.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        for t in markers {
+            let id = self.next_id;
+            if self.project.split_at(t, id).is_some() {
+                self.next_id += 1;
+                cuts += 1;
+            }
+        }
+        if cuts == 0 {
+            self.undo.pop();
+            self.status = "nenhuma batida caiu no meio de um clipe da V1".into();
+        } else {
+            self.status = format!("cortado em {cuts} batida(s) ✂");
+            self.seek(self.playhead);
+        }
+    }
+
+    // ---------- presets do usuário ----------
+    fn save_user_preset(&mut self) {
+        let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
+            self.status = "seleciona um clipe pra salvar a pilha dele como preset".into();
+            return;
+        };
+        let name = self.preset_name.trim().to_string();
+        if name.is_empty() {
+            self.status = "dá um nome pro preset ali no campo".into();
+            return;
+        }
+        let effects = self.project.clips[sel].effects.clone();
+        if effects.is_empty() {
+            self.status = "esse clipe não tem efeito pra salvar".into();
+            return;
+        }
+        self.user_presets.retain(|p| p.name != name);
+        self.user_presets.push(UserPreset { name: name.clone(), effects });
+        save_user_presets(&self.user_presets);
+        self.preset_name.clear();
+        self.status = format!("preset \"{name}\" salvo");
+    }
+
+    fn apply_user_preset(&mut self, idx: usize) {
+        let Some(preset) = self.user_presets.get(idx).cloned() else { return };
+        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+            self.snapshot();
+            self.project.clips[sel].effects = preset.effects;
+            self.status = format!("preset {} aplicado", preset.name);
+        } else {
+            self.demo_effects = preset.effects;
+            self.status = format!("preset {} escolhido pro primeiro clipe", preset.name);
+        }
+    }
+
+    // ---------- autosave + versões ----------
+    fn autosave_tick(&mut self) {
+        if self.project.clips.is_empty() || self.autosave_last.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        self.autosave_last = Instant::now();
+        if let Ok(text) = serde_json::to_string(&self.project) {
+            if let Some(dir) = exe_dir() {
+                let _ = std::fs::write(dir.join(".cgv-autosave.json"), &text);
+                save_version_snapshot(&text);
+            }
+        }
+    }
+
+    fn restore_project(&mut self, project: Project, msg: &str) {
+        self.snapshot();
+        self.project = project;
+        self.next_id = self.project.clips.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        self.selected = if self.project.clips.is_empty() { None } else { Some(0) };
+        let clips = self.project.clips.clone();
+        for c in &clips {
+            self.spawn_thumb(c);
+        }
+        self.show_start = false;
+        self.seek(0.0);
+        self.status = msg.into();
+    }
+
+    fn autosave_window(&mut self, ctx: &egui::Context) {
+        if self.autosave_offer.is_none() || !self.project.clips.is_empty() {
+            return;
+        }
+        egui::Window::new("Autosave encontrado")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let n = self.autosave_offer.as_ref().map(|p| p.clips.len()).unwrap_or(0);
+                ui.label(format!(
+                    "Tem um projeto salvo automaticamente com {n} clipe(s). Restaurar?"
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Restaurar").clicked() {
+                        if let Some(p) = self.autosave_offer.take() {
+                            self.restore_project(p, "projeto restaurado do autosave");
+                        }
+                    }
+                    if ui.button("Descartar").clicked() {
+                        self.autosave_offer = None;
+                        if let Some(dir) = exe_dir() {
+                            let _ = std::fs::remove_file(dir.join(".cgv-autosave.json"));
+                        }
+                    }
+                });
+            });
+    }
+
+    fn versions_window(&mut self, ctx: &egui::Context) {
+        if !self.versions_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Versões anteriores")
+            .open(&mut open)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                let versions = list_versions();
+                if versions.is_empty() {
+                    ui.label("nenhuma versão guardada ainda — o autosave cria a cada minuto");
+                }
+                let mut restore: Option<PathBuf> = None;
+                for (label, path) in versions {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        if ui.button("Restaurar").clicked() {
+                            restore = Some(path);
+                        }
+                    });
+                }
+                if let Some(path) = restore {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if let Ok(project) = serde_json::from_str::<Project>(&text) {
+                            self.restore_project(project, "versão anterior restaurada");
+                            self.versions_open = false;
+                        }
+                    }
+                }
+            });
+        self.versions_open = open;
     }
 
     fn snapshot(&mut self) {
@@ -642,7 +954,23 @@ impl App {
             }
         }
         if self.playing {
-            self.playhead += dt;
+            self.playhead += dt * self.play_rate;
+            if self.play_rate < 0.0 {
+                if self.playhead <= 0.0 {
+                    self.playhead = 0.0;
+                    self.playing = false;
+                    self.play_rate = 1.0;
+                    self.seek(0.0);
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                    return;
+                }
+                if self.last_seek_at.elapsed() > Duration::from_millis(200) {
+                    let t = self.playhead;
+                    self.seek(t);
+                }
+                ctx.request_repaint_after(Duration::from_millis(16));
+                return;
+            }
             let total = self.project.total_duration();
             if self.playhead >= total {
                 if self.loop_playback {
@@ -740,15 +1068,16 @@ impl App {
                         self.export_progress = (done, total);
                     }
                     ExportMsg::Done(Ok(path)) => {
-                        self.exporting = false;
                         self.status = format!("exportado: {}", path.display());
                         self.last_export = Some(path);
                         finished = true;
+                        self.start_next_queued_export();
                     }
                     ExportMsg::Done(Err(e)) => {
-                        self.exporting = false;
                         self.status = format!("exportação: {e}");
                         finished = true;
+                        self.export_queue.clear();
+                        self.exporting = false;
                     }
                 }
             }
@@ -791,6 +1120,7 @@ impl App {
             ((clip.transform_scale * 100.0) as i32).hash(&mut hasher);
             clip.text.hash(&mut hasher);
             self.project.overlays_at(*timeline_t).len().hash(&mut hasher);
+            format!("{:?}", self.blend_preview).hash(&mut hasher);
             format!("{:x}", hasher.finish())
         };
         if sig == self.last_sig {
@@ -826,7 +1156,25 @@ impl App {
             if let Some(mut over) = over {
                 let mut st = effects::FxState::default();
                 effects::process_clip_frame(&mut over, &oclip, local, t, &mut st);
-                effects::blend_frames(&mut frame, &over, oclip.blend, oclip.opacity, (t * 24.0) as i64);
+                let mode = match self.blend_preview {
+                    Some((i, m)) if i == idx => m,
+                    _ => oclip.blend,
+                };
+                effects::blend_frames(&mut frame, &over, mode, oclip.opacity, (t * 24.0) as i64);
+            }
+        }
+        if let Some((i, mode)) = self.blend_preview {
+            let is_overlay = self.project.overlays_at(t).contains(&i);
+            if !is_overlay {
+                // clipe base: mostra a mesclagem dele sobre ele mesmo
+                let over = frame.clone();
+                let op = self
+                    .project
+                    .clips
+                    .get(i)
+                    .map(|c| c.opacity)
+                    .unwrap_or(1.0);
+                effects::blend_frames(&mut frame, &over, mode, op, (t * 24.0) as i64);
             }
         }
         self.set_texture(ctx, frame);
@@ -1265,10 +1613,15 @@ impl App {
                                 .save_file()
                             {
                                 if let Ok(text) = serde_json::to_string_pretty(&self.project) {
-                                    let _ = std::fs::write(&path, text);
+                                    let _ = std::fs::write(&path, &text);
+                                    save_version_snapshot(&text);
                                     self.status = format!("projeto salvo em {}", path.display());
                                 }
                             }
+                        }
+                        if ui.button("Versões anteriores...").clicked() {
+                            self.versions_open = true;
+                            ui.close();
                         }
                         ui.separator();
                         if ui.button("Importar mídia...").clicked() {
@@ -1543,18 +1896,37 @@ impl App {
                     section(ui, "GERAR");
                     ui.label(egui::RichText::new("cria mídia nova e coloca na timeline").small().color(muted()));
                     ui.add_space(6.0);
-                    for (name, desc) in [
-                        ("Capa 3D", "frente, verso e lombada girando em 3D"),
+                    for (kind, name, desc) in [
+                        (0u8, "Capa 3D", "frente, verso e lombada girando em 3D"),
+                        (1, "Fundo animado", "gradiente roxo que respira + grão, 5s"),
+                        (2, "Contagem regressiva", "5, 4, 3, 2, 1 em roxo"),
+                        (3, "Texto animado", "texto subindo sobre fundo escuro, 4s"),
+                        (4, "Visualizer da música", "espectro do clipe de áudio selecionado"),
                     ] {
                         let btn = egui::Button::new(
                             egui::RichText::new(format!("{name}\n{desc}")).size(12.0).color(text()),
                         )
                         .fill(panel2())
                         .min_size(egui::vec2(ui.available_width(), 46.0));
-                        if ui.add(btn).clicked() {
-                            self.cover_open = true;
+                        if ui.add_enabled(self.gen_rx.is_none(), btn).clicked() {
+                            if kind == 0 {
+                                self.cover_open = true;
+                            } else {
+                                self.generate(kind);
+                            }
                         }
                         ui.add_space(4.0);
+                        if kind == 3 {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.gen_text)
+                                    .hint_text("texto do clipe animado...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(4.0);
+                        }
+                    }
+                    if self.gen_rx.is_some() {
+                        ui.label(egui::RichText::new("gerando...").color(muted()));
                     }
                     return;
                 }
@@ -1707,6 +2079,42 @@ impl App {
                         ui.add_space(4.0);
                     }
                 });
+                section(ui, "MEUS PRESETS");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.preset_name)
+                            .hint_text("nome do preset...")
+                            .desired_width(130.0),
+                    );
+                    if ui.button("Salvar pilha").clicked() {
+                        self.save_user_preset();
+                    }
+                });
+                let mut apply_user: Option<usize> = None;
+                let mut delete_user: Option<usize> = None;
+                for (i, preset) in self.user_presets.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("{}\n{} efeito(s) — teu", preset.name, preset.effects.len())).size(12.0),
+                        )
+                        .fill(panel2())
+                        .min_size(egui::vec2(ui.available_width() - 70.0, 36.0));
+                        if ui.add(btn).clicked() {
+                            apply_user = Some(i);
+                        }
+                        if ui.button("apagar").clicked() {
+                            delete_user = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = apply_user {
+                    self.apply_user_preset(i);
+                }
+                if let Some(i) = delete_user {
+                    let removed = self.user_presets.remove(i);
+                    save_user_presets(&self.user_presets);
+                    self.status = format!("preset {} apagado", removed.name);
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Aleatório").clicked() {
                         self.random_effects();
@@ -1735,8 +2143,22 @@ impl App {
                         clip.name,
                         clip.duration()
                     );
-                    if ui.selectable_label(self.selected == Some(i), label).clicked() {
-                        goto = Some(i);
+                    let marked = self.selected == Some(i) || self.extra_selected.contains(&i);
+                    if ui.selectable_label(marked, label).clicked() {
+                        if ui.input(|inp| inp.modifiers.ctrl) {
+                            if let Some(pos) = self.extra_selected.iter().position(|&x| x == i) {
+                                self.extra_selected.remove(pos);
+                            } else if self.selected != Some(i) {
+                                self.extra_selected.push(i);
+                            }
+                            self.status = format!(
+                                "{} clipe(s) marcados — Ctrl+G agrupa",
+                                self.extra_selected.len() + 1
+                            );
+                        } else {
+                            self.extra_selected.clear();
+                            goto = Some(i);
+                        }
                     }
                 }
                 if let Some(i) = goto {
@@ -1827,6 +2249,28 @@ impl App {
                         } else {
                             ui.label("este clipe não tem áudio");
                         }
+                        section(ui, "BEAT SYNC");
+                        if self.beat_rx.is_some() {
+                            ui.label("detectando batidas...");
+                        } else if ui.button("Detectar batidas").clicked() {
+                            self.detect_beats_selected();
+                        }
+                        if !self.beat_markers.is_empty() {
+                            ui.label(format!(
+                                "{} batidas · ~{:.0} BPM",
+                                self.beat_markers.len(),
+                                self.beat_bpm
+                            ));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Cortar nas batidas").clicked() {
+                                    self.cut_at_beats();
+                                }
+                                if ui.button("Limpar marcadores").clicked() {
+                                    self.beat_markers.clear();
+                                    self.beat_bpm = 0.0;
+                                }
+                            });
+                        }
                         let audio_label = if self.audio_on { "áudio da prévia: ligado" } else { "áudio da prévia: desligado" };
                         if ui.button(audio_label).clicked() {
                             self.audio_on = !self.audio_on;
@@ -1878,13 +2322,28 @@ impl App {
                             });
                             ui.horizontal(|ui| {
                                 ui.label("MESCLAGEM");
+                                let mut hovered: Option<BlendMode> = None;
+                                let mut clicked: Option<BlendMode> = None;
                                 egui::ComboBox::from_id_salt("blend")
                                     .selected_text(clip.blend.label())
                                     .show_ui(ui, |ui| {
                                         for &b in BlendMode::all() {
-                                            ui.selectable_value(&mut clip.blend, b, b.label());
+                                            let resp = ui.selectable_label(clip.blend == b, b.label());
+                                            if resp.hovered() {
+                                                hovered = Some(b);
+                                            }
+                                            if resp.clicked() {
+                                                clicked = Some(b);
+                                            }
                                         }
                                     });
+                                if let Some(b) = clicked {
+                                    clip.blend = b;
+                                    self.blend_preview = None;
+                                } else {
+                                    // hover mostra como fica, sem aplicar
+                                    self.blend_preview = hovered.map(|b| (sel, b));
+                                }
                             });
                             ui.add_space(4.0);
                             section(ui, "COR");
@@ -1979,6 +2438,34 @@ impl App {
                                 clip.crop = [0.0; 4];
                             }
                         }
+                        section(ui, "MÁSCARA DA CAMADA");
+                        {
+                            let clip = &mut self.project.clips[sel];
+                            ui.horizontal_wrapped(|ui| {
+                                for (shape, label) in [(0u8, "nenhuma"), (1, "retângulo"), (2, "círculo")] {
+                                    if ui.selectable_label(clip.mask_shape == shape, label).clicked() {
+                                        clip.mask_shape = shape;
+                                    }
+                                }
+                            });
+                            if clip.mask_shape != 0 {
+                                ui.horizontal(|ui| {
+                                    ui.label("Tamanho");
+                                    let mut pct = clip.mask_size * 100.0;
+                                    if ui.add(egui::Slider::new(&mut pct, 10.0..=100.0).suffix("%")).changed() {
+                                        clip.mask_size = pct / 100.0;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Borda suave");
+                                    let mut pct = clip.mask_feather * 100.0;
+                                    if ui.add(egui::Slider::new(&mut pct, 0.0..=50.0).suffix("%")).changed() {
+                                        clip.mask_feather = pct / 100.0;
+                                    }
+                                });
+                                ui.label(egui::RichText::new("fora da máscara a camada de baixo aparece (V2/V3)").small().color(muted()));
+                            }
+                        }
                         ui.separator();
                     }
 
@@ -1989,13 +2476,29 @@ impl App {
                         let mut want_transform = false;
                         {
                             let clip = &mut self.project.clips[sel];
-                            ui.label("Velocidade");
+                            section(ui, "VELOCIDADE");
                             let r = ui.add(
-                                egui::Slider::new(&mut clip.speed, 0.25..=4.0)
+                                egui::Slider::new(&mut clip.speed, 0.1..=8.0)
                                     .logarithmic(true)
                                     .suffix("x"),
                             );
                             restart |= r.drag_stopped() || r.lost_focus();
+                            ui.horizontal_wrapped(|ui| {
+                                for v in [0.25, 0.5, 1.0, 1.5, 2.0, 4.0] {
+                                    if ui.selectable_label((clip.speed - v).abs() < 0.01, format!("{v}x")).clicked() {
+                                        clip.speed = v;
+                                        restart = true;
+                                    }
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "duração na timeline: {:.1}s (muda com a velocidade)",
+                                    clip.duration()
+                                ))
+                                .small()
+                                .color(muted()),
+                            );
                             if clip.has_audio {
                                 ui.label("Volume");
                                 let mut vol = clip.volume * 100.0;
@@ -2349,8 +2852,13 @@ impl App {
                                             }
                                         });
                                     }
-                                    if clip.effects[i].kind == EffectKind::RecolorFx {
+                                    if clip.effects[i].kind == EffectKind::RecolorFx
+                                        || clip.effects[i].kind == EffectKind::ChromaKey
+                                    {
                                         color_wheel(ui, &mut clip.effects[i].params);
+                                        if clip.effects[i].kind == EffectKind::ChromaKey {
+                                            ui.label(egui::RichText::new("clica na cor que some (verde da tela, azul...)").small().color(muted()));
+                                        }
                                     }
                                     // ajustes próprios do efeito
                                     let names = clip.effects[i].kind.param_names();
@@ -2738,6 +3246,20 @@ impl App {
                     muted(),
                 );
                 tt += step;
+            }
+
+            // marcadores de batida (beat sync)
+            for &bt in &self.beat_markers {
+                let x = x_of(bt);
+                painter.line_segment(
+                    [egui::pos2(x, origin.y), egui::pos2(x, origin.y + 24.0)],
+                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0x4A, 0xFF, 0x8C)),
+                );
+                painter.circle_filled(
+                    egui::pos2(x, origin.y + 24.0),
+                    2.5,
+                    egui::Color32::from_rgb(0x4A, 0xFF, 0x8C),
+                );
             }
 
             // trilhas V3/V2/V1/A1/A2 (referência NOISE)
@@ -3274,6 +3796,45 @@ impl App {
                             open_folder(path);
                         }
                     }
+                    if ui
+                        .button("Exportar 9:16 + 1:1 + Spotify Canvas (fila)")
+                        .on_hover_text("roda as três exportações em sequência, na mesma pasta")
+                        .clicked()
+                    {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("MP4", &["mp4"])
+                            .set_file_name("cybergrunge-video.mp4")
+                            .save_file()
+                        {
+                            let crf = [18, 21, 26][self.export_quality];
+                            for (format, suffix) in [
+                                (CanvasFormat::Vertical, "9x16"),
+                                (CanvasFormat::Square, "1x1"),
+                                (CanvasFormat::SpotifyCanvas, "canvas"),
+                            ] {
+                                let mut project = self.project.clone();
+                                project.format = format;
+                                let stem = path
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "cybergrunge-video".into());
+                                let output = path.with_file_name(format!("{stem}-{suffix}.mp4"));
+                                self.export_queue.push((
+                                    project,
+                                    ExportOpts {
+                                        output,
+                                        format: ExportFormat::Mp4,
+                                        hd: self.export_hd,
+                                        fps: if self.export_fps60 { 60 } else { 30 },
+                                        crf,
+                                    },
+                                ));
+                            }
+                            self.playing = false;
+                            self.audio.stop();
+                            self.start_next_queued_export();
+                        }
+                    }
                     let btn = egui::Button::new(
                         egui::RichText::new("EXPORT").strong().color(egui::Color32::WHITE),
                     )
@@ -3512,6 +4073,19 @@ impl App {
                         }
                     }
                 });
+                section(ui, "ATALHOS");
+                for line in [
+                    "Espaço — play / pause",
+                    "J / K / L — ré / pausa / play (J e L repetidos aceleram 2x, 4x)",
+                    "S — cortar no playhead",
+                    "Ctrl+T — transformar mídia",
+                    "Ctrl+Z — desfazer · Delete — apagar clipe",
+                    "Setas — navegar 1s (Shift = 5s)",
+                    "Ctrl+V — colar imagem ou caminho",
+                    "Ctrl+scroll — zoom da interface",
+                ] {
+                    ui.label(egui::RichText::new(line).small());
+                }
                 section(ui, "IDIOMA");
                 ui.label("Português (BR)");
                 ui.add_space(8.0);
@@ -3633,6 +4207,58 @@ impl App {
         if paste {
             self.paste_from_clipboard();
         }
+        let (ctrl_g, ctrl_shift_g) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::G),
+                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::G),
+            )
+        });
+        if ctrl_g {
+            if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                let mut members = vec![sel];
+                members.extend(self.extra_selected.iter().copied());
+                if members.len() > 1 {
+                    self.snapshot();
+                    let gid = self
+                        .project
+                        .clips
+                        .iter()
+                        .map(|c| c.group)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    let fx = self.project.clips[sel].effects.clone();
+                    for &m in &members {
+                        if m < self.project.clips.len() {
+                            self.project.clips[m].group = gid;
+                            self.project.clips[m].effects = fx.clone();
+                        }
+                    }
+                    self.status = format!(
+                        "{} clipes agrupados — efeito num vale pra todos (Ctrl+Shift+G desfaz)",
+                        members.len()
+                    );
+                    self.extra_selected.clear();
+                } else {
+                    self.status =
+                        "marca mais clipes com Ctrl+clique na lista e aperta Ctrl+G".into();
+                }
+            }
+        }
+        if ctrl_shift_g {
+            if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+                let gid = self.project.clips[sel].group;
+                if gid != 0 {
+                    self.snapshot();
+                    for c in &mut self.project.clips {
+                        if c.group == gid {
+                            c.group = 0;
+                        }
+                    }
+                    self.status = "grupo desfeito".into();
+                }
+            }
+        }
         let ctrl_t = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::T));
         if ctrl_t {
             if self.transform_mode {
@@ -3654,6 +4280,43 @@ impl App {
                 self.cancel_transform();
             }
         }
+        let (j_key, k_key, l_key) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::J),
+                i.key_pressed(egui::Key::K),
+                i.key_pressed(egui::Key::L),
+            )
+        });
+        if k_key {
+            self.play_rate = 1.0;
+            if self.playing {
+                self.toggle_play();
+            }
+        }
+        if l_key {
+            self.play_rate = if self.playing && self.play_rate > 0.0 {
+                (self.play_rate * 2.0).min(4.0)
+            } else {
+                1.0
+            };
+            if !self.playing {
+                self.toggle_play();
+            }
+            self.status = format!("play {:.0}x (L de novo acelera, K pausa)", self.play_rate);
+        }
+        if j_key {
+            self.play_rate = if self.playing && self.play_rate < 0.0 {
+                (self.play_rate * 2.0).max(-4.0)
+            } else {
+                -1.0
+            };
+            if !self.playing {
+                self.playing = true;
+                self.last_tick = Instant::now();
+            }
+            self.audio.stop();
+            self.status = format!("ré {:.0}x (J de novo acelera, K pausa)", self.play_rate.abs());
+        }
         let (space, split, delete, undo, left, right, shift) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
@@ -3666,6 +4329,7 @@ impl App {
             )
         });
         if space {
+            self.play_rate = 1.0;
             self.toggle_play();
         }
         if split && !self.project.clips.is_empty() {
@@ -3722,6 +4386,69 @@ impl App {
             }
         }
     }
+}
+
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf()))
+}
+
+fn load_user_presets() -> Vec<UserPreset> {
+    exe_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("user-presets.json")).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_user_presets(presets: &[UserPreset]) {
+    if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(presets)) {
+        let _ = std::fs::write(dir.join("user-presets.json"), text);
+    }
+}
+
+fn load_autosave_offer() -> Option<Project> {
+    let text = exe_dir().and_then(|d| std::fs::read_to_string(d.join(".cgv-autosave.json")).ok())?;
+    let project: Project = serde_json::from_str(&text).ok()?;
+    if project.clips.is_empty() { None } else { Some(project) }
+}
+
+/// Guarda cópia com timestamp em .cgv-versions (últimas 10).
+fn save_version_snapshot(text: &str) {
+    let Some(dir) = exe_dir() else { return };
+    let vdir = dir.join(".cgv-versions");
+    let _ = std::fs::create_dir_all(&vdir);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(vdir.join(format!("versao-{stamp}.json")), text);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&vdir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    while files.len() > 10 {
+        let old = files.remove(0);
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+fn list_versions() -> Vec<(String, PathBuf)> {
+    let Some(dir) = exe_dir() else { return Vec::new() };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join(".cgv-versions"))
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    files.reverse();
+    files
+        .into_iter()
+        .map(|p| {
+            let label = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().replace("versao-", "versão "))
+                .unwrap_or_default();
+            (label, p)
+        })
+        .collect()
 }
 
 /// Círculo de cores: ângulo = matiz, distância do centro =
@@ -3843,6 +4570,17 @@ impl eframe::App for App {
             );
         }
 
+        if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+            let gid = self.project.clips[sel].group;
+            if gid != 0 {
+                let fx = self.project.clips[sel].effects.clone();
+                for (i, c) in self.project.clips.iter_mut().enumerate() {
+                    if i != sel && c.group == gid && c.effects != fx {
+                        c.effects = fx.clone();
+                    }
+                }
+            }
+        }
         self.poll_update();
         self.poll_channels(ctx);
         self.tick(ctx);
@@ -3855,6 +4593,8 @@ impl eframe::App for App {
         self.timeline(ctx);
         self.center(ctx);
         self.poll_cover();
+        self.poll_gen();
+        self.autosave_tick();
         for (id, preview) in &self.overlay_previews {
             let mut latest = None;
             while let Ok(f) = preview.frame_rx.try_recv() {
@@ -3887,6 +4627,8 @@ impl eframe::App for App {
         self.start_screen(ctx);
         self.update_window(ctx);
         self.release_notes_window(ctx);
+        self.autosave_window(ctx);
+        self.versions_window(ctx);
         self.refresh_texture(ctx);
     }
 }
