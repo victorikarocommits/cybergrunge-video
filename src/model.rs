@@ -953,6 +953,14 @@ pub struct Clip {
     pub join_transition: Transition,
     #[serde(default = "default_join_transition_dur")]
     pub join_transition_dur: f64,
+    /// Overlap estilo FL Studio (0.39.01): segundos que este
+    /// clipe da V1 se sobrepõe ao anterior. O início dele recua
+    /// esse tanto pra dentro do anterior e a região sobreposta
+    /// vira crossfade (vídeo + áudio) do tamanho do overlap,
+    /// com as curvas em X desenhadas na timeline. 0 = corte seco
+    /// sequencial, como sempre foi.
+    #[serde(default)]
+    pub overlap_prev: f64,
     #[serde(default)]
     pub fit: FitMode,
     #[serde(default)]
@@ -1097,6 +1105,7 @@ impl Clip {
             transition_dur: default_transition_dur(),
             join_transition: Transition::None,
             join_transition_dur: default_join_transition_dur(),
+            overlap_prev: 0.0,
             fit: FitMode::Fill,
             rotation: 0,
             flip_h: false,
@@ -1423,10 +1432,96 @@ impl Default for Project {
     }
 }
 
+/// Ganhos do crossfade do overlap no progresso k (0..1):
+/// (quem sai, quem entra) — 1->0 e 0->1, soma sempre 1
+/// (curvas em X do FL Studio). Vídeo, áudio e desenho das
+/// curvas usam a mesma matemática.
+pub fn crossfade_gains(k: f64) -> (f64, f64) {
+    let k = k.clamp(0.0, 1.0);
+    (1.0 - k, k)
+}
+
 impl Project {
-    /// Duração da trilha base (V1, sequencial).
+    /// Overlap efetivo do clipe `idx` da V1 com o anterior:
+    /// o `overlap_prev` dele limitado pra nunca engolir um dos
+    /// dois clipes (no máximo 95% do menor). 0 fora da V1 ou
+    /// no primeiro clipe da base.
+    pub fn overlap_of(&self, idx: usize) -> f64 {
+        let Some(clip) = self.clips.get(idx) else { return 0.0 };
+        if clip.track != 0 || clip.overlap_prev <= 0.001 {
+            return 0.0;
+        }
+        let Some(prev) = self.prev_base_clip(idx) else { return 0.0 };
+        let max = (self.clips[prev].duration().min(clip.duration()) * 0.95).max(0.0);
+        clip.overlap_prev.clamp(0.0, max)
+    }
+    /// Define o overlap do clipe `idx` com o anterior da V1 e
+    /// sincroniza o crossfade: overlap > 0 liga a transição de
+    /// junção como Fade (se estava nenhuma) com duração igual
+    /// ao overlap; overlap 0 desfaz o Fade automático. Devolve
+    /// o overlap efetivo aplicado.
+    pub fn set_overlap_prev(&mut self, idx: usize, secs: f64) -> f64 {
+        if self.clips.get(idx).map(|c| c.track) != Some(0)
+            || self.prev_base_clip(idx).is_none()
+        {
+            return 0.0;
+        }
+        let secs = if secs < 0.03 { 0.0 } else { secs };
+        self.clips[idx].overlap_prev = secs;
+        let eff = self.overlap_of(idx);
+        self.clips[idx].overlap_prev = eff;
+        let clip = &mut self.clips[idx];
+        if eff > 0.001 {
+            if clip.join_transition == Transition::None {
+                clip.join_transition = Transition::Fade;
+            }
+            clip.join_transition_dur = eff;
+        } else if clip.join_transition == Transition::Fade {
+            clip.join_transition = Transition::None;
+        }
+        eff
+    }
+    /// Regiões de overlap pra desenhar as curvas em X:
+    /// (trilha, início, fim) — V1 pelo overlap_prev de cada
+    /// clipe que entra e trilhas sobrepostas (V2/V3/A2/A3) pela
+    /// interseção de clipes vizinhos da mesma trilha.
+    pub fn overlap_regions(&self) -> Vec<(u8, f64, f64)> {
+        let mut regions = Vec::new();
+        for (i, clip) in self.clips.iter().enumerate() {
+            if clip.track == 0 {
+                let ov = self.overlap_of(i);
+                if ov > 0.001 {
+                    let start = self.clip_start(i);
+                    regions.push((0, start, start + ov));
+                }
+            }
+        }
+        for track in 1..=4u8 {
+            let mut lane: Vec<(f64, f64)> = self
+                .clips
+                .iter()
+                .filter(|c| c.track == track)
+                .map(|c| (c.start_time, c.start_time + c.duration()))
+                .collect();
+            lane.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            for w in lane.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                if b.0 < a.1 - 0.001 {
+                    regions.push((track, b.0, a.1.min(b.1)));
+                }
+            }
+        }
+        regions
+    }
+    /// Duração da trilha base (V1, sequencial com overlaps).
     pub fn base_duration(&self) -> f64 {
-        self.clips.iter().filter(|c| c.track == 0).map(|c| c.duration()).sum()
+        let mut end = 0.0f64;
+        for (i, clip) in self.clips.iter().enumerate() {
+            if clip.track == 0 {
+                end = self.clip_start(i) + clip.duration();
+            }
+        }
+        end
     }
     pub fn total_duration(&self) -> f64 {
         let overlay_end = self
@@ -1437,9 +1532,10 @@ impl Project {
             .fold(0.0f64, f64::max);
         self.base_duration().max(overlay_end)
     }
-    /// Clipe da trilha base no tempo t.
+    /// Clipe da trilha base no tempo t. Na região de overlap
+    /// quem manda é o clipe que entra (o anterior entra pela
+    /// mistura do crossfade de junção).
     pub fn clip_at(&self, t: f64) -> Option<(usize, f64, f64)> {
-        let mut start = 0.0;
         let base: Vec<usize> = self
             .clips
             .iter()
@@ -1448,24 +1544,48 @@ impl Project {
             .map(|(i, _)| i)
             .collect();
         for (pos, &i) in base.iter().enumerate() {
+            let start = self.clip_start(i);
             let d = self.clips[i].duration();
-            if t < start + d || pos == base.len() - 1 {
+            let next_start = base
+                .get(pos + 1)
+                .map(|&n| self.clip_start(n))
+                .unwrap_or(f64::INFINITY);
+            if (t >= start && t < next_start) || pos == base.len() - 1 {
+                if pos == base.len() - 1 && t < start {
+                    // antes do último (overlap grande): cai no anterior
+                    continue;
+                }
                 return Some((i, start, (t - start).clamp(0.0, d)));
             }
-            start += d;
         }
-        None
+        // t antes do primeiro início possível: primeiro clipe
+        base.first().map(|&i| (i, self.clip_start(i), 0.0))
     }
     pub fn clip_start(&self, idx: usize) -> f64 {
         if self.clips[idx].track > 0 {
             return self.clips[idx].start_time;
         }
-        self.clips
-            .iter()
-            .take(idx)
-            .filter(|c| c.track == 0)
-            .map(|c| c.duration())
-            .sum()
+        // sequencial, mas cada clipe recua o overlap dele pra
+        // dentro do anterior (crossfade estilo FL)
+        let mut start = 0.0f64;
+        for (i, clip) in self.clips.iter().enumerate().take(idx + 1) {
+            if clip.track != 0 {
+                continue;
+            }
+            if i == idx {
+                return start;
+            }
+            let next_ov = self
+                .clips
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, c)| c.track == 0)
+                .map(|(n, _)| self.overlap_of(n))
+                .unwrap_or(0.0);
+            start += clip.duration() - next_ov;
+        }
+        start
     }
     /// Clipe anterior da trilha base (V1), se houver — é com ele
     /// que a transição de junção deste clipe mistura.
@@ -1484,7 +1604,7 @@ impl Project {
             return None;
         }
         self.prev_base_clip(idx)?;
-        let dur = clip.join_transition_dur.clamp(0.05, 3.0);
+        let dur = clip.join_transition_dur.clamp(0.05, 60.0);
         if local_t >= dur {
             return None;
         }
@@ -1521,16 +1641,14 @@ impl Project {
     /// nenhum clipe na V1. Overlays não contam.
     pub fn nearest_transition_target(&self, t: f64) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
-        let mut start = 0.0f64;
         for (i, clip) in self.clips.iter().enumerate() {
             if clip.track != 0 {
                 continue;
             }
-            let dist = (start - t).abs();
+            let dist = (self.clip_start(i) - t).abs();
             if best.map_or(true, |(_, d)| dist < d) {
                 best = Some((i, dist));
             }
-            start += clip.duration();
         }
         best.map(|(i, _)| i)
     }
@@ -1753,6 +1871,8 @@ impl Project {
         second.out_sec = second.in_sec + remaining;
         second.fade_in = 0.0;
         second.transition = Transition::None;
+        second.join_transition = Transition::None;
+        second.overlap_prev = 0.0;
         if second.track > 0 {
             second.start_time = t;
         }
@@ -1868,6 +1988,62 @@ mod tests {
         assert_eq!(idx, 1);
         assert!((start - 5.0).abs() < 1e-9);
         assert!((local - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn overlap_crossfade_estilo_fl() {
+        // matemática das curvas em X: 1->0 e 0->1, soma 1
+        assert_eq!(crossfade_gains(0.0), (1.0, 0.0));
+        assert_eq!(crossfade_gains(1.0), (0.0, 1.0));
+        let (out, inn) = crossfade_gains(0.25);
+        assert!((out - 0.75).abs() < 1e-9 && (inn - 0.25).abs() < 1e-9);
+        assert!((out + inn - 1.0).abs() < 1e-9);
+        assert_eq!(crossfade_gains(-1.0), (1.0, 0.0));
+        assert_eq!(crossfade_gains(2.0), (0.0, 1.0));
+
+        // V1: segundo clipe sobrepõe 2s do primeiro
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 10.0), clip(2, 10.0), clip(3, 10.0)];
+        assert_eq!(p.set_overlap_prev(0, 2.0), 0.0); // primeiro não tem anterior
+        assert!((p.set_overlap_prev(1, 2.0) - 2.0).abs() < 1e-9);
+        // crossfade sincronizado com o tamanho do overlap
+        assert_eq!(p.clips[1].join_transition, Transition::Fade);
+        assert!((p.clips[1].join_transition_dur - 2.0).abs() < 1e-9);
+        // posições: entra em 8, total encurta 2
+        assert!((p.clip_start(1) - 8.0).abs() < 1e-9);
+        assert!((p.clip_start(2) - 18.0).abs() < 1e-9);
+        assert!((p.base_duration() - 28.0).abs() < 1e-9);
+        // na região sobreposta quem manda é quem entra
+        let (idx, _, local) = p.clip_at(9.0).unwrap();
+        assert_eq!(idx, 1);
+        assert!((local - 1.0).abs() < 1e-9);
+        assert_eq!(p.clip_at(7.0).unwrap().0, 0);
+        // progresso do crossfade no meio do overlap
+        assert!((p.join_transition_progress(1, 1.0).unwrap() - 0.5).abs() < 1e-6);
+        // região pra desenhar o X
+        let regions = p.overlap_regions();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].0, 0);
+        assert!((regions[0].1 - 8.0).abs() < 1e-9);
+        assert!((regions[0].2 - 10.0).abs() < 1e-9);
+        // overlap não engole o clipe menor
+        assert!(p.set_overlap_prev(1, 99.0) <= 9.5 + 1e-9);
+        // zerar desfaz o Fade automático e volta o corte seco
+        assert_eq!(p.set_overlap_prev(1, 0.0), 0.0);
+        assert_eq!(p.clips[1].join_transition, Transition::None);
+        assert!((p.base_duration() - 30.0).abs() < 1e-9);
+
+        // trilha sobreposta: interseção vira região de X
+        let mut a = clip(4, 6.0);
+        a.track = 3;
+        a.start_time = 0.0;
+        let mut b = clip(5, 6.0);
+        b.track = 3;
+        b.start_time = 4.0;
+        p.clips = vec![a, b];
+        let regions = p.overlap_regions();
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0], (3, 4.0, 6.0));
     }
 
     #[test]

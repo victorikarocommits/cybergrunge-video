@@ -6,7 +6,32 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39 — atual
+## Keylight: 0.39.01 — atual
+
+[ TIMELINE ]
+
+- Adicionado overlap com crossfade em X estilo FL Studio
+- Adicionado modo Encaixar ou Overlapar ao arrastar clipes
+- Adicionada barra esquerda recolhível
+
+[ EXPORTAÇÃO ]
+
+- Adicionadas 5 qualidades: Cinema, YouTube, Reels/TikTok,
+  WhatsApp e 144p
+
+[ ÁUDIO ]
+
+- Adicionado gravar e escolher microfone no botão direito, no
+  menu e nas Configurações
+- Adicionada escolha do dispositivo de reprodução
+
+[ TEMAS ]
+
+- Temas antigos renomeados por era: Eyesync, Violetcut e
+  Interlude
+- Temas de volta nas Configurações, na aba Temas
+
+### Keylight: 0.39
 
 [ TIMELINE ]
 

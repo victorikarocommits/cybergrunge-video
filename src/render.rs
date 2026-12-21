@@ -47,20 +47,70 @@ pub struct ExportOpts {
     pub hd: bool,
     pub fps: u32,
     pub crf: u32,
-    /// Qualidade "2007 (super péssima)": vídeo degradado de
-    /// propósito, estética 2005/2007 (240p, 15 fps, bitrate
-    /// baixíssimo, artefato de compressão), mas o ÁUDIO sai em
-    /// qualidade cheia, igual às outras qualidades.
-    pub potato_2007: bool,
+    /// Índice da qualidade: 0 alta, 1 normal, 2 leve,
+    /// 3 = 2007 (super péssima), 4 cinema, 5 YouTube,
+    /// 6 Reels/TikTok, 7 WhatsApp, 8 = 144p (extrema).
+    pub quality: usize,
 }
 
 /// Tamanho do vídeo no modo 2007: cabe numa caixa 426×320
 /// mantendo a proporção do formato (16:9 vira 426×240, 9:16
 /// vira 180×320, quadrado 320×320...), dimensões pares.
 pub fn potato_size(w: u32, h: u32) -> (u32, u32) {
-    let scale = (426.0 / w.max(1) as f64).min(320.0 / h.max(1) as f64).min(1.0);
+    fit_size(w, h, 426, 320)
+}
+
+/// Cabe numa caixa mantendo a proporção, dimensões pares, sem crescer.
+pub fn fit_size(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let scale = (max_w as f64 / w.max(1) as f64)
+        .min(max_h as f64 / h.max(1) as f64)
+        .min(1.0);
     let even = |v: f64| ((v.round() as u32) / 2 * 2).max(2);
     (even(w as f64 * scale), even(h as f64 * scale))
+}
+
+/// Perfil de cada qualidade de exportação (índices 0..=8).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QualityProfile {
+    pub force_hd: bool,
+    pub fit_box: Option<(u32, u32)>,
+    pub fps_cap: Option<u32>,
+    pub crf: u32,
+    pub webm_crf: u32,
+    pub bitrate_kbps: Option<u32>,
+    pub audio_kbps: u32,
+    pub preset: &'static str,
+}
+
+pub fn quality_profile(quality: usize) -> QualityProfile {
+    match quality {
+        // 2007: degradado de propósito, áudio cheio
+        3 => QualityProfile { force_hd: false, fit_box: Some((426, 320)), fps_cap: Some(15), crf: 42, webm_crf: 48, bitrate_kbps: Some(80), audio_kbps: 160, preset: "veryfast" },
+        // Cinema: máxima, HD forçado, CRF baixíssimo, áudio 256k
+        4 => QualityProfile { force_hd: true, fit_box: None, fps_cap: None, crf: 14, webm_crf: 18, bitrate_kbps: Some(40000), audio_kbps: 256, preset: "medium" },
+        // YouTube: HD, bitrate recomendado da plataforma, áudio 192k
+        5 => QualityProfile { force_hd: true, fit_box: None, fps_cap: None, crf: 18, webm_crf: 24, bitrate_kbps: Some(12000), audio_kbps: 192, preset: "medium" },
+        // Reels/TikTok: até 1080x1920, 30 fps, nítida e leve
+        6 => QualityProfile { force_hd: false, fit_box: Some((1080, 1920)), fps_cap: Some(30), crf: 20, webm_crf: 28, bitrate_kbps: Some(6000), audio_kbps: 160, preset: "veryfast" },
+        // WhatsApp: arquivo pequeno pra mandar no zap
+        7 => QualityProfile { force_hd: false, fit_box: Some((854, 854)), fps_cap: Some(30), crf: 28, webm_crf: 36, bitrate_kbps: Some(1000), audio_kbps: 96, preset: "veryfast" },
+        // 144p: pior que 2007, estética extrema, áudio cheio
+        8 => QualityProfile { force_hd: false, fit_box: Some((256, 192)), fps_cap: Some(12), crf: 46, webm_crf: 52, bitrate_kbps: Some(40), audio_kbps: 160, preset: "veryfast" },
+        // alta / normal / leve (crf vem do chamador p/ 0..=2)
+        q => QualityProfile { force_hd: false, fit_box: None, fps_cap: None, crf: [18, 21, 26][q.min(2)], webm_crf: [26, 29, 34][q.min(2)], bitrate_kbps: None, audio_kbps: 160, preset: "veryfast" },
+    }
+}
+
+pub fn quality_force_hd(quality: usize) -> bool {
+    quality_profile(quality).force_hd
+}
+
+/// Tamanho final já com a caixa da qualidade aplicada.
+pub fn quality_size(w: u32, h: u32, quality: usize) -> (u32, u32) {
+    match quality_profile(quality).fit_box {
+        Some((mw, mh)) => fit_size(w, h, mw, mh),
+        None => (w, h),
+    }
 }
 
 pub enum ExportMsg {
@@ -175,13 +225,18 @@ fn add_clip_input(cmd: &mut Command, clip: &Clip) {
 
 fn audio_filter(project: &Project, first_input: usize) -> String {
     let mut filters: Vec<String> = Vec::new();
-    let mut labels = String::new();
-    let mut base_count = 0usize;
-    for (i, clip) in project.clips.iter().enumerate() {
-        if clip.track != 0 {
-            continue;
-        }
-        base_count += 1;
+    // base V1: concat seco, mas onde há overlap (crossfade
+    // estilo FL) os dois áudios se misturam com acrossfade do
+    // tamanho exato da região sobreposta
+    let base: Vec<usize> = project
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.track == 0)
+        .map(|(i, _)| i)
+        .collect();
+    for &i in &base {
+        let clip = &project.clips[i];
         let input = first_input + i;
         if clip.has_audio && clip.kind != MediaKind::Image && clip.kind != MediaKind::Gif {
             filters.push(format!("[{input}:a]{}[a{i}]", audio_chain(clip).join(",")));
@@ -191,14 +246,34 @@ fn audio_filter(project: &Project, first_input: usize) -> String {
                 clip.duration()
             ));
         }
-        labels.push_str(&format!("[a{i}]"));
     }
-    if base_count == 0 {
+    if base.is_empty() {
         filters.push("anullsrc=cl=stereo:r=48000,atrim=0:1[abase]".to_string());
     } else {
-        filters.push(format!("{labels}concat=n={base_count}:v=0:a=1[abase]"));
+        let mut cur = format!("a{}", base[0]);
+        for (pos, &i) in base.iter().enumerate().skip(1) {
+            let ov = project.overlap_of(i);
+            let out = if pos == base.len() - 1 {
+                "abase".to_string()
+            } else {
+                format!("ab{pos}")
+            };
+            if ov > 0.01 {
+                filters.push(format!(
+                    "[{cur}][a{i}]acrossfade=d={ov:.3}:c1=tri:c2=tri[{out}]"
+                ));
+            } else {
+                filters.push(format!("[{cur}][a{i}]concat=n=2:v=0:a=1[{out}]"));
+            }
+            cur = out;
+        }
+        if base.len() == 1 {
+            filters.push(format!("[{cur}]anull[abase]"));
+        }
     }
-    // trilhas extras (V2/V3 com áudio, A2 e A3): mixadas no tempo certo
+    // trilhas extras (V2/V3 com áudio, A2 e A3): mixadas no tempo
+    // certo; clipes da mesma trilha sobrepostos ganham fade
+    // cruzado na região do overlap (um sai, o outro entra)
     let mut mix_labels = String::from("[abase]");
     let mut mix_count = 1usize;
     for (i, clip) in project.clips.iter().enumerate() {
@@ -207,9 +282,18 @@ fn audio_filter(project: &Project, first_input: usize) -> String {
         }
         let input = first_input + i;
         let delay_ms = (clip.start_time * 1000.0).round() as i64;
+        let mut chain = audio_chain(clip);
+        let (fade_in, fade_out) = same_track_overlap_fades(project, i);
+        if fade_in > 0.01 {
+            chain.push(format!("afade=t=in:st=0:d={fade_in:.3}"));
+        }
+        if fade_out > 0.01 {
+            let st = (clip.duration() - fade_out).max(0.0);
+            chain.push(format!("afade=t=out:st={st:.3}:d={fade_out:.3}"));
+        }
         filters.push(format!(
             "[{input}:a]{},adelay={delay_ms}|{delay_ms}[ax{i}]",
-            audio_chain(clip).join(",")
+            chain.join(",")
         ));
         mix_labels.push_str(&format!("[ax{i}]"));
         mix_count += 1;
@@ -224,6 +308,34 @@ fn audio_filter(project: &Project, first_input: usize) -> String {
     filters.join(";")
 }
 
+/// Fades cruzados de um clipe de trilha sobreposta: quanto do
+/// começo dele está sobre o clipe anterior da mesma trilha
+/// (fade in) e quanto do fim está sob o próximo (fade out).
+pub fn same_track_overlap_fades(project: &Project, idx: usize) -> (f64, f64) {
+    let clip = &project.clips[idx];
+    if clip.track == 0 {
+        return (0.0, 0.0);
+    }
+    let start = clip.start_time;
+    let end = start + clip.duration();
+    let mut fade_in = 0.0f64;
+    let mut fade_out = 0.0f64;
+    for (j, other) in project.clips.iter().enumerate() {
+        if j == idx || other.track != clip.track {
+            continue;
+        }
+        let o_start = other.start_time;
+        let o_end = o_start + other.duration();
+        if o_start < start && o_end > start {
+            fade_in = fade_in.max((o_end.min(end) - start).max(0.0));
+        }
+        if o_start > start && o_start < end {
+            fade_out = fade_out.max((end - o_start).max(0.0));
+        }
+    }
+    (fade_in.min(clip.duration()), fade_out.min(clip.duration()))
+}
+
 pub fn export(
     project: &Project,
     opts: &ExportOpts,
@@ -236,18 +348,24 @@ pub fn export(
     if opts.format == ExportFormat::Mp3 {
         return export_mp3(project, opts, tx);
     }
-    // 2007 só degrada MP4/WebM; GIF e MP3 saem como sempre
-    let potato = opts.potato_2007 && matches!(opts.format, ExportFormat::Mp4 | ExportFormat::WebM);
-    let (w, h) = project.format.export_size(opts.hd && opts.format != ExportFormat::Gif);
-    let (w, h) = if potato { potato_size(w, h) } else { (w, h) };
+    // qualidade só mexe em MP4/WebM; GIF e MP3 saem como sempre
+    let profiled = matches!(opts.format, ExportFormat::Mp4 | ExportFormat::WebM);
+    let profile = quality_profile(opts.quality);
+    let (w, h) = project
+        .format
+        .export_size((opts.hd || (profiled && profile.force_hd)) && opts.format != ExportFormat::Gif);
+    let (w, h) = if profiled { quality_size(w, h, opts.quality) } else { (w, h) };
     let fps = if opts.format == ExportFormat::Gif {
         24
-    } else if potato {
-        // vídeo de 2007 travadão: 15 fps no máximo
-        opts.fps.clamp(1, 15)
+    } else if profiled {
+        match profile.fps_cap {
+            Some(cap) => opts.fps.clamp(1, cap),
+            None => opts.fps.max(1),
+        }
     } else {
         opts.fps.max(1)
     };
+    let audio_k = format!("{}k", profile.audio_kbps);
     let total_frames: u64 = (project.total_duration() * fps as f64).round() as u64;
 
     // ---- encoder
@@ -274,64 +392,68 @@ pub fn export(
             cmd.args(["-filter_complex", &audio_filter(project, 1)])
                 .args(["-map", "0:v", "-map", "[aout]"]);
             if opts.format == ExportFormat::Mp4 {
-                if potato {
-                    // 2007: x264 forçado (GPU não degrada igual),
-                    // CRF altíssimo + teto de 80k de vídeo = bloco
-                    // de compressão visível. Áudio AAC 160k intacto.
+                if opts.quality >= 3 {
+                    // perfis novos e 2007: x264 forçado pra o
+                    // CRF/teto de bitrate sair exato (GPU não
+                    // degrada nem limita igual)
                     cmd.args([
-                        "-c:v", "libx264", "-preset", "veryfast",
-                        "-crf", "42",
-                        "-b:v", "80k", "-maxrate", "80k", "-bufsize", "160k",
+                        "-c:v", "libx264", "-preset", profile.preset,
+                        "-crf", &profile.crf.to_string(),
+                    ]);
+                    if let Some(k) = profile.bitrate_kbps {
+                        cmd.args([
+                            "-b:v", &format!("{k}k"),
+                            "-maxrate", &format!("{k}k"),
+                            "-bufsize", &format!("{}k", k * 2),
+                        ]);
+                    }
+                    cmd.args([
                         "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-b:a", "160k",
+                        "-c:a", "aac", "-b:a", &audio_k,
                         "-movflags", "+faststart",
                     ]);
                 } else {
-                // GPU quando tiver (NVENC/AMF/QSV), senão x264 rápido
-                match gpu_encoder() {
-                    Some(enc) => {
-                        cmd.args(["-c:v", enc]);
-                        if enc == "h264_nvenc" {
-                            cmd.args(["-preset", "p4", "-cq", &opts.crf.to_string()]);
-                        } else if enc == "h264_amf" {
-                            cmd.args(["-quality", "balanced", "-qp_i", &opts.crf.to_string(), "-qp_p", &opts.crf.to_string()]);
-                        } else {
-                            cmd.args(["-global_quality", &opts.crf.to_string()]);
+                    // GPU quando tiver (NVENC/AMF/QSV), senão x264
+                    match gpu_encoder() {
+                        Some(enc) => {
+                            cmd.args(["-c:v", enc]);
+                            if enc == "h264_nvenc" {
+                                cmd.args(["-preset", "p4", "-cq", &opts.crf.to_string()]);
+                            } else if enc == "h264_amf" {
+                                cmd.args(["-quality", "balanced", "-qp_i", &opts.crf.to_string(), "-qp_p", &opts.crf.to_string()]);
+                            } else {
+                                cmd.args(["-global_quality", &opts.crf.to_string()]);
+                            }
+                            cmd.args([
+                                "-pix_fmt", "yuv420p",
+                                "-c:a", "aac", "-b:a", &audio_k,
+                                "-movflags", "+faststart",
+                            ]);
                         }
-                        cmd.args([
-                            "-pix_fmt", "yuv420p",
-                            "-c:a", "aac", "-b:a", "160k",
-                            "-movflags", "+faststart",
-                        ]);
-                    }
-                    None => {
-                        cmd.args([
-                            "-c:v", "libx264", "-preset", "veryfast",
-                            "-crf", &opts.crf.to_string(),
-                            "-pix_fmt", "yuv420p",
-                            "-c:a", "aac", "-b:a", "160k",
-                            "-movflags", "+faststart",
-                        ]);
+                        None => {
+                            cmd.args([
+                                "-c:v", "libx264", "-preset", "veryfast",
+                                "-crf", &opts.crf.to_string(),
+                                "-pix_fmt", "yuv420p",
+                                "-c:a", "aac", "-b:a", &audio_k,
+                                "-movflags", "+faststart",
+                            ]);
+                        }
                     }
                 }
-                }
-            } else if potato {
-                // WebM 2007: mesmo teto de 80k no vídeo, Opus
-                // continua em qualidade cheia
-                cmd.args([
-                    "-c:v", "libvpx-vp9", "-b:v", "80k",
-                    "-crf", "48",
-                    "-cpu-used", "4", "-row-mt", "1",
-                    "-pix_fmt", "yuv420p",
-                    "-c:a", "libopus", "-b:a", "128k",
-                ]);
             } else {
+                // WebM: teto de bitrate do perfil (0 = só CRF),
+                // Opus no bitrate de áudio do perfil
+                let bv = profile
+                    .bitrate_kbps
+                    .map(|k| format!("{k}k"))
+                    .unwrap_or_else(|| "0".into());
                 cmd.args([
-                    "-c:v", "libvpx-vp9", "-b:v", "0",
-                    "-crf", &(opts.crf + 8).to_string(),
+                    "-c:v", "libvpx-vp9", "-b:v", &bv,
+                    "-crf", &profile.webm_crf.to_string(),
                     "-cpu-used", "4", "-row-mt", "1",
                     "-pix_fmt", "yuv420p",
-                    "-c:a", "libopus", "-b:a", "128k",
+                    "-c:a", "libopus", "-b:a", &audio_k,
                 ]);
             }
         }
@@ -409,13 +531,21 @@ pub fn export(
             let prev = &project.clips[base_indices[base_pos - 1]];
             join_stream = JoinStream::open(
                 prev.clone(),
-                clip.join_transition_dur.clamp(0.05, 3.0),
+                clip.join_transition_dur.clamp(0.05, 60.0),
                 w,
                 h,
                 fps,
             );
         }
-        let expected = ((clip.duration() * fps as f64).round() as u64).max(1);
+        // overlap: o clipe que sai só rende até o começo da
+        // região sobreposta; dali em diante quem rende é o que
+        // entra, misturando os dois (crossfade)
+        let next_overlap = base_indices
+            .get(base_pos + 1)
+            .map(|&n| project.overlap_of(n))
+            .unwrap_or(0.0);
+        let render_dur = (clip.duration() - next_overlap).max(0.0);
+        let expected = ((render_dur * fps as f64).round() as u64).max(1);
         let mut decoder = match spawn_cycle(clip, w, h, fps, true) {
             Ok(d) => d,
             Err(e) => {
@@ -526,7 +656,14 @@ pub fn export(
         }
         let _ = decoder.kill();
         let _ = decoder.wait();
-        timeline_start += clip.duration();
+        timeline_start = project
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.track == 0)
+            .nth(base_pos + 1)
+            .map(|(n, _)| project.clip_start(n))
+            .unwrap_or(timeline_start + render_dur);
     }
 
     // sobreposição além do fim da base: frames pretos com a camada
@@ -802,7 +939,9 @@ fn export_mp3(project: &Project, opts: &ExportOpts, tx: &Sender<ExportMsg>) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::potato_size;
+    use super::{audio_filter, potato_size, quality_profile, quality_size, same_track_overlap_fades};
+    use crate::model::{Clip, MediaKind, Project};
+    use std::path::PathBuf;
 
     #[test]
     fn tamanho_2007_mantem_proporcao_e_cabe_na_caixa() {
@@ -815,5 +954,68 @@ mod tests {
         assert_eq!(potato_size(320, 240), (320, 240));
         let (w, h) = potato_size(641, 479);
         assert!(w % 2 == 0 && h % 2 == 0 && w <= 426 && h <= 320);
+    }
+
+    #[test]
+    fn perfis_das_qualidades_novas() {
+        // Cinema: HD forçado, CRF baixo, áudio 256k
+        let c = quality_profile(4);
+        assert!(c.force_hd && c.crf == 14 && c.audio_kbps == 256 && c.fit_box.is_none());
+        // YouTube: HD + teto de bitrate da plataforma
+        let y = quality_profile(5);
+        assert!(y.force_hd && y.bitrate_kbps == Some(12000) && y.audio_kbps == 192);
+        // Reels/TikTok: vertical cabe em 1080x1920, 30 fps
+        assert_eq!(quality_size(1080, 1920, 6), (1080, 1920));
+        assert_eq!(quality_profile(6).fps_cap, Some(30));
+        // WhatsApp: pequeno nos dois sentidos
+        assert_eq!(quality_size(1920, 1080, 7), (854, 480));
+        assert_eq!(quality_size(1080, 1920, 7), (480, 854));
+        assert_eq!(quality_profile(7).bitrate_kbps, Some(1000));
+        // 144p: menor que o 2007, áudio continua cheio
+        assert_eq!(quality_size(1920, 1080, 8), (256, 144));
+        assert_eq!(quality_profile(8).audio_kbps, 160);
+        assert_eq!(quality_profile(8).fps_cap, Some(12));
+        // antigas intactas
+        assert_eq!(quality_size(1920, 1080, 3), (426, 240));
+        assert_eq!(quality_size(1920, 1080, 1), (1920, 1080));
+    }
+
+    #[test]
+    fn overlap_audio_com_acrossfade_e_fades() {
+        let mk = |id: u64| {
+            Clip::new(
+                id,
+                PathBuf::from(format!("a{id}.mp4")),
+                MediaKind::Video,
+                10.0,
+                1920,
+                1080,
+                true,
+            )
+        };
+        let mut p = Project::default();
+        p.clips = vec![mk(1), mk(2)];
+        // sem overlap: concat seco, sem acrossfade
+        let f = audio_filter(&p, 1);
+        assert!(f.contains("concat=n=2"), "{f}");
+        assert!(!f.contains("acrossfade"), "{f}");
+        // com overlap de 2s: acrossfade de 2s entre os dois
+        p.set_overlap_prev(1, 2.0);
+        let f = audio_filter(&p, 1);
+        assert!(f.contains("acrossfade=d=2.000:c1=tri:c2=tri"), "{f}");
+
+        // mesma trilha sobreposta: fade out de quem sai, in de quem entra
+        let mut a = mk(3);
+        a.track = 3;
+        a.start_time = 0.0;
+        let mut b = mk(4);
+        b.track = 3;
+        b.start_time = 8.0;
+        p.clips = vec![a, b];
+        assert_eq!(same_track_overlap_fades(&p, 0), (0.0, 2.0));
+        assert_eq!(same_track_overlap_fades(&p, 1), (2.0, 0.0));
+        let f = audio_filter(&p, 1);
+        assert!(f.contains("afade=t=out:st=8.000:d=2.000"), "{f}");
+        assert!(f.contains("afade=t=in:st=0:d=2.000"), "{f}");
     }
 }

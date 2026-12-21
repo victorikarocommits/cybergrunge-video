@@ -614,6 +614,27 @@ fn run_preview_stream(
 
 // ---------------------------------------------------------------- áudio prévia
 
+/// Dispositivo de reprodução escolhido nas Configurações
+/// ("" = padrão do sistema). O ffplay (SDL) não aceita escolher
+/// saída por parâmetro; no Linux/PulseAudio dá pra aplicar via
+/// PULSE_SINK, no Windows a prévia usa a saída padrão do sistema
+/// (a UI avisa isso, sem prometer o que não aplica).
+static AUDIO_OUTPUT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+pub fn set_audio_output(name: &str) {
+    if let Ok(mut g) = AUDIO_OUTPUT.lock() {
+        *g = name.to_string();
+    }
+}
+pub fn audio_output() -> String {
+    AUDIO_OUTPUT.lock().map(|g| g.clone()).unwrap_or_default()
+}
+fn apply_audio_output(cmd: &mut Command) {
+    let out = audio_output();
+    if !out.is_empty() && !cfg!(windows) {
+        cmd.env("PULSE_SINK", out);
+    }
+}
+
 pub struct AudioPreview {
     child: Option<Child>,
 }
@@ -629,11 +650,40 @@ impl AudioPreview {
         }
     }
     pub fn play(&mut self, path: &Path, source_start: f64, source_len: f64, speed: f64, volume: f32, pitch_follow: bool) {
+        self.play_with_fades(path, source_start, source_len, speed, volume, pitch_follow, 0.0, 0.0, 0.0);
+    }
+
+    /// Igual ao play, mas com fade in/out (crossfade do overlap
+    /// estilo FL na prévia): fade_in_dur a partir do começo,
+    /// fade_out começando em fade_out_start (segundos de saída)
+    /// durando fade_out_dur.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_with_fades(
+        &mut self,
+        path: &Path,
+        source_start: f64,
+        source_len: f64,
+        speed: f64,
+        volume: f32,
+        pitch_follow: bool,
+        fade_in_dur: f64,
+        fade_out_start: f64,
+        fade_out_dur: f64,
+    ) {
         self.stop();
         if volume <= 0.01 {
             return;
         }
         let mut filters = speed_chain(speed, pitch_follow);
+        if fade_in_dur > 0.01 {
+            filters.push(format!("afade=t=in:st=0:d={fade_in_dur:.3}"));
+        }
+        if fade_out_dur > 0.01 {
+            filters.push(format!(
+                "afade=t=out:st={:.3}:d={fade_out_dur:.3}",
+                fade_out_start.max(0.0)
+            ));
+        }
         filters.push(format!("volume={volume:.2}"));
         let mut cmd = Command::new(tool_path("ffplay"));
         cmd.args([
@@ -646,6 +696,7 @@ impl AudioPreview {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
+        apply_audio_output(&mut cmd);
         hide_console(&mut cmd);
         self.child = cmd.spawn().ok();
     }
@@ -688,6 +739,7 @@ impl AudioPreview {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
+        apply_audio_output(&mut cmd);
         hide_console(&mut cmd);
         self.child = cmd.spawn().ok();
     }
@@ -1075,6 +1127,89 @@ pub fn spawn_track(
     });
 }
 
+/// Lista dispositivos de entrada (microfones): dshow no
+/// Windows (ffmpeg -list_devices), pactl/arecord no Linux.
+/// Vazio = não deu pra listar (UI mostra só o padrão).
+pub fn list_audio_inputs() -> Vec<String> {
+    list_audio_devices(true)
+}
+/// Lista dispositivos de reprodução (saídas), mesmo caminho.
+pub fn list_audio_outputs() -> Vec<String> {
+    list_audio_devices(false)
+}
+fn list_audio_devices(input: bool) -> Vec<String> {
+    if cfg!(windows) {
+        // dshow lista entrada e saída; parse da seção certa
+        let out = Command::new(tool_path("ffmpeg"))
+            .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+            .output();
+        let Ok(out) = out else { return Vec::new() };
+        let text = String::from_utf8_lossy(&out.stderr);
+        return parse_dshow_devices(&text, input);
+    }
+    // Linux: PulseAudio/PipeWire via pactl
+    let kind = if input { "sources" } else { "sinks" };
+    if let Ok(out) = Command::new("pactl").args(["list", "short", kind]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let names: Vec<String> = text
+                .lines()
+                .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+                .filter(|n| !n.ends_with(".monitor"))
+                .collect();
+            if !names.is_empty() {
+                return names;
+            }
+        }
+    }
+    // ALSA: arecord/aplay -L (nome na primeira coluna, sem indentação)
+    let tool = if input { "arecord" } else { "aplay" };
+    if let Ok(out) = Command::new(tool).arg("-L").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return text
+                .lines()
+                .filter(|l| !l.starts_with(char::is_whitespace) && !l.trim().is_empty())
+                .map(|l| l.trim().to_string())
+                .filter(|n| n != "null")
+                .collect();
+        }
+    }
+    Vec::new()
+}
+/// Parse da saída do `ffmpeg -list_devices true -f dshow`:
+/// nomes entre aspas dentro da seção de áudio (entrada) ou de
+/// vídeo não conta; "Alternative name" é ignorado. Saída de
+/// áudio não vem no dshow — devolve vazio (UI avisa).
+pub fn parse_dshow_devices(text: &str, input: bool) -> Vec<String> {
+    if !input {
+        return Vec::new();
+    }
+    let mut devices = Vec::new();
+    let mut in_audio = false;
+    for line in text.lines() {
+        if line.contains("DirectShow audio devices") {
+            in_audio = true;
+            continue;
+        }
+        if line.contains("DirectShow video devices") {
+            in_audio = false;
+            continue;
+        }
+        if in_audio && !line.contains("Alternative name") {
+            if let Some(start) = line.find('"') {
+                if let Some(end) = line[start + 1..].find('"') {
+                    let name = &line[start + 1..start + 1 + end];
+                    if !name.is_empty() && !devices.iter().any(|d: &String| d == name) {
+                        devices.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    devices
+}
+
 /// Gravador de microfone via FFmpeg (dshow no Windows,
 /// pulse/alsa no Linux). Parar manda "q" pro stdin do FFmpeg,
 /// que fecha o arquivo limpo.
@@ -1084,12 +1219,27 @@ pub struct MicRecorder {
     pub started: Instant,
 }
 impl MicRecorder {
-    pub fn start(path: PathBuf) -> Result<Self, String> {
+    /// `device`: nome do microfone escolhido ("" ou None =
+    /// padrão do sistema).
+    pub fn start(path: PathBuf, device: Option<&str>) -> Result<Self, String> {
         if !tool_available("ffmpeg") {
             return Err("sem FFmpeg não dá pra gravar do microfone".into());
         }
+        let device = device.map(str::trim).filter(|d| !d.is_empty());
         let inputs: Vec<Vec<String>> = if cfg!(windows) {
-            vec![vec!["-f".into(), "dshow".into(), "-i".into(), "audio=default".into()]]
+            let name = device.unwrap_or("default");
+            vec![vec![
+                "-f".into(),
+                "dshow".into(),
+                "-i".into(),
+                format!("audio={name}"),
+            ]]
+        } else if let Some(name) = device {
+            // dispositivo nomeado: tenta pulse e depois alsa com ele
+            vec![
+                vec!["-f".into(), "pulse".into(), "-i".into(), name.to_string()],
+                vec!["-f".into(), "alsa".into(), "-i".into(), name.to_string()],
+            ]
         } else {
             vec![
                 vec!["-f".into(), "pulse".into(), "-i".into(), "default".into()],
@@ -1597,6 +1747,27 @@ pub fn beats_from_pcm(samples: &[f32], sr: f64) -> (Vec<f64>, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_dshow_lista_microfones() {
+        let text = r#"
+[dshow @ 0000] DirectShow video devices (some may be both video and audio devices)
+[dshow @ 0000]  "Integrated Camera"
+[dshow @ 0000]     Alternative name "@device_pnp_\\?\usb#vid"
+[dshow @ 0000] DirectShow audio devices
+[dshow @ 0000]  "Microfone (USB Audio)"
+[dshow @ 0000]     Alternative name "@device_cm_{33D9A762}"
+[dshow @ 0000]  "Microfone Realtek"
+[dshow @ 0000]     Alternative name "@device_cm_{33D9A762}"
+"#;
+        assert_eq!(
+            parse_dshow_devices(text, true),
+            vec!["Microfone (USB Audio)", "Microfone Realtek"]
+        );
+        // saída não vem no dshow: vazio, sem inventar
+        assert!(parse_dshow_devices(text, false).is_empty());
+        assert!(parse_dshow_devices("", true).is_empty());
+    }
 
     #[test]
     fn beats_detect_clicks() {

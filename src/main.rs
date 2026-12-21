@@ -42,33 +42,30 @@ const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
         "TIMELINE",
         &[
-            "Adicionadas ferramentas estilo FL Studio em cima da timeline",
-            "Adicionada ferramenta Chop, que fatia o clipe nas batidas",
-            "Adicionado arrastar efeito da lista direto pro clipe",
+            "Adicionado overlap com crossfade em X estilo FL Studio",
+            "Adicionado modo Encaixar ou Overlapar ao arrastar clipes",
+            "Adicionada barra esquerda recolhível",
         ],
     ),
     (
-        "GRAVAÇÃO",
-        &["Adicionado microfone gravando direto na timeline"],
-    ),
-    (
-        "EFEITOS",
+        "EXPORTAÇÃO",
         &[
-            "Chroma Key funcional com conta-gotas na prévia",
-            "Adicionado tracking de objeto que cola texto e overlay",
-            "Adicionada velocidade desenhada com curva de automação",
-            "Adicionado comparar antes e depois segurando B",
+            "Adicionadas 5 qualidades: Cinema, YouTube, Reels/TikTok, WhatsApp e 144p",
         ],
     ),
     (
-        "GERAL",
+        "ÁUDIO",
         &[
-            "Adicionada opção de abrir no autosave recuperado automaticamente",
+            "Adicionado gravar e escolher microfone no botão direito, no menu e nas Configurações",
+            "Adicionada escolha do dispositivo de reprodução",
         ],
     ),
     (
         "TEMAS",
-        &["Adicionados 5 temas Keylight"],
+        &[
+            "Temas antigos renomeados por era: Eyesync, Violetcut e Interlude",
+            "Temas de volta nas Configurações, na aba Temas",
+        ],
     ),
 ];
 
@@ -87,6 +84,15 @@ struct Prefs {
     /// Ausente em prefs antigas = expandido, como sempre foi.
     #[serde(default)]
     right_collapsed: bool,
+    /// Painel esquerdo (mídia/presets/gerar/etc.) recolhido.
+    /// Ausente em prefs antigas = expandido, como sempre foi.
+    #[serde(default)]
+    left_collapsed: bool,
+    /// Modo de arrastar clipe: false = Encaixar (encosta no
+    /// vizinho, sem sobrepor), true = Overlapar (sobrepõe com
+    /// crossfade em X). Ausente em prefs antigas = Encaixar.
+    #[serde(default)]
+    overlap_mode: bool,
     /// Som ao terminar de exportar. Ausente em prefs antigas =
     /// ligado, que é o padrão pedido.
     #[serde(default = "default_export_sound")]
@@ -107,7 +113,8 @@ struct Prefs {
     #[serde(default = "default_animations")]
     anim_tabs: bool,
     /// Qualidade de exportação: 0 alta, 1 normal, 2 leve,
-    /// 3 = 2007 (super péssima). Ausente em prefs antigas = normal.
+    /// 3 = 2007, 4 cinema, 5 YouTube, 6 Reels/TikTok,
+    /// 7 WhatsApp, 8 = 144p. Ausente em prefs antigas = normal.
     #[serde(default = "default_export_quality")]
     export_quality: usize,
     /// Abrir direto no autosave recuperado ao iniciar, sem a
@@ -115,16 +122,46 @@ struct Prefs {
     /// desligado (pergunta, como sempre foi).
     #[serde(default)]
     autosave_auto_open: bool,
+    /// Microfone escolhido pra gravar ("" = padrão do sistema).
+    #[serde(default)]
+    mic_device: String,
+    /// Saída de áudio escolhida ("" = padrão do sistema).
+    #[serde(default)]
+    audio_output: String,
 }
 /// Espelho do `right_collapsed` do App, no mesmo padrão do tema e
 /// do destaque: é daqui que o `save_prefs` lê, então qualquer
 /// caminho que já salva prefs preserva o estado do painel.
 static RIGHT_COLLAPSED: AtomicBool = AtomicBool::new(false);
+/// Espelho do `left_collapsed`, mesmo padrão do direito.
+static LEFT_COLLAPSED: AtomicBool = AtomicBool::new(false);
+/// Espelho do modo Overlapar das prefs.
+static OVERLAP_MODE: AtomicBool = AtomicBool::new(false);
+/// Overlap permitido pelo modo: Encaixar nunca aumenta o
+/// overlap que já existia; Overlapar aceita o pedido inteiro.
+fn overlap_allowed(overlap_mode: bool, orig: f64, wanted: f64) -> f64 {
+    if overlap_mode { wanted } else { wanted.min(orig) }
+}
 /// Espelho do `export_sound` das prefs, mesmo padrão acima.
 static EXPORT_SOUND: AtomicBool = AtomicBool::new(true);
 fn default_export_sound() -> bool { true }
 /// Espelho do `autosave_auto_open` das prefs, mesmo padrão acima.
 static AUTOSAVE_AUTO_OPEN: AtomicBool = AtomicBool::new(false);
+/// Espelhos do microfone/saída escolhidos nas prefs.
+static MIC_DEVICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+fn mic_device() -> String {
+    MIC_DEVICE.lock().map(|g| g.clone()).unwrap_or_default()
+}
+fn set_mic_device(name: &str) {
+    if let Ok(mut g) = MIC_DEVICE.lock() {
+        *g = name.to_string();
+    }
+    save_prefs(ui_zoom());
+}
+fn set_audio_output_pref(name: &str) {
+    media::set_audio_output(name);
+    save_prefs(ui_zoom());
+}
 /// O que fazer ao abrir com um autosave recuperado na mão.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutosaveOpen {
@@ -145,18 +182,38 @@ fn autosave_open_decision(auto_open: bool, has_offer: bool) -> AutosaveOpen {
     }
 }
 /// Espelho da qualidade de exportação das prefs, mesmo padrão.
-/// 3 = 2007 (super péssima): vídeo degradado, áudio cheio.
 static EXPORT_QUALITY: AtomicUsize = AtomicUsize::new(1);
 fn default_export_quality() -> usize { 1 }
-const EXPORT_QUALITY_NAMES: [&str; 4] =
-    ["Alta", "Normal", "Leve", "2007 (super péssima)"];
+const EXPORT_QUALITY_MAX: usize = 8;
+const EXPORT_QUALITY_NAMES: [&str; 9] = [
+    "Alta",
+    "Normal",
+    "Leve",
+    "2007 (super péssima)",
+    "Cinema (máxima)",
+    "YouTube",
+    "Reels/TikTok",
+    "WhatsApp (arquivo pequeno)",
+    "144p (extrema)",
+];
+const EXPORT_QUALITY_DESCS: [&str; 9] = [
+    "CRF 18, áudio em qualidade cheia",
+    "equilíbrio tamanho/qualidade, áudio cheio",
+    "arquivo leve, áudio em qualidade cheia",
+    "vídeo 240p travadão estilo 2007, áudio em qualidade cheia",
+    "HD forçado, qualidade máxima, áudio 256k (arquivo grande)",
+    "HD com bitrate recomendado do YouTube, áudio 192k",
+    "até 1080x1920, 30 fps, nítida e leve pra rede social",
+    "arquivo pequeno pra mandar no zap (áudio 96k)",
+    "144p, 12 fps, pior que 2007 — áudio em qualidade cheia",
+];
 fn export_crf(quality: usize) -> u32 {
-    [18, 21, 26, 42][quality.min(3)]
+    [18, 21, 26, 42, 14, 18, 20, 28, 46][quality.min(EXPORT_QUALITY_MAX)]
 }
 /// Troca a qualidade e persiste na hora (janela de exportação
 /// e Configurações passam por aqui).
 fn set_export_quality(quality: usize) {
-    EXPORT_QUALITY.store(quality.min(3), Ordering::Relaxed);
+    EXPORT_QUALITY.store(quality.min(EXPORT_QUALITY_MAX), Ordering::Relaxed);
     save_prefs(ui_zoom());
 }
 static ANIMATIONS: AtomicBool = AtomicBool::new(true);
@@ -198,6 +255,8 @@ impl Default for Prefs {
             accent_rgb: default_accent_rgb(),
             zoom: default_ui_zoom(),
             right_collapsed: false,
+            left_collapsed: false,
+            overlap_mode: false,
             export_sound: true,
             animations: true,
             anim_window: true,
@@ -206,6 +265,8 @@ impl Default for Prefs {
             anim_tabs: true,
             export_quality: 1,
             autosave_auto_open: false,
+            mic_device: String::new(),
+            audio_output: String::new(),
         }
     }
 }
@@ -232,17 +293,23 @@ fn load_prefs() -> f32 {
         .and_then(|d| std::fs::read_to_string(d.join(".cgv-prefs.json")).ok())
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    THEME.store(prefs.theme.min(11), Ordering::Relaxed);
+    THEME.store(prefs.theme.min((THEME_NAMES.len() - 1) as u8), Ordering::Relaxed);
     ACCENT_RGB.store(prefs.accent_rgb & 0xFF_FFFF, Ordering::Relaxed);
     RIGHT_COLLAPSED.store(prefs.right_collapsed, Ordering::Relaxed);
+    LEFT_COLLAPSED.store(prefs.left_collapsed, Ordering::Relaxed);
+    OVERLAP_MODE.store(prefs.overlap_mode, Ordering::Relaxed);
     EXPORT_SOUND.store(prefs.export_sound, Ordering::Relaxed);
     ANIMATIONS.store(prefs.animations, Ordering::Relaxed);
     ANIM_WINDOW.store(prefs.anim_window, Ordering::Relaxed);
     ANIM_CLICK.store(prefs.anim_click, Ordering::Relaxed);
     ANIM_SIDEBAR.store(prefs.anim_sidebar, Ordering::Relaxed);
     ANIM_TABS.store(prefs.anim_tabs, Ordering::Relaxed);
-    EXPORT_QUALITY.store(prefs.export_quality.min(3), Ordering::Relaxed);
+    EXPORT_QUALITY.store(prefs.export_quality.min(EXPORT_QUALITY_MAX), Ordering::Relaxed);
     AUTOSAVE_AUTO_OPEN.store(prefs.autosave_auto_open, Ordering::Relaxed);
+    if let Ok(mut g) = MIC_DEVICE.lock() {
+        *g = prefs.mic_device.clone();
+    }
+    media::set_audio_output(&prefs.audio_output);
     let zoom = clamp_ui_zoom(prefs.zoom);
     UI_ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
     // Atualização grande (linha nova, ex. Violetcut -> Interlude)
@@ -258,14 +325,18 @@ fn save_prefs(zoom: f32) {
         accent_rgb: ACCENT_RGB.load(Ordering::Relaxed),
         zoom: zoom.clamp(0.6, 1.8),
         right_collapsed: RIGHT_COLLAPSED.load(Ordering::Relaxed),
+        left_collapsed: LEFT_COLLAPSED.load(Ordering::Relaxed),
+        overlap_mode: OVERLAP_MODE.load(Ordering::Relaxed),
         export_sound: EXPORT_SOUND.load(Ordering::Relaxed),
         animations: ANIMATIONS.load(Ordering::Relaxed),
         anim_window: ANIM_WINDOW.load(Ordering::Relaxed),
         anim_click: ANIM_CLICK.load(Ordering::Relaxed),
         anim_sidebar: ANIM_SIDEBAR.load(Ordering::Relaxed),
         anim_tabs: ANIM_TABS.load(Ordering::Relaxed),
-        export_quality: EXPORT_QUALITY.load(Ordering::Relaxed).min(3),
+        export_quality: EXPORT_QUALITY.load(Ordering::Relaxed).min(EXPORT_QUALITY_MAX),
         autosave_auto_open: AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed),
+        mic_device: mic_device(),
+        audio_output: media::audio_output(),
     };
     if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
         let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
@@ -304,18 +375,21 @@ fn on_accent_for(c: egui::Color32) -> egui::Color32 {
 // mudam pra preferência
 // salva continuar valendo.
 const THEME_NAMES: [&str; 17] = [
-    "Roxo escuro",
-    "Claro",
-    "Preto puro",
-    "Verde terminal",
-    "Azul noite",
-    "Roxo profundo",
-    "Roxo claro",
-    "Afterimage",
-    "Dissolve",
-    "Ghostframe",
-    "Interlude",
-    "Static Bloom",
+    // renomeados na 0.39.01 referenciando a era de cada um
+    // (Eyesync 0.36, Violetcut 0.37, Interlude 0.38); índices
+    // iguais aos de sempre, então tema salvo nas prefs não muda
+    "Violetcut Roxo",
+    "Eyesync Claro",
+    "Eyesync Preto",
+    "Eyesync Terminal",
+    "Eyesync Noite",
+    "Violetcut Profundo",
+    "Violetcut Claro",
+    "Interlude Afterimage",
+    "Interlude Dissolve",
+    "Interlude Ghostframe",
+    "Interlude Vinho",
+    "Interlude Static Bloom",
     "Keylight",
     "Studio Blue",
     "Backstage",
@@ -340,9 +414,26 @@ const THEME_ACCENTS: [u32; 17] = [
 static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 fn theme() -> u8 { THEME.load(Ordering::Relaxed) }
 fn theme_index_for_name(name: &str) -> Option<u8> {
+    let name = name.trim();
+    // exato primeiro (Keylight), depois prefixo da era
+    // ("Interlude" acha "Interlude Afterimage" se um dia voltar)
     THEME_NAMES
         .iter()
-        .position(|n| n.eq_ignore_ascii_case(name.trim()))
+        .position(|n| n.eq_ignore_ascii_case(name))
+        .or_else(|| {
+            // entre os da era, o nome mais curto é o tema
+            // principal dela (Interlude Vinho, não Afterimage)
+            THEME_NAMES
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| {
+                    n.len() > name.len()
+                        && n[..name.len()].eq_ignore_ascii_case(name)
+                        && n[name.len()..].starts_with(' ')
+                })
+                .min_by_key(|(_, n)| n.len())
+                .map(|(i, _)| i)
+        })
         .map(|i| i as u8)
 }
 /// Tema a forçar ao abrir numa linha nova de atualização: a linha
@@ -611,10 +702,13 @@ fn window_icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> egui::Res
 #[derive(Clone, Copy, PartialEq)]
 enum DragKind {
     Playhead,
-    Move(usize),
-    // índice, x de origem, in/out originais
-    TrimL(usize, f32, f64),
-    TrimR(usize, f32, f64),
+    // índice, x de origem, overlap original (arrastar sobre o
+    // anterior cria crossfade estilo FL)
+    Move(usize, f32, f64),
+    // índice, x de origem, in/out originais, overlap original
+    // (TrimR: overlap do próximo clipe da V1)
+    TrimL(usize, f32, f64, f64, f64),
+    TrimR(usize, f32, f64, f64, f64),
     // Ctrl+arrastar: retângulo de seleção a partir deste ponto
     RubberBand(egui::Pos2),
     // arrastar borda inferior da faixa: (faixa, y origem, altura origem)
@@ -764,7 +858,7 @@ struct App {
     export_open: bool,
     export_hd: bool,
     export_fps60: bool,
-    export_quality: usize, // 0 alta 1 normal 2 leve 3 = 2007 super péssima
+    export_quality: usize, // 0..=8, ver EXPORT_QUALITY_NAMES
     exporting: bool,
     export_progress: (u64, u64),
     export_rx: Option<Receiver<ExportMsg>>,
@@ -810,6 +904,9 @@ struct App {
     /// mostrar): sem clipe selecionado ele só ocupa lugar, e
     /// recolhido a prévia ganha a largura. Persistido nas prefs.
     right_collapsed: bool,
+    /// Painel esquerdo recolhido numa faixa fina, igual ao
+    /// direito. Persistido nas prefs; Ctrl+B alterna.
+    left_collapsed: bool,
     /// Seleção válida no frame anterior, pra recolher/expandir o
     /// painel direito automaticamente só na transição.
     prev_has_selection: Option<bool>,
@@ -907,6 +1004,9 @@ struct App {
     right_panel_w: f32,
     /// Deslize do painel direito: (largura de partida, quando).
     right_slide: Option<(f32, Instant)>,
+    /// Deslize do painel esquerdo, igual ao direito.
+    left_slide: Option<(f32, Instant)>,
+    left_current_w: f32,
     /// Largura atual desenhada do painel direito (partida do deslize).
     right_current_w: f32,
     /// Troca de painel esquerdo/aba direita: modo anterior e quando
@@ -917,9 +1017,15 @@ struct App {
     right_switch_at: Option<Instant>,
     /// Ímã (snap) da timeline ligado/desligado (toolbar FL).
     snap_on: bool,
+    /// false = Encaixar, true = Overlapar (crossfade ao arrastar).
+    overlap_mode: bool,
     /// Gravador de microfone ativo + playhead de onde gravou.
     mic_rec: Option<media::MicRecorder>,
     mic_at: f64,
+    /// Cache da lista de microfones/saídas (None = ainda não
+    /// listou; listar chama FFmpeg/pactl, então só sob demanda).
+    mic_devices: Option<Vec<String>>,
+    output_devices: Option<Vec<String>>,
     /// Modo marcar objeto pro tracking: próximo clique na prévia
     /// define o ponto do objeto no clipe selecionado.
     track_pick: bool,
@@ -933,7 +1039,7 @@ struct App {
 }
 
 /// Foto das configurações ao abrir a janela (Cancelar reverte).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SettingsBackup {
     theme: u8,
     accent_rgb: u32,
@@ -950,6 +1056,8 @@ struct SettingsBackup {
     anim_sidebar: bool,
     anim_tabs: bool,
     autosave_auto_open: bool,
+    mic_device: String,
+    audio_output: String,
 }
 
 impl App {
@@ -990,7 +1098,7 @@ impl App {
             export_open: false,
             export_hd: true,
             export_fps60: false,
-            export_quality: EXPORT_QUALITY.load(Ordering::Relaxed).min(3),
+            export_quality: EXPORT_QUALITY.load(Ordering::Relaxed).min(EXPORT_QUALITY_MAX),
             exporting: false,
             export_progress: (0, 0),
             export_rx: None,
@@ -1047,6 +1155,7 @@ impl App {
             right_tab: 0,
             // load_prefs roda antes do App::new e deixa o valor aqui
             right_collapsed: RIGHT_COLLAPSED.load(Ordering::Relaxed),
+            left_collapsed: LEFT_COLLAPSED.load(Ordering::Relaxed),
             prev_has_selection: None,
             settings_open: false,
             show_start: true,
@@ -1110,6 +1219,12 @@ impl App {
             left_panel_w: 252.0,
             right_panel_w: 320.0,
             right_slide: None,
+            left_slide: None,
+            left_current_w: if LEFT_COLLAPSED.load(Ordering::Relaxed) {
+                36.0
+            } else {
+                252.0
+            },
             right_current_w: if RIGHT_COLLAPSED.load(Ordering::Relaxed) {
                 36.0
             } else {
@@ -1120,7 +1235,10 @@ impl App {
             right_prev_tab: 0,
             right_switch_at: None,
             snap_on: true,
+            overlap_mode: OVERLAP_MODE.load(Ordering::Relaxed),
             mic_rec: None,
+            mic_devices: None,
+            output_devices: None,
             mic_at: 0.0,
             track_pick: false,
             track_cancel: Arc::new(AtomicBool::new(false)),
@@ -1817,17 +1935,15 @@ impl App {
                             // V1: insere na sequência no tempo
                             // clicado (antes do primeiro clipe da
                             // base que começa depois dele)
-                            let mut start = 0.0;
                             let mut pos = self.project.clips.len();
                             for (i, c) in self.project.clips.iter().enumerate() {
                                 if c.track != 0 {
                                     continue;
                                 }
-                                if start + c.duration() > t + 0.001 {
+                                if self.project.clip_start(i) + c.duration() > t + 0.001 {
                                     pos = i;
                                     break;
                                 }
-                                start += c.duration();
                             }
                             self.project.clips.insert(pos, clip);
                             pos
@@ -2113,7 +2229,18 @@ impl App {
             return;
         }
         let active = self.project.extra_audio_at(self.playhead);
-        let active_ids: Vec<u64> = active.iter().map(|&i| self.project.clips[i].id).collect();
+        let mut active_ids: Vec<u64> =
+            active.iter().map(|&i| self.project.clips[i].id).collect();
+        // clipe da base saindo no overlap (fade out) fica vivo
+        // até a região sobreposta acabar
+        if let Some((idx, _, local)) = self.project.clip_at(self.playhead) {
+            let ov = self.project.overlap_of(idx);
+            if ov > 0.01 && local < ov {
+                if let Some(prev) = self.project.prev_base_clip(idx) {
+                    active_ids.push(self.project.clips[prev].id);
+                }
+            }
+        }
         let stale: Vec<u64> = self
             .extra_audio
             .keys()
@@ -2133,6 +2260,10 @@ impl App {
             let local = (self.playhead - clip.start_time).max(0.0);
             let source_start = clip.source_time_at(local);
             let mut player = AudioPreview::new();
+            // overlap na mesma trilha: fade cruzado na prévia
+            let (fi, fo) = crate::render::same_track_overlap_fades(&self.project, i);
+            let fade_in_left = (fi - local).max(0.0);
+            let fade_out_start = (clip.duration() - fo - local).max(0.0);
             if clip.is_looping() {
                 player.play_looping(
                     &clip.path,
@@ -2145,13 +2276,16 @@ impl App {
                     clip.pitch_follow,
                 );
             } else {
-                player.play(
+                player.play_with_fades(
                     &clip.path,
                     source_start,
                     (clip.out_sec - source_start).max(0.0),
                     clip.speed,
                     clip.volume,
                     clip.pitch_follow,
+                    fade_in_left,
+                    fade_out_start,
+                    if fo > 0.01 { fo } else { 0.0 },
                 );
             }
             self.extra_audio.insert(clip.id, player);
@@ -2164,6 +2298,32 @@ impl App {
             return;
         }
         if let Some((idx, _start, local)) = self.project.clip_at(self.playhead) {
+            // overlap estilo FL: quem entra sobe de volume e quem
+            // sai continua tocando descendo (crossfade de verdade)
+            let ov = self.project.overlap_of(idx);
+            let in_overlap = ov > 0.01 && local < ov;
+            if in_overlap {
+                if let Some(prev_idx) = self.project.prev_base_clip(idx) {
+                    let prev = self.project.clips[prev_idx].clone();
+                    if prev.has_audio && !prev.reverse && !prev.muted {
+                        let prev_local = prev.duration() - ov + local;
+                        let prev_source = prev.source_time_at(prev_local);
+                        let mut player = AudioPreview::new();
+                        player.play_with_fades(
+                            &prev.path,
+                            prev_source,
+                            (prev.out_sec - prev_source).max(0.0),
+                            prev.speed,
+                            prev.volume,
+                            prev.pitch_follow,
+                            0.0,
+                            0.0,
+                            ov - local,
+                        );
+                        self.extra_audio.insert(prev.id, player);
+                    }
+                }
+            }
             let clip = &self.project.clips[idx];
             if clip.has_audio && !clip.reverse && !clip.muted {
                 let source_start = clip.source_time_at(local);
@@ -2179,13 +2339,16 @@ impl App {
                         clip.pitch_follow,
                     );
                 } else {
-                    self.audio.play(
+                    self.audio.play_with_fades(
                         &clip.path,
                         source_start,
                         clip.out_sec - source_start,
                         clip.speed,
                         clip.volume,
                         clip.pitch_follow,
+                        if in_overlap { ov - local } else { 0.0 },
+                        0.0,
+                        0.0,
                     );
                 }
                 self.audio_clip = Some(idx);
@@ -3165,6 +3328,20 @@ impl App {
                             ui.close();
                         }
                     });
+                    ui.menu_button("Áudio", |ui| {
+                        ui.set_min_width(240.0);
+                        self.audio_device_items(ui);
+                        ui.separator();
+                        if ui.button("Áudio: EQ, compressor, ruído").clicked() {
+                            self.open_right_tab(ctx, 2);
+                            ui.close();
+                        }
+                        if ui.button("Configurações de áudio...").clicked() {
+                            self.settings_cat = 3;
+                            self.settings_open = true;
+                            ui.close();
+                        }
+                    });
                     ui.menu_button("Efeitos", |ui| {
                         ui.set_min_width(240.0);
                         if ui.button("Aleatório").clicked() {
@@ -3480,14 +3657,14 @@ impl App {
                     ];
                     for (i, (icon, tip)) in items.iter().enumerate() {
                         let active = match i {
-                            0 => self.left_mode == 0,
-                            1 => self.left_mode == 1,
-                            2 => self.left_mode == 3,
-                            3 => self.left_mode == 4,
-                            4 => self.left_mode == 2,
+                            0 => !self.left_collapsed && self.left_mode == 0,
+                            1 => !self.left_collapsed && self.left_mode == 1,
+                            2 => !self.left_collapsed && self.left_mode == 3,
+                            3 => !self.left_collapsed && self.left_mode == 4,
+                            4 => !self.left_collapsed && self.left_mode == 2,
                             // recolhido, nenhuma aba está "acesa":
                             // clicar em TEXTO/EFEITOS reabre o painel
-                            5 => self.left_mode == 5,
+                            5 => !self.left_collapsed && self.left_mode == 5,
                             6 => !self.right_collapsed && self.right_tab == 1,
                             _ => self.settings_open,
                         };
@@ -3502,12 +3679,13 @@ impl App {
                         .min_size(egui::vec2(62.0, 40.0));
                         if ui.add(btn).on_hover_text(*tip).clicked() {
                             match i {
-                                0 => self.left_mode = 0,
-                                1 => self.left_mode = 1,
-                                2 => self.left_mode = 3,
-                                3 => self.left_mode = 4,
-                                4 => self.left_mode = 2,
-                                5 => self.left_mode = 5,
+                                // clicar no rail reabre o painel
+                                0 => { self.left_mode = 0; self.set_left_collapsed(false); }
+                                1 => { self.left_mode = 1; self.set_left_collapsed(false); }
+                                2 => { self.left_mode = 3; self.set_left_collapsed(false); }
+                                3 => { self.left_mode = 4; self.set_left_collapsed(false); }
+                                4 => { self.left_mode = 2; self.set_left_collapsed(false); }
+                                5 => { self.left_mode = 5; self.set_left_collapsed(false); }
                                 6 => self.open_right_tab(ctx, 1),
                                 _ => self.settings_open = true,
                             }
@@ -3516,6 +3694,51 @@ impl App {
                     }
                 });
             });
+    }
+
+    /// Recolhe/expande o painel esquerdo e persiste, igual ao
+    /// direito: deslize suave se animações ligadas.
+    fn set_left_collapsed(&mut self, collapsed: bool) {
+        if self.left_collapsed != collapsed {
+            self.left_collapsed = collapsed;
+            LEFT_COLLAPSED.store(collapsed, Ordering::Relaxed);
+            save_prefs(ui_zoom());
+            self.left_slide = if anim_sidebar_on() {
+                Some((self.left_current_w, Instant::now()))
+            } else {
+                None
+            };
+        }
+    }
+
+    fn set_overlap_mode(&mut self, overlap: bool) {
+        self.overlap_mode = overlap;
+        OVERLAP_MODE.store(overlap, Ordering::Relaxed);
+        save_prefs(ui_zoom());
+        self.status = if overlap {
+            "modo Overlapar: arrastar pra cima do vizinho cria crossfade em X".into()
+        } else {
+            "modo Encaixar: arrastar encosta no vizinho, sem sobrepor".into()
+        };
+    }
+
+    /// Seletor Encaixar/Overlapar (toolbar da timeline e Ferramentas).
+    fn overlap_mode_selector(&mut self, ui: &mut egui::Ui) {
+        for (value, label, hover) in [
+            (false, "Encaixar", "arrastar encosta/gruda no vizinho, sem sobrepor"),
+            (true, "Overlapar", "arrastar pra cima do vizinho sobrepõe com crossfade em X"),
+        ] {
+            let active = self.overlap_mode == value;
+            let btn = egui::Button::new(
+                egui::RichText::new(label)
+                    .strong()
+                    .color(if active { on_accent() } else { muted() }),
+            )
+            .fill(if active { accent() } else { panel2() });
+            if ui.add(btn).on_hover_text(hover).clicked() && !active {
+                self.set_overlap_mode(value);
+            }
+        }
     }
 
     fn left_panel(&mut self, ctx: &egui::Context) {
@@ -3546,19 +3769,41 @@ impl App {
             }
             None => 1.0,
         };
-        let settled = progress >= 1.0;
-        let width = if anim_sidebar_on() {
+        // recolher/expandir desliza entre a faixa fina (36) e a
+        // largura expandida, igual ao painel direito
+        let target = if self.left_collapsed { 36.0 } else { self.left_panel_w };
+        let (slide_w, slide_settled) = match self.left_slide {
+            Some((from, at)) if anim_sidebar_on() => {
+                let k = at.elapsed().as_secs_f32() / 0.22;
+                if k >= 1.0 {
+                    self.left_slide = None;
+                    (target, true)
+                } else {
+                    ctx.request_repaint();
+                    (slide_width(from, target, k), false)
+                }
+            }
+            _ => {
+                self.left_slide = None;
+                (target, true)
+            }
+        };
+        let settled = progress >= 1.0 && slide_settled;
+        let width = if self.left_collapsed || !slide_settled {
+            slide_w
+        } else if anim_sidebar_on() {
             slide_width((self.left_panel_w - 36.0).max(120.0), self.left_panel_w, progress)
         } else {
             self.left_panel_w
         };
+        self.left_current_w = width;
         let opacity = if anim_tabs_on() {
             0.3 + 0.7 * ease_out(progress)
         } else {
             1.0
         };
         let panel = egui::SidePanel::left("left").frame(panel_frame(panel()));
-        let panel = if settled {
+        let panel = if settled && !self.left_collapsed {
             panel
                 .resizable(true)
                 .default_width(self.left_panel_w)
@@ -3567,6 +3812,38 @@ impl App {
             panel.resizable(false).exact_width(width)
         };
         let resp = panel.show(ctx, |ui| {
+              if width < 120.0 {
+                  // faixa fina: só o botão de mostrar
+                  let btn = egui::Button::new(
+                      egui::RichText::new("▶").strong().color(text()),
+                  )
+                  .fill(panel2())
+                  .corner_radius(egui::CornerRadius::ZERO)
+                  .min_size(egui::vec2(28.0, 36.0));
+                  if ui
+                      .add(btn)
+                      .on_hover_text("Mostrar painel esquerdo (mídia, presets, gerar...) — Ctrl+B")
+                      .clicked()
+                  {
+                      self.set_left_collapsed(false);
+                  }
+                  return;
+              }
+              ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                  let btn = egui::Button::new(
+                      egui::RichText::new("◀").strong().color(muted()),
+                  )
+                  .fill(panel2())
+                  .corner_radius(egui::CornerRadius::ZERO)
+                  .min_size(egui::vec2(28.0, 26.0));
+                  if ui
+                      .add(btn)
+                      .on_hover_text("Recolher painel esquerdo — a prévia ganha largura (Ctrl+B)")
+                      .clicked()
+                  {
+                      self.set_left_collapsed(true);
+                  }
+              });
               ui.set_opacity(opacity);
               egui::ScrollArea::vertical().id_salt("left-scroll").show(ui, |ui| {
                 if self.left_mode == 5 {
@@ -4004,6 +4281,10 @@ impl App {
                     ui.add(egui::Slider::new(&mut self.freeze_secs, 0.5..=10.0).suffix("s"));
                     ui.separator();
                     ui.checkbox(&mut self.snap_on, "Ímã (snap) na timeline");
+                    ui.horizontal(|ui| {
+                        ui.label("Arrastar clipe:");
+                        self.overlap_mode_selector(ui);
+                    });
                     let mic_label = if self.mic_rec.is_some() { "● Parar gravação" } else { "Gravar do microfone" };
                     if ui.button(mic_label).clicked() {
                         self.toggle_mic();
@@ -4284,7 +4565,7 @@ impl App {
                 }
               });
             });
-        if settled {
+        if settled && !self.left_collapsed {
             self.left_panel_w = resp.response.rect.width().clamp(180.0, 520.0);
         }
     }
@@ -4899,6 +5180,36 @@ impl App {
                                 ui.horizontal(|ui| {
                                     ui.label("Duração da entrada");
                                     ui.add(egui::Slider::new(&mut clip.transition_dur, 0.1..=3.0).suffix("s"));
+                                });
+                            }
+                            // overlap estilo FL: sobrepor o anterior
+                            // vira crossfade em X (arrastar na timeline
+                            // também cria)
+                            if clip.track == 0 && has_prev_base {
+                                ui.horizontal(|ui| {
+                                    ui.label("Overlap c/ anterior");
+                                    let max_ov = (clip.duration() * 0.95).max(0.1);
+                                    let r = ui.add(
+                                        egui::Slider::new(
+                                            &mut clip.overlap_prev,
+                                            0.0..=max_ov,
+                                        )
+                                        .suffix("s"),
+                                    );
+                                    if r.changed() {
+                                        if clip.overlap_prev < 0.03 {
+                                            clip.overlap_prev = 0.0;
+                                            if clip.join_transition == Transition::Fade {
+                                                clip.join_transition = Transition::None;
+                                            }
+                                        } else {
+                                            if clip.join_transition == Transition::None {
+                                                clip.join_transition = Transition::Fade;
+                                            }
+                                            clip.join_transition_dur = clip.overlap_prev;
+                                        }
+                                        restart = true;
+                                    }
                                 });
                             }
                             // transição na junção com o clipe anterior (0.38)
@@ -5739,6 +6050,109 @@ impl App {
         self.status = "rastreando o objeto...".into();
     }
 
+    /// Itens de gravar/escolher microfone e saída, reutilizados
+    /// no menu Áudio do topo, no botão direito da timeline e na
+    /// aba Áudio das Configurações.
+    fn audio_device_items(&mut self, ui: &mut egui::Ui) {
+        let mic_label = if self.mic_rec.is_some() {
+            "● Parar gravação"
+        } else {
+            "Gravar (microfone)"
+        };
+        if ui.button(mic_label).clicked() {
+            self.toggle_mic();
+            ui.close();
+        }
+        if self.mic_devices.is_none() {
+            self.mic_devices = Some(media::list_audio_inputs());
+        }
+        let current_mic = mic_device();
+        ui.menu_button("Escolher microfone", |ui| {
+            ui.set_min_width(220.0);
+            let label = if current_mic.is_empty() {
+                "● Microfone padrão do sistema".to_string()
+            } else {
+                "○ Microfone padrão do sistema".to_string()
+            };
+            if ui.button(label).clicked() {
+                set_mic_device("");
+                self.status = "microfone: padrão do sistema".into();
+                ui.close();
+            }
+            let devices = self.mic_devices.clone().unwrap_or_default();
+            if devices.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "não consegui listar os microfones — fica o padrão do sistema",
+                    )
+                    .small()
+                    .color(muted()),
+                );
+            }
+            for name in &devices {
+                let label = if *name == current_mic {
+                    format!("● {name}")
+                } else {
+                    format!("○ {name}")
+                };
+                if ui.button(label).clicked() {
+                    set_mic_device(name);
+                    self.status = format!("microfone: {name}");
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Atualizar lista").clicked() {
+                self.mic_devices = None;
+                ui.close();
+            }
+        });
+        if self.output_devices.is_none() {
+            self.output_devices = Some(media::list_audio_outputs());
+        }
+        let current_out = media::audio_output();
+        ui.menu_button("Saída de áudio", |ui| {
+            ui.set_min_width(220.0);
+            let label = if current_out.is_empty() {
+                "● Saída padrão do sistema".to_string()
+            } else {
+                "○ Saída padrão do sistema".to_string()
+            };
+            if ui.button(label).clicked() {
+                set_audio_output_pref("");
+                self.status = "saída de áudio: padrão do sistema".into();
+                ui.close();
+            }
+            let devices = self.output_devices.clone().unwrap_or_default();
+            if devices.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "não consegui listar as saídas — fica a padrão do sistema",
+                    )
+                    .small()
+                    .color(muted()),
+                );
+            }
+            for name in &devices {
+                let label = if *name == current_out {
+                    format!("● {name}")
+                } else {
+                    format!("○ {name}")
+                };
+                if ui.button(label).clicked() {
+                    set_audio_output_pref(name);
+                    self.status = format!("saída de áudio: {name}");
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Atualizar lista").clicked() {
+                self.output_devices = None;
+                ui.close();
+            }
+        });
+    }
+
     /// Microfone: começa/para a gravação direto na timeline.
     fn toggle_mic(&mut self) {
         if let Some(rec) = self.mic_rec.take() {
@@ -5760,7 +6174,7 @@ impl App {
             .map(|d| d.as_millis())
             .unwrap_or(0);
         let path = dir.join(format!("gravacao-mic-{stamp}.wav"));
-        match media::MicRecorder::start(path) {
+        match media::MicRecorder::start(path, Some(&mic_device())) {
             Ok(rec) => {
                 self.mic_at = self.playhead;
                 self.mic_rec = Some(rec);
@@ -5903,6 +6317,8 @@ impl App {
                             "loop desligado".into()
                         };
                     }
+                    ui.separator();
+                    self.overlap_mode_selector(ui);
                     ui.separator();
                     ui.label("zoom");
                     ui.add(egui::Slider::new(&mut self.zoom, 8.0..=240.0).show_value(false));
@@ -6059,11 +6475,12 @@ impl App {
             // clipes nas trilhas: V1 sequencial, resto no start_time
             let mut clip_rects: Vec<egui::Rect> = Vec::new();
             let mut mute_rects: Vec<Option<egui::Rect>> = Vec::new();
-            let mut start = 0.0f64;
             for (i, clip) in self.project.clips.iter().enumerate() {
                 let (lane_rel, lane_h) = lane_of_track(clip.track);
                 let lane_y = origin.y + lane_rel;
-                let clip_start = if clip.track == 0 { start } else { clip.start_time };
+                // V1 sequencial com overlap: quem entra recua pra
+                // dentro do anterior (crossfade estilo FL)
+                let clip_start = self.project.clip_start(i);
                 let x0 = x_of(clip_start);
                 let x1 = x_of(clip_start + clip.duration()).max(x0 + 26.0);
                 let crect = egui::Rect::from_min_max(
@@ -6233,8 +6650,72 @@ impl App {
                         );
                     }
                 }
-                if clip.track == 0 {
-                    start += clip.duration();
+            }
+            // OVERLAP estilo FL Studio: região sobreposta mostra
+            // as curvas de crossfade em X (quem sai descendo em
+            // rosa, quem entra subindo em verde-água), igual ao
+            // print — na V1, nas trilhas sobrepostas e também na
+            // A1 quando é overlap da base
+            for (track, ov_start, ov_end) in self.project.overlap_regions() {
+                let lanes_to_draw: &[u8] = if track == 0 { &[0, 3] } else { &[track] };
+                for &lane_track in lanes_to_draw {
+                    // A1 é a faixa 3 das lanes (áudio da base)
+                    let (lane_rel, lane_h) = if lane_track == 3 && track == 0 {
+                        (lanes[3].1, lanes[3].2)
+                    } else {
+                        lane_of_track(lane_track)
+                    };
+                    let x0 = x_of(ov_start);
+                    let x1 = x_of(ov_end);
+                    if x1 - x0 < 4.0 {
+                        continue;
+                    }
+                    let top = origin.y + lane_rel + 3.0;
+                    let bottom = origin.y + lane_rel + lane_h - 3.0;
+                    let region = egui::Rect::from_min_max(
+                        egui::pos2(x0, origin.y + lane_rel),
+                        egui::pos2(x1, origin.y + lane_rel + lane_h),
+                    );
+                    painter.rect_filled(
+                        region,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+                    );
+                    // curvas suaves (gain 1->0 e 0->1, soma 1)
+                    let steps = 24;
+                    let mut out_pts = Vec::new();
+                    let mut in_pts = Vec::new();
+                    for n in 0..=steps {
+                        let k = n as f64 / steps as f64;
+                        let (g_out, g_in) = crate::model::crossfade_gains(k);
+                        // suaviza a ponta igual à curva do FL
+                        let smooth = |g: f64| g * g * (3.0 - 2.0 * g);
+                        let x = x0 + (x1 - x0) * k as f32;
+                        out_pts.push(egui::pos2(
+                            x,
+                            top + (bottom - top) * (1.0 - smooth(g_out)) as f32,
+                        ));
+                        in_pts.push(egui::pos2(
+                            x,
+                            top + (bottom - top) * (1.0 - smooth(g_in)) as f32,
+                        ));
+                    }
+                    painter.add(egui::Shape::line(
+                        out_pts,
+                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0xFF, 0x6E, 0xB4)),
+                    ));
+                    painter.add(egui::Shape::line(
+                        in_pts,
+                        egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0x50, 0xDC, 0xC8)),
+                    ));
+                    painter.line_segment(
+                        [egui::pos2(x0, region.min.y), egui::pos2(x0, region.max.y)],
+                        egui::Stroke::new(1.5_f32, egui::Color32::from_white_alpha(160)),
+                    );
+                    painter.line_segment(
+                        [egui::pos2(x1, region.min.y), egui::pos2(x1, region.max.y)],
+                        egui::Stroke::new(1.5_f32, egui::Color32::from_white_alpha(160)),
+                    );
                 }
             }
             // marcadores de transição nas junções da V1: bloco com
@@ -6242,7 +6723,6 @@ impl App {
             let mut join_marker_rects: Vec<(usize, egui::Rect)> = Vec::new();
             {
                 let (v1_y, v1_h) = (origin.y + lanes[2].1, lanes[2].2);
-                let mut start = 0.0f64;
                 let mut seen_base = false;
                 for (i, clip) in self.project.clips.iter().enumerate() {
                     if clip.track != 0 {
@@ -6256,7 +6736,7 @@ impl App {
                         None
                     };
                     if let Some(marker_kind) = marker_kind {
-                        let jx = x_of(start);
+                        let jx = x_of(self.project.clip_start(i));
                         let label = marker_kind.label();
                         let w = (label.chars().count() as f32 * 6.8 + 16.0).clamp(52.0, 150.0);
                         let mrect = egui::Rect::from_center_size(
@@ -6288,13 +6768,15 @@ impl App {
                         );
                     }
                     seen_base = true;
-                    start += clip.duration();
                 }
             }
             // forma de onda na trilha A1
             {
-                let mut start = 0.0f64;
-                for clip in self.project.clips.iter().filter(|c| c.track == 0) {
+                for (ci, clip) in self.project.clips.iter().enumerate() {
+                    if clip.track != 0 {
+                        continue;
+                    }
+                    let start = self.project.clip_start(ci);
                     if clip.has_audio {
                         let x0 = x_of(start);
                         let x1 = x_of(start + clip.duration());
@@ -6312,7 +6794,6 @@ impl App {
                             x += 3.0;
                         }
                     }
-                    start += clip.duration();
                 }
             }
             if self.project.clips.is_empty() {
@@ -6555,16 +7036,31 @@ impl App {
                         if crect.contains(pos) {
                             self.selected = Some(i);
                             kind = if pos.x - crect.min.x < 14.0 {
-                                DragKind::TrimL(i, pos.x, self.project.clips[i].in_sec)
+                                DragKind::TrimL(
+                                    i,
+                                    pos.x,
+                                    self.project.clips[i].in_sec,
+                                    self.project.overlap_of(i),
+                                    self.project.clip_start(i),
+                                )
                             } else if crect.max.x - pos.x < 14.0 {
-                                DragKind::TrimR(i, pos.x, self.project.clips[i].out_sec)
+                                let next_ov = self
+                                    .project
+                                    .clips
+                                    .iter()
+                                    .enumerate()
+                                    .skip(i + 1)
+                                    .find(|(_, c)| c.track == 0)
+                                    .map(|(n, _)| self.project.overlap_of(n))
+                                    .unwrap_or(0.0);
+                                DragKind::TrimR(i, pos.x, self.project.clips[i].out_sec, next_ov, self.project.clip_start(i) + self.project.clips[i].duration())
                             } else {
-                                DragKind::Move(i)
+                                DragKind::Move(i, pos.x, self.project.overlap_of(i))
                             };
                             break;
                         }
                     }
-                    if matches!(kind, DragKind::Move(_) | DragKind::TrimL(..) | DragKind::TrimR(..)) {
+                    if matches!(kind, DragKind::Move(..) | DragKind::TrimL(..) | DragKind::TrimR(..)) {
                         self.snapshot();
                     }
                     self.drag = Some(kind);
@@ -6620,70 +7116,111 @@ impl App {
                             self.paint_at(t_of(pos.x), track);
                         }
                         DragKind::Chop => {}
-                        DragKind::TrimL(i, origin_x, orig_in) => {
+                        DragKind::TrimL(i, origin_x, orig_in, orig_ov, orig_start) => {
                             // posição absoluta desde o início do arrasto
-                            // (consistente) + ímã: gruda no playhead e
-                            // nas bordas dos outros clipes
+                            // + ímã. Na V1, arrastar a borda esquerda
+                            // pra dentro do clipe anterior cria/aumenta
+                            // o overlap (crossfade em X estilo FL);
+                            // arrastar de volta diminui até o corte seco
                             let d = (pos.x - origin_x) / zoom;
                             let speed = self.project.clips[i].speed;
-                            let clip_start = self.project.clip_start(i);
-                            let mut new_in = orig_in + d as f64 * speed;
-                            let edge_t = clip_start + (new_in - orig_in) / speed;
+                            let mut d_sec = d as f64;
+                            let edge_t = orig_start + d_sec;
                             let mut snapped = None;
-                            let mut targets = vec![self.playhead, 0.0];
-                            for (j, c) in self.project.clips.iter().enumerate() {
-                                if j != i {
-                                    let st = self.project.clip_start(j);
-                                    targets.push(st);
-                                    targets.push(st + c.duration());
+                            if self.snap_on {
+                                let mut targets = vec![self.playhead, 0.0];
+                                for (j, c) in self.project.clips.iter().enumerate() {
+                                    if j != i {
+                                        let st = self.project.clip_start(j);
+                                        targets.push(st);
+                                        targets.push(st + c.duration());
+                                    }
                                 }
-                            }
-                            for t in targets {
-                                if (edge_t - t).abs() * zoom as f64 <= 9.0 {
-                                    new_in = orig_in + (t - clip_start) * speed;
-                                    snapped = Some(x_of(t));
-                                    break;
+                                for t in targets {
+                                    if (edge_t - t).abs() * zoom as f64 <= 9.0 {
+                                        d_sec = t - orig_start;
+                                        snapped = Some(x_of(t));
+                                        break;
+                                    }
                                 }
                             }
                             self.snap_guide = snapped;
-                            let clip = &mut self.project.clips[i];
-                            let max_in = (clip.out_sec - 0.2)
-                                .min(clip.source_duration - 0.2)
-                                .max(0.0);
-                            let clamped = new_in.clamp(0.0, max_in);
-                            if (clamped - clip.in_sec).abs() > 0.0001 {
-                                clip.loop_phase = 0.0;
+                            let is_base = self.project.clips[i].track == 0;
+                            {
+                                let clip = &mut self.project.clips[i];
+                                let max_in = (clip.out_sec - 0.2)
+                                    .min(clip.source_duration - 0.2)
+                                    .max(0.0);
+                                let clamped = (orig_in + d_sec * speed).clamp(0.0, max_in);
+                                if (clamped - clip.in_sec).abs() > 0.0001 {
+                                    clip.loop_phase = 0.0;
+                                }
+                                clip.in_sec = clamped;
                             }
-                            clip.in_sec = clamped;
+                            if is_base {
+                                let eff = self.project.set_overlap_prev(i, overlap_allowed(self.overlap_mode, orig_ov, orig_ov - d_sec));
+                                if eff > 0.001 {
+                                    self.status = format!(
+                                        "overlap de {eff:.2}s — crossfade em X com o anterior"
+                                    );
+                                }
+                            }
                         }
-                        DragKind::TrimR(i, origin_x, orig_out) => {
+                        DragKind::TrimR(i, origin_x, orig_out, orig_next_ov, orig_end) => {
+                            // Na V1, esticar a borda direita pra dentro
+                            // do próximo clipe cria/aumenta o overlap
+                            // dele (crossfade em X estilo FL)
                             let d = (pos.x - origin_x) / zoom;
                             let speed = self.project.clips[i].speed;
-                            let clip_start = self.project.clip_start(i);
-                            let orig_dur = (orig_out - self.project.clips[i].in_sec) / speed;
-                            let mut new_out = orig_out + d as f64 * speed;
-                            let edge_t = clip_start + orig_dur + d as f64;
+                            let mut d_sec = d as f64;
+                            let edge_t = orig_end + d_sec;
                             let mut snapped = None;
-                            let mut targets = vec![self.playhead];
-                            for (j, c) in self.project.clips.iter().enumerate() {
-                                if j != i {
-                                    let st = self.project.clip_start(j);
-                                    targets.push(st);
-                                    targets.push(st + c.duration());
+                            if self.snap_on {
+                                let mut targets = vec![self.playhead];
+                                for (j, c) in self.project.clips.iter().enumerate() {
+                                    if j != i {
+                                        let st = self.project.clip_start(j);
+                                        targets.push(st);
+                                        targets.push(st + c.duration());
+                                    }
                                 }
-                            }
-                            for t in targets {
-                                if (edge_t - t).abs() * zoom as f64 <= 9.0 {
-                                    new_out = orig_out + (t - (clip_start + orig_dur)) * speed;
-                                    snapped = Some(x_of(t));
-                                    break;
+                                for t in targets {
+                                    if (edge_t - t).abs() * zoom as f64 <= 9.0 {
+                                        d_sec = t - orig_end;
+                                        snapped = Some(x_of(t));
+                                        break;
+                                    }
                                 }
                             }
                             self.snap_guide = snapped;
-                            let clip = &mut self.project.clips[i];
-                            // esticar além da fonte: o trecho repete (loop)
-                            let max_out = clip.max_out_sec();
-                            clip.out_sec = new_out.clamp(clip.in_sec + 0.2, max_out);
+                            let is_base = self.project.clips[i].track == 0;
+                            {
+                                let clip = &mut self.project.clips[i];
+                                // esticar além da fonte: o trecho repete (loop)
+                                let max_out = clip.max_out_sec();
+                                clip.out_sec =
+                                    (orig_out + d_sec * speed).clamp(clip.in_sec + 0.2, max_out);
+                            }
+                            if is_base {
+                                if let Some(next) = self
+                                    .project
+                                    .clips
+                                    .iter()
+                                    .enumerate()
+                                    .skip(i + 1)
+                                    .find(|(_, c)| c.track == 0)
+                                    .map(|(n, _)| n)
+                                {
+                                    let eff = self
+                                        .project
+                                        .set_overlap_prev(next, overlap_allowed(self.overlap_mode, orig_next_ov, orig_next_ov + d_sec));
+                                    if eff > 0.001 {
+                                        self.status = format!(
+                                            "overlap de {eff:.2}s — crossfade em X com o próximo"
+                                        );
+                                    }
+                                }
+                            }
                         }
                         DragKind::RubberBand(from) => {
                             let sel_rect = egui::Rect::from_two_pos(from, pos);
@@ -6700,7 +7237,7 @@ impl App {
                             self.track_heights[n] =
                                 (orig_h + (pos.y - origin_y)).clamp(16.0, 160.0);
                         }
-                        DragKind::Move(i) => {
+                        DragKind::Move(i, origin_x, orig_ov) => {
                             // arrastar pra cima/baixo troca de trilha
                             let target_track = track_at_y(pos.y - origin.y);
                             if self.project.clips[i].track != target_track {
@@ -6708,18 +7245,43 @@ impl App {
                                 let clip = &mut self.project.clips[i];
                                 if target_track > 0 && clip.track == 0 {
                                     clip.start_time = start;
+                                    clip.overlap_prev = 0.0;
                                 }
                                 clip.track = target_track;
                                 self.status =
                                     format!("clipe na trilha {}", track_name(target_track));
                             }
                             if self.project.clips[i].track > 0 {
-                                // sobreposto: arrastar na horizontal move o início
+                                // sobreposto: arrastar na horizontal move o início.
+                                // Encaixar: encosta nos vizinhos da mesma
+                                // trilha sem sobrepor; Overlapar: livre
                                 let d = response.drag_delta().x / zoom;
-                                let clip = &mut self.project.clips[i];
-                                clip.start_time = (clip.start_time + d as f64).max(0.0);
+                                let track = self.project.clips[i].track;
+                                let dur = self.project.clips[i].duration();
+                                let mut start =
+                                    (self.project.clips[i].start_time + d as f64).max(0.0);
+                                if !self.overlap_mode {
+                                    for (j, c) in self.project.clips.iter().enumerate() {
+                                        if j == i || c.track != track {
+                                            continue;
+                                        }
+                                        let (cs, ce) = (c.start_time, c.start_time + c.duration());
+                                        if start < ce && start + dur > cs {
+                                            // encosta no lado mais perto
+                                            let left = (cs - dur).max(0.0);
+                                            start = if (start - left).abs() <= (start - ce).abs() {
+                                                left
+                                            } else {
+                                                ce
+                                            };
+                                        }
+                                    }
+                                }
+                                self.project.clips[i].start_time = start;
                             } else {
-                                // base: troca com o vizinho da V1
+                                // base: arrastar sobre o anterior cria
+                                // overlap/crossfade em X (FL); passar do
+                                // centro do vizinho troca de lugar
                                 let centers: Vec<f32> =
                                     clip_rects.iter().map(|r| r.center().x).collect();
                                 if i + 1 < centers.len()
@@ -6727,15 +7289,32 @@ impl App {
                                     && pos.x > centers[i + 1]
                                 {
                                     self.project.clips.swap(i, i + 1);
+                                    self.project.set_overlap_prev(i, 0.0);
+                                    self.project.set_overlap_prev(i + 1, 0.0);
                                     self.selected = Some(i + 1);
-                                    self.drag = Some(DragKind::Move(i + 1));
+                                    self.drag =
+                                        Some(DragKind::Move(i + 1, pos.x, 0.0));
                                 } else if i > 0
                                     && self.project.clips[i - 1].track == 0
                                     && pos.x < centers[i - 1]
                                 {
                                     self.project.clips.swap(i, i - 1);
+                                    self.project.set_overlap_prev(i, 0.0);
+                                    self.project.set_overlap_prev(i - 1, 0.0);
                                     self.selected = Some(i - 1);
-                                    self.drag = Some(DragKind::Move(i - 1));
+                                    self.drag =
+                                        Some(DragKind::Move(i - 1, pos.x, 0.0));
+                                } else {
+                                    let d_sec = (pos.x - origin_x) as f64 / zoom as f64;
+                                    let eff = self.project.set_overlap_prev(
+                                        i,
+                                        overlap_allowed(self.overlap_mode, orig_ov, orig_ov - d_sec),
+                                    );
+                                    if eff > 0.001 {
+                                        self.status = format!(
+                                            "overlap de {eff:.2}s — crossfade em X com o anterior"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -7041,6 +7620,7 @@ impl App {
                         timeline_action = Some("add_media");
                         ui.close();
                     }
+                    self.audio_device_items(ui);
                     if ui.button("Congelar frame").clicked() {
                         context_action = Some("freeze");
                         ui.close();
@@ -7080,6 +7660,7 @@ impl App {
                         timeline_action = Some("add_media");
                         ui.close();
                     }
+                    self.audio_device_items(ui);
                     if ui.button("Colar (Ctrl+V)").clicked() {
                         timeline_action = Some("paste");
                         ui.close();
@@ -7286,11 +7867,13 @@ impl App {
             .collapsible(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                let (w, h) = self.project.format.export_size(self.export_hd);
-                let (w, h) = if self.export_quality == 3
-                    && matches!(self.export_format, ExportFormat::Mp4 | ExportFormat::WebM)
-                {
-                    render::potato_size(w, h)
+                let profiled =
+                    matches!(self.export_format, ExportFormat::Mp4 | ExportFormat::WebM);
+                let (w, h) = self.project.format.export_size(
+                    self.export_hd || (profiled && render::quality_force_hd(self.export_quality)),
+                );
+                let (w, h) = if profiled {
+                    render::quality_size(w, h, self.export_quality)
                 } else {
                     (w, h)
                 };
@@ -7320,26 +7903,20 @@ impl App {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Qualidade");
-                    for (i, name) in
-                        ["alta", "normal", "arquivo leve", "2007 (super péssima)"]
-                            .iter()
-                            .enumerate()
-                    {
+                    for (i, name) in EXPORT_QUALITY_NAMES.iter().enumerate() {
                         if ui.selectable_label(self.export_quality == i, *name).clicked() {
                             self.export_quality = i;
                             set_export_quality(i);
                         }
                     }
                 });
-                if self.export_quality == 3 {
-                    ui.label(
-                        egui::RichText::new(
-                            "vídeo 240p travadão estilo 2007, áudio em qualidade cheia",
-                        )
-                        .small()
-                        .color(muted()),
-                    );
-                }
+                ui.label(
+                    egui::RichText::new(
+                        EXPORT_QUALITY_DESCS[self.export_quality.min(EXPORT_QUALITY_MAX)],
+                    )
+                    .small()
+                    .color(muted()),
+                );
                 ui.add_space(6.0);
                 if self.exporting {
                     let (done, total) = self.export_progress;
@@ -7405,7 +7982,7 @@ impl App {
                                         hd: self.export_hd,
                                         fps: if self.export_fps60 { 60 } else { 30 },
                                         crf,
-                                        potato_2007: self.export_quality == 3,
+                                        quality: self.export_quality,
                                     },
                                 ));
                             }
@@ -7434,7 +8011,7 @@ impl App {
                                 hd: self.export_hd,
                                 fps: if self.export_fps60 { 60 } else { 30 },
                                 crf,
-                                potato_2007: self.export_quality == 3,
+                                quality: self.export_quality,
                             };
                             let (tx, rx) = std::sync::mpsc::channel();
                             self.export_cancel = Arc::new(AtomicBool::new(false));
@@ -7702,11 +8279,15 @@ impl App {
                 anim_sidebar: ANIM_SIDEBAR.load(Ordering::Relaxed),
                 anim_tabs: ANIM_TABS.load(Ordering::Relaxed),
                 autosave_auto_open: AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed),
+                mic_device: mic_device(),
+                audio_output: media::audio_output(),
             });
         }
-        const CATS: [&str; 6] = [
+        const CATS: [&str; 8] = [
             "Geral",
             "Interface",
+            "Temas",
+            "Áudio",
             "Animações",
             "Prévia e Exportação",
             "Atalhos",
@@ -7801,7 +8382,7 @@ impl App {
                                         if ui.button("Ver novidades desta versão").clicked() {
                                             self.show_release_notes = true;
                                         }
-                                        ui.label(egui::RichText::new("Tema fica em Misc > Temas, na barra de cima.").small().color(muted()));
+                                        ui.label(egui::RichText::new("Tema fica na categoria Temas aqui das Configurações (e também em Misc > Temas).").small().color(muted()));
                                         section(ui, "AUTOSAVE");
                                         let mut auto_open =
                                             AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed);
@@ -7862,6 +8443,68 @@ impl App {
                                         ui.label(egui::RichText::new("animações ficam na categoria Animações.").small().color(muted()));
                                     }
                                     2 => {
+                                        // Temas de volta pras Configurações
+                                        // (Misc > Temas continua, mesmo lugar)
+                                        section(ui, "TEMA");
+                                        for (i, name) in THEME_NAMES.iter().enumerate() {
+                                            let selected = theme() as usize == i;
+                                            let btn = egui::Button::new(
+                                                egui::RichText::new(if selected {
+                                                    format!("● {name}")
+                                                } else {
+                                                    format!("○ {name}")
+                                                })
+                                                .color(if selected {
+                                                    on_accent()
+                                                } else {
+                                                    text()
+                                                }),
+                                            )
+                                            .fill(if selected {
+                                                accent()
+                                            } else {
+                                                panel2()
+                                            })
+                                            .min_size(egui::vec2(280.0, 30.0));
+                                            if ui.add(btn).clicked() {
+                                                THEME.store(i as u8, Ordering::Relaxed);
+                                                ACCENT_RGB.store(
+                                                    THEME_ACCENTS[i],
+                                                    Ordering::Relaxed,
+                                                );
+                                                style(ctx);
+                                                save_prefs(ui_zoom());
+                                            }
+                                            ui.add_space(3.0);
+                                        }
+                                        ui.label(egui::RichText::new("nomes referenciam a era de cada tema: Eyesync, Violetcut, Interlude e Keylight. Cancelar reverte.").small().color(muted()));
+                                    }
+                                    3 => {
+                                        section(ui, "GRAVAÇÃO E REPRODUÇÃO");
+                                        self.audio_device_items(ui);
+                                        ui.add_space(8.0);
+                                        let mic = mic_device();
+                                        ui.label(format!(
+                                            "Microfone atual: {}",
+                                            if mic.is_empty() {
+                                                "padrão do sistema".to_string()
+                                            } else {
+                                                mic
+                                            }
+                                        ));
+                                        let out = media::audio_output();
+                                        ui.label(format!(
+                                            "Saída atual: {}",
+                                            if out.is_empty() {
+                                                "padrão do sistema".to_string()
+                                            } else {
+                                                out
+                                            }
+                                        ));
+                                        ui.label(egui::RichText::new("a escolha fica salva nas preferências. A gravação usa o microfone escolhido; a reprodução da prévia usa a saída escolhida onde dá (Linux/PulseAudio) — no Windows o ffplay toca na saída padrão do sistema.").small().color(muted()));
+                                        ui.checkbox(&mut self.audio_on, "áudio da prévia ligado");
+                                    }
+                                    4 => {
                                         // mestre + toggles por tipo: desligar
                                         // um tipo desliga só ele
                                         let mut master = animations_on();
@@ -7895,7 +8538,7 @@ impl App {
                                             ui.label(egui::RichText::new("com o mestre desligado, nenhum tipo anima.").small().color(muted()));
                                         }
                                     }
-                                    3 => {
+                                    5 => {
                                         ui.checkbox(&mut self.audio_on, "áudio da prévia ligado");
                                         ui.checkbox(&mut self.loop_playback, "loop na timeline");
                                         ui.checkbox(&mut self.export_hd, "exportar em HD (1080p)");
@@ -7927,7 +8570,7 @@ impl App {
                                             }
                                         });
                                     }
-                                    4 => {
+                                    6 => {
                                         for line in [
                                             "Espaço — play / pause",
                                             "J / K / L — ré / pausa / play (J e L repetidos aceleram 2x, 4x)",
@@ -7940,6 +8583,7 @@ impl App {
                                             "Setas — navegar 1s (Shift = 5s)",
                                             "Ctrl+V — colar imagem ou caminho",
                                             "Ctrl+scroll — zoom da interface",
+                                            "Ctrl+B — recolher/expandir barra esquerda",
                                         ] {
                                             ui.label(line);
                                             ui.add_space(3.0);
@@ -7987,12 +8631,16 @@ impl App {
                     ANIM_SIDEBAR.store(b.anim_sidebar, Ordering::Relaxed);
                     ANIM_TABS.store(b.anim_tabs, Ordering::Relaxed);
                     AUTOSAVE_AUTO_OPEN.store(b.autosave_auto_open, Ordering::Relaxed);
+                    if let Ok(mut g) = MIC_DEVICE.lock() {
+                        *g = b.mic_device.clone();
+                    }
+                    media::set_audio_output(&b.audio_output);
                     self.audio_on = b.audio_on;
                     self.loop_playback = b.loop_playback;
                     self.export_hd = b.export_hd;
                     self.export_fps60 = b.export_fps60;
                     self.export_quality = b.export_quality;
-                    EXPORT_QUALITY.store(b.export_quality.min(3), Ordering::Relaxed);
+                    EXPORT_QUALITY.store(b.export_quality.min(EXPORT_QUALITY_MAX), Ordering::Relaxed);
                     set_ui_zoom(ctx, b.zoom);
                     style(ctx);
                     save_prefs(b.zoom);
@@ -8188,6 +8836,11 @@ impl App {
         }
         if ctrl_shift_d {
             self.duplicate_selected(true);
+        }
+        // Ctrl+B recolhe/expande a barra esquerda
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::B)) {
+            let collapsed = !self.left_collapsed;
+            self.set_left_collapsed(collapsed);
         }
         let ctrl_t = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::T));
         if ctrl_t {
@@ -8897,7 +9550,8 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--render") {
-        // --render projeto.json saida.mp4 [720] [2007]
+        // --render projeto.json saida.mp4 [720] [qualidade:
+        // alta|normal|leve|2007|cinema|youtube|reels|whatsapp|144p]
         let project: Project =
             serde_json::from_str(&std::fs::read_to_string(&args[pos + 1]).unwrap()).unwrap();
         let out_path = PathBuf::from(&args[pos + 2]);
@@ -8913,7 +9567,22 @@ fn main() -> eframe::Result<()> {
             hd: args.get(pos + 3).map(|s| s != "720").unwrap_or(true),
             fps: 30,
             crf: 21,
-            potato_2007: args.iter().skip(pos + 3).any(|s| s == "2007"),
+            quality: args
+                .iter()
+                .skip(pos + 3)
+                .find_map(|s| match s.as_str() {
+                    "alta" => Some(0),
+                    "normal" => Some(1),
+                    "leve" => Some(2),
+                    "2007" => Some(3),
+                    "cinema" => Some(4),
+                    "youtube" => Some(5),
+                    "reels" | "tiktok" => Some(6),
+                    "whatsapp" | "zap" => Some(7),
+                    "144p" => Some(8),
+                    _ => None,
+                })
+                .unwrap_or(1),
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = AtomicBool::new(false);
@@ -8996,6 +9665,8 @@ mod prefs_tests {
         let old = r#"{"theme":5,"accent_rgb":11032055,"zoom":1.25}"#;
         let prefs: Prefs = serde_json::from_str(old).unwrap();
         assert!(!prefs.right_collapsed);
+        assert!(!prefs.left_collapsed);
+        assert!(!prefs.overlap_mode); // padrão Encaixar
         assert!(prefs.export_sound);
         assert!(prefs.animations);
         assert!(prefs.anim_window && prefs.anim_click);
@@ -9011,6 +9682,28 @@ mod prefs_tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
         assert!(back.right_collapsed);
+    }
+
+    #[test]
+    fn painel_esquerdo_recolhido_sobrevive_ao_roundtrip() {
+        let prefs = Prefs { left_collapsed: true, ..Prefs::default() };
+        let text = serde_json::to_string(&prefs).unwrap();
+        let back: Prefs = serde_json::from_str(&text).unwrap();
+        assert!(back.left_collapsed);
+    }
+
+    #[test]
+    fn modo_overlapar_sobrevive_e_encaixar_nao_aumenta_overlap() {
+        let prefs = Prefs { overlap_mode: true, ..Prefs::default() };
+        let text = serde_json::to_string(&prefs).unwrap();
+        let back: Prefs = serde_json::from_str(&text).unwrap();
+        assert!(back.overlap_mode);
+        // Encaixar: nunca passa do overlap original
+        assert_eq!(super::overlap_allowed(false, 0.0, 2.0), 0.0);
+        assert_eq!(super::overlap_allowed(false, 1.0, 2.0), 1.0);
+        assert_eq!(super::overlap_allowed(false, 1.0, 0.5), 0.5);
+        // Overlapar: aceita o pedido
+        assert_eq!(super::overlap_allowed(true, 0.0, 2.0), 2.0);
     }
 
     #[test]
@@ -9037,6 +9730,21 @@ mod prefs_tests {
         assert_eq!(back.export_quality, 3);
         assert_eq!(super::export_crf(3), 42);
         assert_eq!(super::EXPORT_QUALITY_NAMES[3], "2007 (super péssima)");
+    }
+
+    #[test]
+    fn qualidades_novas_sobrevivem_ao_roundtrip_das_prefs() {
+        for q in 4..=8 {
+            let prefs = Prefs { export_quality: q, ..Prefs::default() };
+            let text = serde_json::to_string(&prefs).unwrap();
+            let back: Prefs = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.export_quality, q);
+        }
+        assert_eq!(super::EXPORT_QUALITY_NAMES.len(), 9);
+        assert_eq!(super::EXPORT_QUALITY_NAMES[4], "Cinema (máxima)");
+        assert_eq!(super::EXPORT_QUALITY_NAMES[8], "144p (extrema)");
+        // índice inválido cai no teto, não quebra
+        assert_eq!(super::export_crf(99), super::export_crf(8));
     }
 
     #[test]
@@ -9169,6 +9877,42 @@ mod prefs_tests {
         assert_eq!(ease_out(0.0), 0.0);
         assert_eq!(ease_out(1.0), 1.0);
         assert_eq!(ease_out(2.0), 1.0);
+    }
+
+    #[test]
+    fn temas_antigos_referenciam_a_era_sem_quebrar_prefs() {
+        // índices iguais aos de sempre (tema salvo continua o mesmo)
+        assert_eq!(THEME_NAMES[0], "Violetcut Roxo");
+        assert_eq!(THEME_NAMES[1], "Eyesync Claro");
+        assert_eq!(THEME_NAMES[5], "Violetcut Profundo");
+        assert_eq!(THEME_NAMES[10], "Interlude Vinho");
+        assert_eq!(THEME_NAMES[12], "Keylight");
+        // todo tema antigo diz a era; nada de Textlude
+        for name in &THEME_NAMES[..12] {
+            assert!(
+                name.starts_with("Eyesync ")
+                    || name.starts_with("Violetcut ")
+                    || name.starts_with("Interlude "),
+                "{name}"
+            );
+            assert!(!name.contains("Textlude"), "{name}");
+        }
+        // prefs antigas (só índice) abrem no mesmo tema
+        let back: Prefs = serde_json::from_str(r#"{"theme":10}"#).unwrap();
+        assert_eq!(back.theme, 10);
+        assert_eq!(THEME_NAMES[back.theme as usize], "Interlude Vinho");
+        // microfone/saída escolhidos sobrevivem; ausentes = padrão
+        let prefs = Prefs {
+            mic_device: "Mic USB".into(),
+            audio_output: "Fone".into(),
+            ..Prefs::default()
+        };
+        let back: Prefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(back.mic_device, "Mic USB");
+        assert_eq!(back.audio_output, "Fone");
+        let back: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(back.mic_device.is_empty() && back.audio_output.is_empty());
     }
 
     #[test]
