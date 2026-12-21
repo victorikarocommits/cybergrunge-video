@@ -6,7 +6,18 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Interlude: 0.38.53 — atual
+## Interlude: 0.38.54 — atual
+
+[ BRAT ]
+
+- Adicionada janela de opções do Brat, igual à da Capa 3D
+- Adicionado editor de velocidade das palavras com linha de
+  automação estilo FL Studio
+- Adicionados modos palavra por palavra e palavra que se junta
+- Texto do Brat agora desce verticalmente conforme as palavras
+  entram
+
+### Interlude: 0.38.53
 
 [ TRANSIÇÕES ]
 

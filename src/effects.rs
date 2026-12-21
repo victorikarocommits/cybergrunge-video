@@ -736,9 +736,29 @@ pub fn process_clip_frame(
                 text = if words.is_empty() {
                     text.to_lowercase()
                 } else {
-                    let n = ((progress * words.len() as f32).floor() as usize + 1)
-                        .min(words.len());
-                    words[..n].join(" ").to_lowercase()
+                    // ritmo pela curva de automação (vazia = reto)
+                    let n = crate::model::brat_words_shown(
+                        &clip.brat_curve, progress, words.len(),
+                    );
+                    // o bloco vai descendo conforme as palavras
+                    // entram, sem sair da tela
+                    y_off = ((n - 1) as f32 * size * 0.45)
+                        .min(frame.h as f32 * 0.28);
+                    match clip.brat_mode {
+                        // acumula uma a uma, recentrando
+                        crate::model::BratMode::WordByWord => {
+                            words[..n].join(" ").to_lowercase()
+                        }
+                        // cada palavra sozinha na tela; quando a
+                        // última entra, todas se juntam na frase
+                        crate::model::BratMode::Joining => {
+                            if n >= words.len() {
+                                words.join(" ").to_lowercase()
+                            } else {
+                                words[n - 1].to_lowercase()
+                            }
+                        }
+                    }
                 };
                 color = [0, 0, 0];
                 bg = false;
@@ -3657,6 +3677,35 @@ mod tests {
         assert!(inicio > 0, "primeira palavra não apareceu");
         assert!(meio > inicio, "palavras não acumularam: {inicio} -> {meio}");
         assert!(fim > meio, "palavras não acumularam: {meio} -> {fim}");
+        // modo "palavra que se junta": no meio só a palavra atual
+        // (menos texto que acumulando), no fim a frase inteira
+        let dark_mode = |mode: crate::model::BratMode, t: f64| {
+            let mut clip = Clip::new_text(1, TextPreset::Brat, 1, 0.0, false);
+            clip.text = "um dois tres quatro cinco seis".into();
+            clip.brat_mode = mode;
+            let mut f = Frame::new(320, 180);
+            process_clip_frame(&mut f, &clip, t, t, &mut FxState::default());
+            f.data.chunks_exact(4).filter(|p| p[0] < 60 && p[1] < 90 && p[2] < 60).count()
+        };
+        let junta_meio = dark_mode(crate::model::BratMode::Joining, 2.0);
+        assert!(junta_meio > 0 && junta_meio < meio, "joining no meio: {junta_meio} vs {meio}");
+        assert!(dark_mode(crate::model::BratMode::Joining, 3.9) > junta_meio);
+        // o bloco desce conforme as palavras entram
+        let centroid_y = |t: f64| {
+            let mut clip = Clip::new_text(1, TextPreset::Brat, 1, 0.0, false);
+            clip.text = "um dois tres quatro cinco seis".into();
+            let mut f = Frame::new(320, 180);
+            process_clip_frame(&mut f, &clip, t, t, &mut FxState::default());
+            let (mut sum, mut n) = (0f64, 0f64);
+            for (i, p) in f.data.chunks_exact(4).enumerate() {
+                if p[0] < 60 && p[1] < 90 && p[2] < 60 {
+                    sum += (i / 320) as f64;
+                    n += 1.0;
+                }
+            }
+            sum / n.max(1.0)
+        };
+        assert!(centroid_y(3.9) > centroid_y(0.1) + 5.0, "brat não desceu");
     }
 
     #[test]

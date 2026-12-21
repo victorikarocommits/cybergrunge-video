@@ -326,6 +326,69 @@ impl TextPreset {
     }
 }
 
+/// Modo das palavras do Brat: uma a uma acumulando, ou cada
+/// palavra sozinha e todas se juntando no fim.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum BratMode {
+    #[default]
+    WordByWord,
+    Joining,
+}
+impl BratMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WordByWord => "palavra por palavra",
+            Self::Joining => "palavra que se junta",
+        }
+    }
+}
+
+/// Velocidade das palavras do Brat no progresso x (0..1) pela
+/// curva de automação: pontos [x, velocidade 0..3] ordenados,
+/// interpolação linear, fora dos pontos segura o valor da ponta.
+/// Curva vazia = 1.0 (ritmo reto de sempre).
+pub fn brat_speed_at(curve: &[[f32; 2]], x: f32) -> f32 {
+    if curve.is_empty() { return 1.0; }
+    let x = x.clamp(0.0, 1.0);
+    if x <= curve[0][0] { return curve[0][1].clamp(0.05, 3.0); }
+    for w in curve.windows(2) {
+        if x <= w[1][0] {
+            let span = (w[1][0] - w[0][0]).max(1e-6);
+            let k = ((x - w[0][0]) / span).clamp(0.0, 1.0);
+            return (w[0][1] + (w[1][1] - w[0][1]) * k).clamp(0.05, 3.0);
+        }
+    }
+    curve[curve.len() - 1][1].clamp(0.05, 3.0)
+}
+
+/// Progresso "de palavras" no progresso p do clipe: integral da
+/// curva até p dividida pela integral total — curva alta no
+/// começo faz as palavras virem cedo, baixa segura, e a frase
+/// sempre completa até o fim do clipe.
+pub fn brat_word_progress(curve: &[[f32; 2]], p: f32) -> f32 {
+    if curve.is_empty() { return p.clamp(0.0, 1.0); }
+    let integral = |upto: f32| -> f32 {
+        let steps = 64;
+        let mut acc = 0.0;
+        let mut prev = brat_speed_at(curve, 0.0);
+        for i in 1..=steps {
+            let x = upto * i as f32 / steps as f32;
+            let v = brat_speed_at(curve, x);
+            acc += (prev + v) * 0.5 * (upto / steps as f32);
+            prev = v;
+        }
+        acc
+    };
+    let total = integral(1.0).max(1e-6);
+    (integral(p.clamp(0.0, 1.0)) / total).clamp(0.0, 1.0)
+}
+
+/// Quantas palavras já apareceram no progresso p.
+pub fn brat_words_shown(curve: &[[f32; 2]], p: f32, count: usize) -> usize {
+    if count == 0 { return 0; }
+    ((brat_word_progress(curve, p) * count as f32).floor() as usize + 1).min(count)
+}
+
 // ---------------------------------------------------------------- efeitos
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Hash)]
@@ -832,6 +895,14 @@ pub struct Clip {
     /// Brat ignora: a capa é verde sempre.
     #[serde(default)]
     pub text_transparent_bg: bool,
+    /// Modo das palavras do Brat (só vale com preset Brat).
+    #[serde(default)]
+    pub brat_mode: BratMode,
+    /// Curva de automação da velocidade das palavras do Brat:
+    /// pontos [progresso 0..1, velocidade 0..3] ordenados por x.
+    /// Vazia = ritmo reto (projeto antigo abre assim).
+    #[serde(default)]
+    pub brat_curve: Vec<[f32; 2]>,
     // ajustes base (antes da pilha de efeitos)
     #[serde(default)]
     pub brightness: f32,
@@ -999,6 +1070,8 @@ impl Clip {
             text_font: String::new(),
             text_preset: TextPreset::None,
             text_transparent_bg: false,
+            brat_mode: BratMode::WordByWord,
+            brat_curve: Vec::new(),
             brightness: 0.0,
             contrast: 0.0,
             saturation: 0.0,
@@ -2035,6 +2108,8 @@ mod tests {
             o.remove("text_font");
             o.remove("text_preset");
             o.remove("text_transparent_bg");
+            o.remove("brat_mode");
+            o.remove("brat_curve");
         }
         let back: Project = serde_json::from_value(v).unwrap();
         assert_eq!(back.clips[1].join_transition, Transition::None);
@@ -2043,6 +2118,23 @@ mod tests {
         assert!(back.clips[1].text_font.is_empty());
         assert_eq!(back.clips[1].text_preset, TextPreset::None);
         assert!(!back.clips[1].text_transparent_bg);
+        assert_eq!(back.clips[1].brat_mode, BratMode::WordByWord);
+        assert!(back.clips[1].brat_curve.is_empty());
+    }
+
+    #[test]
+    fn brat_curve_muda_o_instante_das_palavras() {
+        // curva vazia = ritmo reto
+        assert_eq!(brat_words_shown(&[], 0.5, 6), 4);
+        // rápido no começo, devagar depois: mais palavras cedo
+        let fast_first = [[0.0, 3.0], [0.5, 3.0], [1.0, 0.2]];
+        assert!(brat_words_shown(&fast_first, 0.4, 6) > brat_words_shown(&[], 0.4, 6));
+        // devagar no começo: segura as palavras
+        let slow_first = [[0.0, 0.2], [0.5, 0.2], [1.0, 3.0]];
+        assert!(brat_words_shown(&slow_first, 0.25, 6) < brat_words_shown(&[], 0.25, 6));
+        // sempre completa até o fim
+        assert_eq!(brat_words_shown(&slow_first, 1.0, 6), 6);
+        assert_eq!(brat_words_shown(&fast_first, 0.0, 6), 1);
     }
 
     #[test]

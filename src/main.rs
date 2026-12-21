@@ -18,7 +18,7 @@ use effects::Frame;
 use media::{AudioPreview, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
 use model::{
     fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
-    FitMode, MediaKind, Project, TextAnim, TextPos, TextPreset, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
+    BratMode, FitMode, MediaKind, Project, TextAnim, TextPos, TextPreset, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
 };
 use render::{ExportFormat, ExportMsg, ExportOpts};
 use std::collections::HashMap;
@@ -40,11 +40,12 @@ const RELEASE_NAME: &str = "Interlude";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "TRANSIÇÕES",
+        "BRAT",
         &[
-            "Corrigido arrastar transição para entre os clipes",
-            "Adicionada transição no início do vídeo",
-            "Clicar na transição agora arma ela para aplicar com um clique na timeline",
+            "Adicionada janela de opções do Brat, igual à da Capa 3D",
+            "Adicionado editor de velocidade das palavras com linha de automação estilo FL Studio",
+            "Adicionados modos palavra por palavra e palavra que se junta",
+            "Texto do Brat agora desce verticalmente conforme as palavras entram",
         ],
     ),
 ];
@@ -730,6 +731,14 @@ struct App {
     gen_text: String,
     /// Campo de texto do gerador Brat (GERAR).
     gen_brat_text: String,
+    gen_brat_mode: BratMode,
+    gen_brat_curve: Vec<[f32; 2]>,
+    /// Janela do Brat (igual à da Capa 3D): aberta ou não, e se
+    /// está editando um clipe Brat já criado (índice) ou gerando.
+    brat_open: bool,
+    brat_edit: Option<usize>,
+    gen_brat_duration: f64,
+    gen_brat_dur_auto: bool,
     gen_visual: AudioVisual,
     gen_rx: Option<Receiver<Result<PathBuf, String>>>,
     beat_markers: Vec<f64>,
@@ -927,6 +936,12 @@ impl App {
             extra_selected: Vec::new(),
             gen_text: String::new(),
             gen_brat_text: String::new(),
+            gen_brat_mode: BratMode::WordByWord,
+            gen_brat_curve: Vec::new(),
+            brat_open: false,
+            brat_edit: None,
+            gen_brat_duration: 4.0,
+            gen_brat_dur_auto: true,
             gen_visual: AudioVisual::TrapNation,
             gen_rx: None,
             beat_markers: Vec::new(),
@@ -1699,6 +1714,40 @@ impl App {
         );
     }
 
+    /// Abre a janela do Brat: sem índice gera clipe novo, com
+    /// índice edita o clipe Brat selecionado (carrega os valores
+    /// dele pros campos da janela; Cancelar não mexe no clipe).
+    fn open_brat_window(&mut self, edit: Option<usize>) {
+        if let Some(i) = edit {
+            let Some(clip) = self.project.clips.get(i) else { return };
+            self.gen_brat_text = clip.text.clone();
+            self.gen_brat_mode = clip.brat_mode;
+            self.gen_brat_curve = clip.brat_curve.clone();
+            self.gen_brat_duration = (clip.out_sec - clip.in_sec).max(1.0);
+            self.gen_brat_dur_auto = false;
+        }
+        self.brat_edit = edit;
+        self.brat_open = true;
+    }
+
+    /// Aplica a janela do Brat num clipe já criado.
+    fn apply_brat_edit(&mut self, i: usize) {
+        if i >= self.project.clips.len() {
+            return;
+        }
+        self.snapshot();
+        let text = self.gen_brat_text.trim().to_string();
+        let clip = &mut self.project.clips[i];
+        clip.text = if text.is_empty() { "brat".into() } else { text };
+        clip.brat_mode = self.gen_brat_mode;
+        clip.brat_curve = self.gen_brat_curve.clone();
+        clip.out_sec = clip.in_sec + self.gen_brat_duration.clamp(1.0, 60.0);
+        let clip = self.project.clips[i].clone();
+        self.spawn_thumb(&clip);
+        self.last_sig.clear();
+        self.status = "Brat atualizado".into();
+    }
+
     /// Gerador Brat (GERAR): clipe de texto verde com as palavras
     /// surgindo uma a uma. Vai pra V1 se a base estiver vazia,
     /// senão pra próxima V livre no playhead (V2, depois V3).
@@ -1708,7 +1757,11 @@ impl App {
         let text = self.gen_brat_text.trim().to_string();
         let text = if text.is_empty() { "brat".to_string() } else { text };
         let words = text.split_whitespace().count().max(1);
-        let dur = (words as f64 * 0.5).clamp(2.0, 15.0);
+        let dur = if self.gen_brat_dur_auto {
+            (words as f64 * 0.5).clamp(2.0, 15.0)
+        } else {
+            self.gen_brat_duration.clamp(1.0, 60.0)
+        };
         let has_base = self.project.clips.iter().any(|c| c.track == 0);
         let (track, start) = if !has_base {
             (0, 0.0)
@@ -1728,6 +1781,8 @@ impl App {
         self.next_id += 1;
         clip.text = text;
         clip.out_sec = dur;
+        clip.brat_mode = self.gen_brat_mode;
+        clip.brat_curve = self.gen_brat_curve.clone();
         self.spawn_thumb(&clip);
         self.project.clips.push(clip);
         self.selected = Some(self.project.clips.len() - 1);
@@ -2152,6 +2207,8 @@ impl App {
             format!("{:?}", clip.transition).hash(&mut hasher);
             ((clip.transition_dur * 100.0) as i32).hash(&mut hasher);
             clip.text_transparent_bg.hash(&mut hasher);
+            format!("{:?}", clip.brat_mode).hash(&mut hasher);
+            format!("{:?}", clip.brat_curve).hash(&mut hasher);
             // camadas V2/V3 ativas: editar o clipe de texto (ou
             // qualquer overlay) com o vídeo pausado tem que
             // atualizar a prévia na hora
@@ -2167,6 +2224,8 @@ impl App {
                 o.text_font.hash(&mut hasher);
                 format!("{:?}", o.text_preset).hash(&mut hasher);
                 o.text_transparent_bg.hash(&mut hasher);
+                format!("{:?}", o.brat_mode).hash(&mut hasher);
+                format!("{:?}", o.brat_curve).hash(&mut hasher);
                 ((o.opacity * 100.0) as i32).hash(&mut hasher);
                 format!("{:?}", o.blend).hash(&mut hasher);
                 ((o.start_time * 100.0) as i32).hash(&mut hasher);
@@ -3294,6 +3353,23 @@ impl App {
                             }
                         }
                     }
+                    // clipe Brat selecionado: edita na mesma
+                    // janela do GERAR (igual à Capa 3D)
+                    if let Some(i) = sel.filter(|&i| {
+                        self.project.clips[i].text_preset == TextPreset::Brat
+                    }) {
+                        ui.add_space(8.0);
+                        section(ui, "BRAT");
+                        ui.label(egui::RichText::new("texto, modo e automação de velocidade ficam na janela do Brat").small().color(muted()));
+                        let btn = egui::Button::new(
+                            egui::RichText::new("Editar Brat...").strong().color(egui::Color32::BLACK),
+                        )
+                        .fill(egui::Color32::from_rgb(138, 206, 0))
+                        .min_size(egui::vec2(ui.available_width(), 34.0));
+                        if ui.add(btn).clicked() {
+                            self.open_brat_window(Some(i));
+                        }
+                    }
                     ui.add_space(8.0);
                     section(ui, "GERADORES DE TEXTO");
                     ui.label(egui::RichText::new("estilo Movie Maker — clica e cria um clipe de texto novo no playhead, na V2/V3 livre").small().color(muted()));
@@ -3507,7 +3583,7 @@ impl App {
                             if kind == 0 {
                                 self.cover_open = true;
                             } else if kind == 5 {
-                                self.create_brat_clip();
+                                self.open_brat_window(None);
                             } else {
                                 self.generate(kind);
                             }
@@ -3534,14 +3610,6 @@ impl App {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.gen_text)
                                     .hint_text("texto do clipe animado...")
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(4.0);
-                        }
-                        if kind == 5 {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.gen_brat_text)
-                                    .hint_text("texto do brat, palavra por palavra...")
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(4.0);
@@ -6596,6 +6664,96 @@ impl App {
         self.export_open = open;
     }
 
+    fn brat_window(&mut self, ctx: &egui::Context) {
+        if !self.brat_open {
+            return;
+        }
+        let editing = self.brat_edit;
+        let mut open = true;
+        let mut action: Option<bool> = None; // Some(true)=gerar/aplicar
+        egui::Window::new(if editing.is_some() {
+            "BRAT — editar clipe"
+        } else {
+            "BRAT — palavra por palavra"
+        })
+        .open(&mut open)
+        .resizable(false)
+        .collapsible(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(440.0);
+            ui.label("Verde brat, minúsculo e borradinho — as palavras surgem no ritmo da curva e o texto vai descendo.");
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Texto").strong());
+            ui.add(
+                egui::TextEdit::multiline(&mut self.gen_brat_text)
+                    .hint_text("texto do brat, palavra por palavra...")
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Modo");
+                egui::ComboBox::from_id_salt("brat-window-mode")
+                    .selected_text(self.gen_brat_mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in [BratMode::WordByWord, BratMode::Joining] {
+                            ui.selectable_value(&mut self.gen_brat_mode, m, m.label());
+                        }
+                    });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.gen_brat_dur_auto, "duração automática");
+                let words = self.gen_brat_text.split_whitespace().count().max(1);
+                let auto = (words as f64 * 0.5).clamp(2.0, 15.0);
+                if self.gen_brat_dur_auto {
+                    ui.label(egui::RichText::new(format!("{auto:.1}s pelo nº de palavras")).color(muted()));
+                } else {
+                    ui.add(egui::Slider::new(&mut self.gen_brat_duration, 1.0..=30.0).suffix("s"));
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Velocidade das palavras").strong());
+            ui.label(egui::RichText::new("clica pra adicionar ponto, arrasta pra mover, botão direito apaga").small().color(muted()));
+            brat_automation_editor(ui, &mut self.gen_brat_curve);
+            if !self.gen_brat_curve.is_empty()
+                && ui.button("Limpar curva (ritmo reto)").clicked()
+            {
+                self.gen_brat_curve.clear();
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let btn = egui::Button::new(
+                    egui::RichText::new(if editing.is_some() { "Aplicar" } else { "Gerar Brat" })
+                        .strong()
+                        .color(egui::Color32::BLACK),
+                )
+                .fill(egui::Color32::from_rgb(138, 206, 0))
+                .min_size(egui::vec2(200.0, 36.0));
+                if ui.add(btn).clicked() {
+                    action = Some(true);
+                }
+                if ui.button("Cancelar").clicked() {
+                    action = Some(false);
+                }
+            });
+        });
+        if !open {
+            action = Some(false);
+        }
+        if let Some(go) = action {
+            self.brat_open = false;
+            if go {
+                match editing {
+                    Some(i) => self.apply_brat_edit(i),
+                    None => self.create_brat_clip(),
+                }
+            }
+            self.brat_edit = None;
+        }
+    }
+
     fn cover_window(&mut self, ctx: &egui::Context) {
         if !self.cover_open {
             return;
@@ -7510,6 +7668,114 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(4.0);
 }
 
+/// Editor de automação estilo FL Studio pra velocidade das
+/// palavras do Brat: X = tempo do clipe, Y = velocidade (0..3).
+/// Clicar adiciona ponto, arrastar move, botão direito apaga.
+/// Retorna true se a curva mudou.
+fn brat_automation_editor(ui: &mut egui::Ui, curve: &mut Vec<[f32; 2]>) -> bool {
+    let mut changed = false;
+    let size = egui::vec2(ui.available_width().max(160.0), 110.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, panel2());
+    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, border()), egui::StrokeKind::Inside);
+    let to_pos = |x: f32, v: f32| {
+        egui::pos2(
+            rect.left() + x.clamp(0.0, 1.0) * rect.width(),
+            rect.bottom() - (v.clamp(0.0, 3.0) / 3.0) * rect.height(),
+        )
+    };
+    let from_pos = |pos: egui::Pos2| -> [f32; 2] {
+        [
+            ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+            ((rect.bottom() - pos.y) / rect.height() * 3.0).clamp(0.05, 3.0),
+        ]
+    };
+    // grade: linhas de velocidade 1x/2x e quartos do tempo
+    for v in [1.0f32, 2.0] {
+        let y = to_pos(0.0, v).y;
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            egui::Stroke::new(1.0, border()),
+        );
+        painter.text(
+            egui::pos2(rect.left() + 4.0, y - 2.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("{v:.0}x"),
+            egui::FontId::proportional(10.0),
+            muted(),
+        );
+    }
+    for i in 1..4 {
+        let x = rect.left() + rect.width() * i as f32 / 4.0;
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            egui::Stroke::new(1.0, border()),
+        );
+    }
+    // linha da curva (vazia = reta em 1x)
+    let steps = 48;
+    let mut prev = to_pos(0.0, model::brat_speed_at(curve, 0.0));
+    for i in 1..=steps {
+        let x = i as f32 / steps as f32;
+        let pos = to_pos(x, model::brat_speed_at(curve, x));
+        painter.line_segment([prev, pos], egui::Stroke::new(2.0, accent()));
+        prev = pos;
+    }
+    for pt in curve.iter() {
+        let pos = to_pos(pt[0], pt[1]);
+        painter.circle_filled(pos, 5.0, accent_light());
+        painter.circle_stroke(pos, 5.0, egui::Stroke::new(1.5, text()));
+    }
+    let nearest = |pos: egui::Pos2, curve: &Vec<[f32; 2]>| -> Option<usize> {
+        curve
+            .iter()
+            .enumerate()
+            .map(|(i, pt)| (i, to_pos(pt[0], pt[1]).distance(pos)))
+            .filter(|(_, d)| *d < 12.0)
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .map(|(i, _)| i)
+    };
+    if resp.secondary_clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(i) = nearest(pos, curve) {
+                curve.remove(i);
+                changed = true;
+            }
+        }
+    }
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            if nearest(pos, curve).is_none() {
+                curve.push(from_pos(pos));
+                curve.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap());
+                changed = true;
+            }
+        }
+    }
+    if resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            // arrasta o ponto mais perto (cria um se não houver)
+            let i = match nearest(pos, curve) {
+                Some(i) => i,
+                None => {
+                    curve.push(from_pos(pos));
+                    curve.len() - 1
+                }
+            };
+            curve[i] = from_pos(pos);
+            curve.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap());
+            changed = true;
+        }
+    }
+    ui.label(
+        egui::RichText::new("velocidade das palavras: clica adiciona ponto, arrasta move, botão direito apaga — alto = rápido, baixo = devagar")
+            .small()
+            .color(muted()),
+    );
+    changed
+}
+
 fn panel_frame(fill: egui::Color32) -> egui::Frame {
     egui::Frame::default()
         .fill(fill)
@@ -7664,6 +7930,7 @@ impl eframe::App for App {
         }
         self.export_window(ctx);
         self.cover_window(ctx);
+        self.brat_window(ctx);
         self.settings_window(ctx);
         self.start_screen(ctx);
         self.update_window(ctx);
