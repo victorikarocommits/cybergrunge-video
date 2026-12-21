@@ -486,6 +486,20 @@ pub fn process_clip_frame(
                 let off = k * w;
                 remap(frame, |x, y| (x + off, y));
             }
+            Transition::Wipe => {
+                let edge = (1.0 - k) * frame.w as f32;
+                let width = frame.w as usize;
+                frame.data.par_chunks_mut(width * 4).for_each(|row| {
+                    for x in 0..width {
+                        if (x as f32) > edge {
+                            let i = x * 4;
+                            row[i] = 0;
+                            row[i + 1] = 0;
+                            row[i + 2] = 0;
+                        }
+                    }
+                });
+            }
             Transition::None => {}
         }
     }
@@ -537,16 +551,140 @@ pub fn process_clip_frame(
                 text = text.chars().take(n.max(1)).collect();
             }
         }
-        let th = font::text_height(&text, frame.w, size);
+        let real_font = !clip.text_font.trim().is_empty();
+        let th = if real_font {
+            font::text_height_real(&text, size)
+        } else {
+            font::text_height(&text, frame.w, size)
+        };
         let y = match clip.text_pos {
             TextPos::Top => frame.h as f32 * 0.06,
             TextPos::Center => (frame.h as f32 - th) / 2.0,
             TextPos::Bottom => frame.h as f32 * 0.94 - th,
         } + y_off;
-        font::draw_text_styled(
-            &mut frame.data, frame.w, frame.h, &text, y, size, clip.text_color, clip.text_bg, x_off,
-        );
+        // fonte instalada escolhida; se o arquivo sumiu, bitmap
+        let drawn = real_font
+            && font::draw_text_real(
+                &mut frame.data,
+                frame.w,
+                frame.h,
+                &text,
+                &clip.text_font,
+                y,
+                size,
+                clip.text_color,
+                clip.text_bg,
+                x_off,
+            );
+        if !drawn {
+            font::draw_text_styled(
+                &mut frame.data, frame.w, frame.h, &text, y, size, clip.text_color,
+                clip.text_bg, x_off,
+            );
+        }
     }
+}
+
+/// Transição de junção entre dois clipes (0.38): mistura o frame
+/// do clipe que sai (`prev`, já processado) com o do que entra
+/// (`frame`, já processado) no progresso k (0 = só o anterior,
+/// 1 = só o novo). Vale igual na prévia e na exportação.
+pub fn compose_join_transition(frame: &mut Frame, prev: &Frame, kind: Transition, k: f32) {
+    let k = k.clamp(0.0, 1.0);
+    if kind == Transition::None || k >= 0.999 {
+        return;
+    }
+    let (w, h) = (frame.w, frame.h);
+    let width = w as usize;
+    match kind {
+        Transition::Fade => {
+            // crossfade de verdade entre os dois clipes
+            frame
+                .data
+                .par_chunks_mut(width * 4)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    for x in 0..width {
+                        let p = prev.px(x as i32, y as i32);
+                        let i = x * 4;
+                        for c in 0..3 {
+                            row[i + c] =
+                                clamp255(mix(p[c] as f32, row[i + c] as f32, k));
+                        }
+                        row[i + 3] = 255;
+                    }
+                });
+        }
+        Transition::Wipe => {
+            // borda vertical varre da esquerda pra direita
+            let edge = k * w as f32;
+            frame
+                .data
+                .par_chunks_mut(width * 4)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    for x in 0..width {
+                        if (x as f32) > edge {
+                            let p = prev.px(x as i32, y as i32);
+                            let i = x * 4;
+                            row[i] = p[0];
+                            row[i + 1] = p[1];
+                            row[i + 2] = p[2];
+                            row[i + 3] = 255;
+                        }
+                    }
+                });
+        }
+        Transition::Slide => {
+            // o clipe novo entra deslizando da direita sobre o anterior
+            let cur = frame.clone();
+            let off = (1.0 - k) * w as f32;
+            frame
+                .data
+                .par_chunks_mut(width * 4)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    for x in 0..width {
+                        let sx = x as f32 - off;
+                        let p = if sx >= 0.0 {
+                            cur.px(sx as i32, y as i32)
+                        } else {
+                            prev.px(x as i32, y as i32)
+                        };
+                        let i = x * 4;
+                        row[i] = p[0];
+                        row[i + 1] = p[1];
+                        row[i + 2] = p[2];
+                        row[i + 3] = 255;
+                    }
+                });
+        }
+        Transition::Zoom => {
+            // crossfade + o novo chega ampliado e assenta
+            let mut zoomed = frame.clone();
+            apply_transform(&mut zoomed, 1.0 + (1.0 - k) * 0.6, 0.0, 0.0);
+            *frame = zoomed;
+            compose_join_transition(frame, prev, Transition::Fade, k);
+        }
+        Transition::Flash => {
+            // mistura com clarão branco no meio da junção
+            compose_join_transition(frame, prev, Transition::Fade, k);
+            let f = (1.0 - (k - 0.5).abs() * 2.0).clamp(0.0, 1.0) * 0.85;
+            if f > 0.01 {
+                color(frame, |_x, _y, rgb| rgb.map(|v| v + (255.0 - v) * f));
+            }
+        }
+        Transition::Glitch => {
+            // o novo entra glitchado e a mistura resolve no fim
+            let mut st = FxState::default();
+            let amt = 1.0 - k;
+            apply_one(frame, EffectKind::Glitch, amt, k as f64, &mut st);
+            apply_one(frame, EffectKind::RgbSplit, amt * 0.8, k as f64, &mut st);
+            compose_join_transition(frame, prev, Transition::Fade, k);
+        }
+        Transition::None => {}
+    }
+    let _ = h;
 }
 
 /// Máscara da camada: retângulo ou círculo central com borda suave.
@@ -2909,6 +3047,43 @@ mod tests {
         apply_effects(&mut b, &fx, 1.3, &mut FxState::default());
         assert_eq!(a.data, b.data);
     }
+    #[test]
+    fn join_transition_mistura_os_dois_clipes() {
+        let solid = |rgb: [u8; 3]| {
+            let mut f = Frame::new(64, 36);
+            for px in f.data.chunks_exact_mut(4) {
+                px[..3].copy_from_slice(&rgb);
+                px[3] = 255;
+            }
+            f
+        };
+        let prev = solid([255, 0, 0]);
+        // crossfade no meio = metade de cada
+        let mut f = solid([0, 0, 255]);
+        compose_join_transition(&mut f, &prev, Transition::Fade, 0.5);
+        assert!((f.data[0] as i32 - 127).abs() <= 1);
+        assert!((f.data[2] as i32 - 127).abs() <= 1);
+        // wipe no meio: esquerda novo, direita anterior
+        let mut f = solid([0, 0, 255]);
+        compose_join_transition(&mut f, &prev, Transition::Wipe, 0.5);
+        assert_eq!(f.data[2], 255); // x=0 azul
+        let last = (63 * 4) as usize;
+        assert_eq!(f.data[last], 255); // x=63 vermelho
+        assert_eq!(f.data[last + 2], 0);
+        // fim da transição não mexe; começo é o anterior (fade)
+        let mut f = solid([0, 0, 255]);
+        compose_join_transition(&mut f, &prev, Transition::Fade, 1.0);
+        assert_eq!(f.data[2], 255);
+        let mut f = solid([0, 0, 255]);
+        compose_join_transition(&mut f, &prev, Transition::Fade, 0.0);
+        assert_eq!(f.data[0], 255);
+        // todos os tipos rodam sem panicar
+        for kind in Transition::join_all() {
+            let mut f = demo_frame(96, 54, 0.7);
+            compose_join_transition(&mut f, &prev, *kind, 0.4);
+        }
+    }
+
     #[test]
     fn every_visualizer_style_draws_something_different() {
         let mut bands = [0.0f32; 24];

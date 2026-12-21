@@ -167,6 +167,32 @@ pub enum Transition {
     Zoom,
     Glitch,
     Slide,
+    Wipe,
+}
+
+impl Transition {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "nenhuma",
+            Self::Fade => "crossfade",
+            Self::Flash => "flash",
+            Self::Zoom => "zoom",
+            Self::Glitch => "glitch",
+            Self::Slide => "deslizar",
+            Self::Wipe => "wipe",
+        }
+    }
+    /// Transições oferecidas na junção entre dois clipes.
+    pub fn join_all() -> &'static [Transition] {
+        &[
+            Self::Fade,
+            Self::Wipe,
+            Self::Slide,
+            Self::Zoom,
+            Self::Flash,
+            Self::Glitch,
+        ]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -538,6 +564,9 @@ pub enum TextPos {
 fn default_text_size() -> f32 {
     48.0
 }
+fn default_join_transition_dur() -> f64 {
+    0.5
+}
 fn default_volume() -> f32 {
     1.0
 }
@@ -668,6 +697,10 @@ pub struct Clip {
     pub text_bg: bool,
     #[serde(default)]
     pub text_anim: TextAnim,
+    /// Fonte do texto: caminho de uma fonte instalada no
+    /// computador; vazio = fonte bitmap cybergrunge embutida.
+    #[serde(default)]
+    pub text_font: String,
     // ajustes base (antes da pilha de efeitos)
     #[serde(default)]
     pub brightness: f32,
@@ -701,6 +734,14 @@ pub struct Clip {
     pub fade_out: f64,
     #[serde(default)]
     pub transition: Transition,
+    /// Transição na junção com o clipe anterior da V1 (0.38):
+    /// fica no clipe que entra; durante `join_transition_dur`
+    /// segundos a partir do início dele, os dois clipes se
+    /// misturam. None = corte seco, como sempre foi.
+    #[serde(default)]
+    pub join_transition: Transition,
+    #[serde(default = "default_join_transition_dur")]
+    pub join_transition_dur: f64,
     #[serde(default)]
     pub fit: FitMode,
     #[serde(default)]
@@ -820,6 +861,7 @@ impl Clip {
             text_color: [255, 255, 255],
             text_bg: false,
             text_anim: TextAnim::None,
+            text_font: String::new(),
             brightness: 0.0,
             contrast: 0.0,
             saturation: 0.0,
@@ -836,6 +878,8 @@ impl Clip {
             fade_in: 0.0,
             fade_out: 0.0,
             transition: Transition::None,
+            join_transition: Transition::None,
+            join_transition_dur: default_join_transition_dur(),
             fit: FitMode::Fill,
             rotation: 0,
             flip_h: false,
@@ -956,6 +1000,7 @@ impl Clip {
         other.text_color = self.text_color;
         other.text_bg = self.text_bg;
         other.text_anim = self.text_anim;
+        other.text_font = self.text_font.clone();
         other.brightness = self.brightness;
         other.contrast = self.contrast;
         other.saturation = self.saturation;
@@ -972,6 +1017,8 @@ impl Clip {
         other.fade_in = self.fade_in;
         other.fade_out = self.fade_out;
         other.transition = self.transition;
+        other.join_transition = self.join_transition;
+        other.join_transition_dur = self.join_transition_dur;
         other.fit = self.fit;
         other.rotation = self.rotation;
         other.flip_h = self.flip_h;
@@ -1104,6 +1151,43 @@ impl Project {
             .filter(|c| c.track == 0)
             .map(|c| c.duration())
             .sum()
+    }
+    /// Clipe anterior da trilha base (V1), se houver — é com ele
+    /// que a transição de junção deste clipe mistura.
+    pub fn prev_base_clip(&self, idx: usize) -> Option<usize> {
+        if self.clips.get(idx).map(|c| c.track) != Some(0) {
+            return None;
+        }
+        (0..idx).rev().find(|&i| self.clips[i].track == 0)
+    }
+    /// Progresso 0..1 da transição de junção do clipe `idx` no
+    /// tempo local dele; None fora da janela da transição (sem
+    /// transição, sem clipe anterior ou já passou a duração).
+    pub fn join_transition_progress(&self, idx: usize, local_t: f64) -> Option<f32> {
+        let clip = self.clips.get(idx)?;
+        if clip.join_transition == Transition::None || local_t < 0.0 {
+            return None;
+        }
+        self.prev_base_clip(idx)?;
+        let dur = clip.join_transition_dur.clamp(0.05, 3.0);
+        if local_t >= dur {
+            return None;
+        }
+        Some((local_t / dur).clamp(0.0, 1.0) as f32)
+    }
+    /// Aplica (ou tira, com None) a transição de junção no clipe
+    /// `idx`. Devolve false se não há junção (primeiro da V1 ou
+    /// fora da base) — transição precisa de dois clipes.
+    pub fn set_join_transition(&mut self, idx: usize, kind: Transition, dur: f64) -> bool {
+        if kind != Transition::None && self.prev_base_clip(idx).is_none() {
+            return false;
+        }
+        let Some(clip) = self.clips.get_mut(idx) else {
+            return false;
+        };
+        clip.join_transition = kind;
+        clip.join_transition_dur = dur.clamp(0.1, 3.0);
+        true
     }
     /// Clipes sobrepostos (V2/V3) ativos no tempo t, em ordem de trilha.
     pub fn overlays_at(&self, t: f64) -> Vec<usize> {
@@ -1670,6 +1754,44 @@ mod tests {
         v["clips"][0].as_object_mut().unwrap().remove("link_id");
         let back: Project = serde_json::from_value(v).unwrap();
         assert_eq!(back.clips[0].link_id, 0);
+    }
+
+    #[test]
+    fn join_transition_needs_previous_and_progresses() {
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 4.0), clip(2, 4.0)];
+        // primeiro da V1 não tem junção
+        assert!(!p.set_join_transition(0, Transition::Fade, 0.5));
+        assert!(p.set_join_transition(1, Transition::Wipe, 1.0));
+        assert_eq!(p.prev_base_clip(1), Some(0));
+        assert_eq!(p.join_transition_progress(1, 0.0), Some(0.0));
+        assert_eq!(p.join_transition_progress(1, 0.5), Some(0.5));
+        assert_eq!(p.join_transition_progress(1, 1.0), None);
+        // tirar sempre pode
+        assert!(p.set_join_transition(1, Transition::None, 0.5));
+        assert_eq!(p.join_transition_progress(1, 0.2), None);
+        // overlay não entra na junção da base
+        let mut over = clip(3, 4.0);
+        over.track = 1;
+        p.clips.push(over);
+        assert!(!p.set_join_transition(2, Transition::Fade, 0.5));
+    }
+
+    #[test]
+    fn old_project_without_join_or_font_opens() {
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 5.0), clip(2, 5.0)];
+        let mut v: serde_json::Value = serde_json::to_value(&p).unwrap();
+        for c in v["clips"].as_array_mut().unwrap() {
+            let o = c.as_object_mut().unwrap();
+            o.remove("join_transition");
+            o.remove("join_transition_dur");
+            o.remove("text_font");
+        }
+        let back: Project = serde_json::from_value(v).unwrap();
+        assert_eq!(back.clips[1].join_transition, Transition::None);
+        assert_eq!(back.clips[1].join_transition_dur, 0.5);
+        assert!(back.clips[1].text_font.is_empty());
     }
 
     #[test]

@@ -35,11 +35,35 @@ use std::time::{Duration, Instant};
 static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xA855F7);
 /// Cada atualização tem número e nome (estilo Hydra Launcher):
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
-const RELEASE_NAME: &str = "Violetcut";
-const RELEASE_NOTES: &[&str] = &[
-    "Loop suave com efeitos: a emenda não zera o Gross Beat nem pula fase.",
-    "Títulos do painel direito visíveis em qualquer tema.",
-    "Zoom da interface e Ctrl+scroll funcionando, slider aplicando na hora.",
+const RELEASE_NAME: &str = "Interlude";
+/// Notas da versão por categoria, estilo Counter-Strike:
+/// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
+const RELEASE_NOTES: &[(&str, &[&str])] = &[
+    (
+        "TRANSIÇÕES",
+        &[
+            "Adicionadas transições entre clipes: crossfade, wipe, deslizar, zoom, flash e glitch",
+            "Adicionado espaço TRANSIÇÕES nos botões da lateral esquerda",
+        ],
+    ),
+    (
+        "TEXTO",
+        &["Adicionadas fontes reais instaladas no computador ao texto e à legenda"],
+    ),
+    (
+        "INTERFACE",
+        &[
+            "Janela de novidades maior, com as mudanças por categoria",
+            "Configurações refeitas no estilo Illustrator, sem cortar",
+            "Adicionadas animações ao abrir janelas e clicar, desativáveis nas configurações",
+        ],
+    ),
+    (
+        "TEMAS",
+        &[
+            "Adicionados 5 temas novos em Misc: Afterimage, Dissolve, Ghostframe, Interlude e Static Bloom",
+        ],
+    ),
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -61,6 +85,10 @@ struct Prefs {
     /// ligado, que é o padrão pedido.
     #[serde(default = "default_export_sound")]
     export_sound: bool,
+    /// Animações da interface (abrir janelas, clique). Ausente
+    /// em prefs antigas = ligado.
+    #[serde(default = "default_animations")]
+    animations: bool,
 }
 /// Espelho do `right_collapsed` do App, no mesmo padrão do tema e
 /// do destaque: é daqui que o `save_prefs` lê, então qualquer
@@ -69,6 +97,9 @@ static RIGHT_COLLAPSED: AtomicBool = AtomicBool::new(false);
 /// Espelho do `export_sound` das prefs, mesmo padrão acima.
 static EXPORT_SOUND: AtomicBool = AtomicBool::new(true);
 fn default_export_sound() -> bool { true }
+static ANIMATIONS: AtomicBool = AtomicBool::new(true);
+fn default_animations() -> bool { true }
+fn animations_on() -> bool { ANIMATIONS.load(Ordering::Relaxed) }
 fn default_accent_rgb() -> u32 { 0xA855F7 }
 fn default_ui_zoom() -> f32 { 1.0 }
 impl Default for Prefs {
@@ -79,6 +110,7 @@ impl Default for Prefs {
             zoom: default_ui_zoom(),
             right_collapsed: false,
             export_sound: true,
+            animations: true,
         }
     }
 }
@@ -105,10 +137,11 @@ fn load_prefs() -> f32 {
         .and_then(|d| std::fs::read_to_string(d.join(".cgv-prefs.json")).ok())
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
-    THEME.store(prefs.theme.min(6), Ordering::Relaxed);
+    THEME.store(prefs.theme.min(11), Ordering::Relaxed);
     ACCENT_RGB.store(prefs.accent_rgb & 0xFF_FFFF, Ordering::Relaxed);
     RIGHT_COLLAPSED.store(prefs.right_collapsed, Ordering::Relaxed);
     EXPORT_SOUND.store(prefs.export_sound, Ordering::Relaxed);
+    ANIMATIONS.store(prefs.animations, Ordering::Relaxed);
     let zoom = clamp_ui_zoom(prefs.zoom);
     UI_ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
     zoom
@@ -120,6 +153,7 @@ fn save_prefs(zoom: f32) {
         zoom: zoom.clamp(0.6, 1.8),
         right_collapsed: RIGHT_COLLAPSED.load(Ordering::Relaxed),
         export_sound: EXPORT_SOUND.load(Ordering::Relaxed),
+        animations: ANIMATIONS.load(Ordering::Relaxed),
     };
     if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
         let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
@@ -150,21 +184,50 @@ fn on_accent_for(c: egui::Color32) -> egui::Color32 {
         egui::Color32::WHITE
     }
 }
-// Temas (configurações): 0 roxo escuro, 1 claro, 2 preto puro,
-// 3 verde terminal, 4 azul noite, 5 roxo profundo, 6 roxo claro.
-// Os três roxos: escuro (manual), profundo (violeta saturado) e
-// claro (lavanda, texto escuro). Índices antigos não mudam pra
-// preferência salva continuar valendo.
+// Temas (Misc > Temas): 0 roxo escuro, 1 claro, 2 preto puro,
+// 3 verde terminal, 4 azul noite, 5 roxo profundo, 6 roxo claro,
+// 7 Afterimage, 8 Dissolve, 9 Ghostframe, 10 Interlude,
+// 11 Static Bloom — os cinco novos, cada um com identidade
+// própria (nada de repetir a paleta roxa). Índices antigos não
+// mudam pra preferência
+// salva continuar valendo.
+const THEME_NAMES: [&str; 12] = [
+    "Roxo escuro",
+    "Claro",
+    "Preto puro",
+    "Verde terminal",
+    "Azul noite",
+    "Roxo profundo",
+    "Roxo claro",
+    "Afterimage",
+    "Dissolve",
+    "Ghostframe",
+    "Interlude",
+    "Static Bloom",
+];
+/// Accent que combina com cada tema (aplicado ao escolher o tema
+/// em Misc > Temas; depois dá pra trocar nas Configurações).
+const THEME_ACCENTS: [u32; 12] = [
+    0xA855F7, 0x7C3AED, 0xA855F7, 0x22C55E, 0x0284C7, 0xC084FC, 0x9333EA,
+    0xEA580C, // Afterimage: laranja queimado
+    0x0F766E, // Dissolve: teal/água
+    0x5B7A99, // Ghostframe: cinza-azulado fantasma
+    0xC9A227, // Interlude: dourado sobre vinho
+    0x84CC16, // Static Bloom: verde-ácido
+];
 static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 fn theme() -> u8 { THEME.load(Ordering::Relaxed) }
 /// Temas de fundo claro (base Visuals::light): claro e roxo claro.
-fn theme_is_light() -> bool { matches!(theme(), 1 | 6) }
+fn theme_is_light() -> bool { matches!(theme(), 1 | 6 | 9) }
 fn rgb(v: u32) -> egui::Color32 {
     egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 // (bg, panel, panel2, border, text, muted, accent_light, lavender)
 fn palette() -> [u32; 8] {
-    match theme() {
+    palette_for(theme())
+}
+fn palette_for(theme_idx: u8) -> [u32; 8] {
+    match theme_idx {
         1 => [0xF4F2F8, 0xFFFFFF, 0xE9E4F2, 0xD8D0E6, 0x1B1626, 0x6B6478, 0x7C3AED, 0x4C1D95],
         2 => [0x000000, 0x0A0A0A, 0x161616, 0x262626, 0xF5F5F5, 0x9A9A9A, 0xC084FC, 0xE9D5FF],
         3 => [0x041007, 0x081A0E, 0x0E2A16, 0x1B4426, 0xD8FFE2, 0x7FB98E, 0x4AFF8C, 0xB6FFCB],
@@ -173,6 +236,16 @@ fn palette() -> [u32; 8] {
         5 => [0x0D0218, 0x1B0B2E, 0x2A1450, 0x45237A, 0xF5EEFF, 0xC4AEE0, 0xD8B4FE, 0xEDE9FE],
         // roxo claro: fundo lavanda, texto roxo bem escuro (contraste alto)
         6 => [0xEFE7FB, 0xF8F4FF, 0xE4D7F7, 0xC9B3E8, 0x2A1245, 0x5F4A7A, 0x7C3AED, 0x5B21B6],
+        // Afterimage: âmbar/laranja queimado sobre marrom escuro
+        7 => [0x1A0E06, 0x2A180C, 0x3D2412, 0x5C3A1E, 0xFFE8D1, 0xD9A679, 0xFF8C42, 0xFFD9A0],
+        // Dissolve: teal/água sobre azul-petróleo
+        8 => [0x03181C, 0x06262E, 0x0B3842, 0x14505E, 0xE0FFFB, 0x8FD0D8, 0x2DD4BF, 0xA5F3FC],
+        // Ghostframe: cinza-azulado pálido, quase monocromático
+        9 => [0xE8ECEF, 0xF4F6F8, 0xDCE3E9, 0xB9C6D2, 0x232E38, 0x5A6B7A, 0x5B7A99, 0x33475E],
+        // Interlude: vinho/bordô com dourado (tema da 0.38)
+        10 => [0x1C0510, 0x2E0A1B, 0x421228, 0x631D3D, 0xFFF1E6, 0xD9A7B8, 0xE8B84B, 0xF5D78E],
+        // Static Bloom: verde-ácido sobre oliva escuro
+        11 => [0x111604, 0x1C2408, 0x2A360E, 0x42541A, 0xF4FFD6, 0xB5CC7A, 0xB6F09C, 0xE2FFB0],
         _ => [0x09090D, 0x15141B, 0x24212D, 0x2E2A38, 0xF2F0F5, 0xA7A1B2, 0xC084FC, 0xE9D5FF],
     }
 }
@@ -573,6 +646,33 @@ struct App {
     /// Preset na batida: clipe da música escolhido e alvo do pulso.
     beat_music_clip: Option<usize>,
     beat_pulse_target: Option<usize>,
+    /// Cache do frame do clipe anterior na transição de junção
+    /// da prévia: (id do anterior, tempo quantizado, frame).
+    join_cache: Option<(u64, i64, Frame)>,
+    /// Categoria aberta nas Configurações (lista da esquerda).
+    settings_cat: usize,
+    settings_search: String,
+    /// Estado ao abrir as Configurações, pro Cancelar reverter.
+    settings_backup: Option<SettingsBackup>,
+    /// Duração padrão ao aplicar transição pelo painel TRANSIÇÕES.
+    join_dur: f64,
+    /// Feedback de clique: (posição, quando) do último clique.
+    click_anim: Option<(egui::Pos2, Instant)>,
+}
+
+/// Foto das configurações ao abrir a janela (Cancelar reverte).
+#[derive(Clone, Copy)]
+struct SettingsBackup {
+    theme: u8,
+    accent_rgb: u32,
+    zoom: f32,
+    audio_on: bool,
+    loop_playback: bool,
+    export_hd: bool,
+    export_fps60: bool,
+    export_quality: usize,
+    export_sound: bool,
+    animations: bool,
 }
 
 impl App {
@@ -711,6 +811,12 @@ impl App {
             track_heights: [24.0, 24.0, 62.0, 30.0, 24.0, 24.0],
             beat_music_clip: None,
             beat_pulse_target: None,
+            join_cache: None,
+            settings_cat: 0,
+            settings_search: String::new(),
+            settings_backup: None,
+            join_dur: 0.5,
+            click_anim: None,
         }
     }
 
@@ -861,35 +967,75 @@ impl App {
     /// Novidades da versão: aparece uma vez ao abrir depois de
     /// atualizar (versão guardada ao lado do .exe difere da atual).
     fn release_notes_window(&mut self, ctx: &egui::Context) {
+        let t = window_anim(ctx, "release-notes", self.show_release_notes);
         if !self.show_release_notes {
             return;
         }
+        let screen = ctx.screen_rect();
+        let w = (screen.width() - 48.0).clamp(360.0, 680.0);
+        let h = (screen.height() - 64.0).clamp(320.0, 560.0);
         let mut open = true;
-        egui::Window::new(format!(
-            "{}: v{}",
-            RELEASE_NAME,
-            update::fmt_version(update::APP_VERSION)
-        ))
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.set_min_width(380.0);
-            for line in RELEASE_NOTES {
-                ui.label(format!("• {line}"));
-            }
-            ui.add_space(10.0);
-            let btn = egui::Button::new(
-                egui::RichText::new("Bora editar").strong().color(on_accent()),
-            )
-            .fill(accent())
-            .min_size(egui::vec2(ui.available_width(), 34.0));
-            if ui.add(btn).clicked() {
-                self.dismiss_release_notes();
-            }
-        });
-        if !open {
+        let mut dismiss = false;
+        egui::Window::new("Novidades")
+            .collapsible(false)
+            .resizable(true)
+            .default_size([w, h])
+            .min_size([360.0, 300.0])
+            .max_size([screen.width() - 24.0, screen.height() - 24.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, (1.0 - t) * 14.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_opacity(t);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: v{}",
+                        RELEASE_NAME,
+                        update::fmt_version(update::APP_VERSION)
+                    ))
+                    .size(26.0)
+                    .strong()
+                    .color(text()),
+                );
+                ui.label(
+                    egui::RichText::new("o que mudou nesta atualização")
+                        .color(muted()),
+                );
+                ui.add_space(8.0);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("release-notes-scroll")
+                    .max_height(ui.available_height() - 58.0)
+                    .show(ui, |ui| {
+                        for (category, items) in RELEASE_NOTES {
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new(format!("[ {category} ]"))
+                                    .size(14.0)
+                                    .strong()
+                                    .color(accent_light()),
+                            );
+                            ui.add_space(4.0);
+                            for item in *items {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("-").color(muted()));
+                                    ui.label(egui::RichText::new(*item).size(14.0));
+                                });
+                            }
+                        }
+                        ui.add_space(12.0);
+                    });
+                ui.separator();
+                ui.add_space(6.0);
+                let btn = egui::Button::new(
+                    egui::RichText::new("Bora editar").strong().color(on_accent()),
+                )
+                .fill(accent())
+                .min_size(egui::vec2(ui.available_width(), 36.0));
+                if ui.add(btn).clicked() {
+                    dismiss = true;
+                }
+            });
+        if dismiss || !open {
             self.dismiss_release_notes();
         }
     }
@@ -1749,6 +1895,46 @@ impl App {
         }
         let mut frame = raw.clone();
         effects::process_clip_frame(&mut frame, &clip, *local_t, *timeline_t + self.fx_time_offset, &mut self.fx_state);
+        // transição de junção com o clipe anterior da V1
+        if let Some(idx) = self.project.clips.iter().position(|c| c.id == clip.id) {
+            if let Some(progress) = self.project.join_transition_progress(idx, *local_t) {
+                if let Some(prev_idx) = self.project.prev_base_clip(idx) {
+                    let prev = self.project.clips[prev_idx].clone();
+                    let dur = clip.join_transition_dur.clamp(0.05, 3.0);
+                    let prev_local = (prev.duration() - dur + *local_t).max(0.0);
+                    let quant = (prev_local * 30.0) as i64;
+                    let cached = match &self.join_cache {
+                        Some((id, q, f)) if *id == prev.id && *q == quant => {
+                            Some(f.clone())
+                        }
+                        _ => None,
+                    };
+                    let prev_frame = cached.or_else(|| {
+                        let f = media::extract_frame(&prev, prev_local, frame.w, frame.h);
+                        if let Some(f) = &f {
+                            self.join_cache = Some((prev.id, quant, f.clone()));
+                        }
+                        f
+                    });
+                    if let Some(mut prev_frame) = prev_frame {
+                        let mut st = effects::FxState::default();
+                        effects::process_clip_frame(
+                            &mut prev_frame,
+                            &prev,
+                            prev_local,
+                            *timeline_t - dur + *local_t + self.fx_time_offset,
+                            &mut st,
+                        );
+                        effects::compose_join_transition(
+                            &mut frame,
+                            &prev_frame,
+                            clip.join_transition,
+                            progress,
+                        );
+                    }
+                }
+            }
+        }
         // camadas V2/V3 compostas sobre a base (mesclagem do inspector)
         let t = *timeline_t;
         for idx in self.project.overlays_at(t) {
@@ -2369,8 +2555,29 @@ impl App {
                     });
                     ui.menu_button("Misc", |ui| {
                         ui.set_min_width(240.0);
+                        ui.menu_button("Temas", |ui| {
+                            ui.set_min_width(200.0);
+                            for (i, name) in THEME_NAMES.iter().enumerate() {
+                                let label = if theme() as usize == i {
+                                    format!("● {name}")
+                                } else {
+                                    format!("○ {name}")
+                                };
+                                if ui.button(label).clicked() {
+                                    THEME.store(i as u8, Ordering::Relaxed);
+                                    ACCENT_RGB.store(THEME_ACCENTS[i], Ordering::Relaxed);
+                                    style(ctx);
+                                    save_prefs(ui_zoom());
+                                    ui.close();
+                                }
+                            }
+                        });
                         if ui.button("Verificar atualizações").clicked() {
                             self.check_updates_manual();
+                            ui.close();
+                        }
+                        if ui.button("Novidades desta versão").clicked() {
+                            self.show_release_notes = true;
                             ui.close();
                         }
                         if ui.button("Configurações").clicked() {
@@ -2581,10 +2788,11 @@ impl App {
             .frame(panel_frame(bg()))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    let items: [(&str, &str); 7] = [
+                    let items: [(&str, &str); 8] = [
                         ("", "MÍDIA"),
                         ("", "PRESETS"),
                         ("", "GERAR"),
+                        ("", "TRANSIÇ."),
                         ("", "FERRAM."),
                         ("", "TEXTO"),
                         ("", "EFEITOS"),
@@ -2595,11 +2803,12 @@ impl App {
                             0 => self.left_mode == 0,
                             1 => self.left_mode == 1,
                             2 => self.left_mode == 3,
-                            3 => self.left_mode == 2,
+                            3 => self.left_mode == 4,
+                            4 => self.left_mode == 2,
                             // recolhido, nenhuma aba está "acesa":
                             // clicar em TEXTO/EFEITOS reabre o painel
-                            4 => !self.right_collapsed && self.right_tab == 0,
-                            5 => !self.right_collapsed && self.right_tab == 1,
+                            5 => !self.right_collapsed && self.right_tab == 0,
+                            6 => !self.right_collapsed && self.right_tab == 1,
                             _ => self.settings_open,
                         };
                         let _ = icon;
@@ -2616,9 +2825,10 @@ impl App {
                                 0 => self.left_mode = 0,
                                 1 => self.left_mode = 1,
                                 2 => self.left_mode = 3,
-                                3 => self.left_mode = 2,
-                                4 => self.open_right_tab(ctx, 0),
-                                5 => self.open_right_tab(ctx, 1),
+                                3 => self.left_mode = 4,
+                                4 => self.left_mode = 2,
+                                5 => self.open_right_tab(ctx, 0),
+                                6 => self.open_right_tab(ctx, 1),
                                 _ => self.settings_open = true,
                             }
                         }
@@ -2636,6 +2846,72 @@ impl App {
             .frame(panel_frame(panel()))
             .show(ctx, |ui| {
               egui::ScrollArea::vertical().id_salt("left-scroll").show(ui, |ui| {
+                if self.left_mode == 4 {
+                    section(ui, "TRANSIÇÕES");
+                    ui.label(egui::RichText::new("clica pra aplicar na junção do clipe selecionado com o anterior da V1").small().color(muted()));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Duração");
+                        ui.add(egui::Slider::new(&mut self.join_dur, 0.1..=3.0).suffix("s"));
+                    });
+                    ui.add_space(6.0);
+                    let sel = self.selected.filter(|&i| i < self.project.clips.len());
+                    let current = sel.map(|i| self.project.clips[i].join_transition);
+                    let mut apply: Option<Transition> = None;
+                    for (kind, desc) in [
+                        (Transition::Fade, "crossfade: os dois clipes se misturam"),
+                        (Transition::Wipe, "borda varre da esquerda pra direita"),
+                        (Transition::Slide, "o clipe novo desliza sobre o anterior"),
+                        (Transition::Zoom, "o novo chega ampliado e assenta"),
+                        (Transition::Flash, "clarão branco no meio da junção"),
+                        (Transition::Glitch, "o novo entra glitchado e resolve"),
+                    ] {
+                        let active = current == Some(kind);
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("{}\n{desc}", kind.label()))
+                                .size(12.0)
+                                .color(if active { on_accent() } else { text() }),
+                        )
+                        .fill(if active { accent() } else { panel2() })
+                        .min_size(egui::vec2(ui.available_width(), 46.0));
+                        if ui.add(btn).clicked() {
+                            apply = Some(kind);
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if current.map_or(false, |c| c != Transition::None)
+                        && ui.button("Tirar transição (corte seco)").clicked()
+                    {
+                        apply = Some(Transition::None);
+                    }
+                    if let Some(kind) = apply {
+                        match sel {
+                            Some(i) => {
+                                self.snapshot();
+                                if self.project.set_join_transition(i, kind, self.join_dur) {
+                                    let start = self.project.clip_start(i);
+                                    self.seek(start);
+                                    self.status = if kind == Transition::None {
+                                        "transição removida — corte seco".into()
+                                    } else {
+                                        format!(
+                                            "transição {} de {:.1}s na junção — play pra ver",
+                                            kind.label(),
+                                            self.join_dur
+                                        )
+                                    };
+                                } else {
+                                    self.undo.pop();
+                                    self.status = "seleciona um clipe da V1 que tenha outro antes dele".into();
+                                }
+                            }
+                            None => {
+                                self.status = "seleciona um clipe na timeline pra aplicar a transição".into();
+                            }
+                        }
+                    }
+                    return;
+                }
                 if self.left_mode == 3 {
                     section(ui, "GERAR");
                     ui.label(egui::RichText::new("cria mídia nova e coloca na timeline").small().color(muted()));
@@ -3447,6 +3723,7 @@ impl App {
                     egui::CollapsingHeader::new("Clipe").default_open(true).show(ui, |ui| {
                         let mut restart = false;
                         let mut want_transform = false;
+                        let has_prev_base = self.project.prev_base_clip(sel).is_some();
                         {
                             let clip = &mut self.project.clips[sel];
                             section(ui, "VELOCIDADE");
@@ -3542,23 +3819,36 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label("Transição de entrada");
                                 egui::ComboBox::from_id_salt("transition")
-                                    .selected_text(match clip.transition {
-                                        Transition::None => "nenhuma",
-                                        Transition::Fade => "fade",
-                                        Transition::Flash => "flash",
-                                        Transition::Zoom => "zoom",
-                                        Transition::Glitch => "glitch",
-                                        Transition::Slide => "deslizar",
-                                    })
+                                    .selected_text(clip.transition.label())
                                     .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut clip.transition, Transition::None, "nenhuma");
-                                        ui.selectable_value(&mut clip.transition, Transition::Fade, "fade");
-                                        ui.selectable_value(&mut clip.transition, Transition::Flash, "flash");
-                                        ui.selectable_value(&mut clip.transition, Transition::Zoom, "zoom");
-                                        ui.selectable_value(&mut clip.transition, Transition::Glitch, "glitch");
-                                        ui.selectable_value(&mut clip.transition, Transition::Slide, "deslizar");
+                                        for t in [Transition::None, Transition::Fade, Transition::Flash, Transition::Zoom, Transition::Glitch, Transition::Slide, Transition::Wipe] {
+                                            ui.selectable_value(&mut clip.transition, t, t.label());
+                                        }
                                     });
                             });
+                            // transição na junção com o clipe anterior (0.38)
+                            if clip.track == 0 {
+                                ui.horizontal(|ui| {
+                                    ui.label("Transição com o anterior");
+                                    egui::ComboBox::from_id_salt("join-transition")
+                                        .selected_text(clip.join_transition.label())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut clip.join_transition, Transition::None, "nenhuma (corte seco)");
+                                            for &t in Transition::join_all() {
+                                                ui.selectable_value(&mut clip.join_transition, t, t.label());
+                                            }
+                                        });
+                                });
+                                if clip.join_transition != Transition::None {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Duração da transição");
+                                        ui.add(egui::Slider::new(&mut clip.join_transition_dur, 0.1..=3.0).suffix("s"));
+                                    });
+                                    if !has_prev_base {
+                                        ui.label(egui::RichText::new("este é o primeiro clipe da V1 — a transição vale quando tiver um clipe antes dele").small().color(muted()));
+                                    }
+                                }
+                            }
                             ui.horizontal(|ui| {
                                 ui.label("Enquadramento");
                                 let before = clip.fit;
@@ -3711,6 +4001,79 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label("Tamanho");
                             ui.add(egui::Slider::new(&mut clip.text_size, 20.0..=120.0));
+                        });
+                        // fonte: cybergrunge bitmap ou uma instalada
+                        ui.horizontal(|ui| {
+                            ui.label("Fonte");
+                            let current_name = if clip.text_font.trim().is_empty() {
+                                "cybergrunge".to_string()
+                            } else {
+                                std::path::Path::new(&clip.text_font)
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().replace(['-', '_'], " "))
+                                    .unwrap_or_else(|| clip.text_font.clone())
+                            };
+                            egui::ComboBox::from_id_salt("text-font")
+                                .selected_text(current_name)
+                                .width(190.0)
+                                .height(340.0)
+                                .show_ui(ui, |ui| {
+                                    let search_id = egui::Id::new("font-search");
+                                    let mut query: String = ui
+                                        .memory(|m| m.data.get_temp(search_id))
+                                        .unwrap_or_default();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut query)
+                                                .hint_text("buscar fonte...")
+                                                .desired_width(220.0),
+                                        )
+                                        .changed()
+                                    {
+                                        ui.memory_mut(|m| {
+                                            m.data.insert_temp(search_id, query.clone())
+                                        });
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            clip.text_font.trim().is_empty(),
+                                            "cybergrunge (bitmap)",
+                                        )
+                                        .clicked()
+                                    {
+                                        clip.text_font.clear();
+                                    }
+                                    let q = query.trim().to_lowercase();
+                                    let mut shown = 0;
+                                    for f in crate::font::system_fonts() {
+                                        if shown >= 250 {
+                                            break;
+                                        }
+                                        if !q.is_empty()
+                                            && !f.name.to_lowercase().contains(&q)
+                                        {
+                                            continue;
+                                        }
+                                        shown += 1;
+                                        let path = f.path.to_string_lossy().into_owned();
+                                        if ui
+                                            .selectable_label(
+                                                clip.text_font == path,
+                                                &f.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            clip.text_font = path;
+                                        }
+                                    }
+                                    if shown == 0 {
+                                        ui.label(
+                                            egui::RichText::new("nenhuma fonte encontrada")
+                                                .small()
+                                                .color(muted()),
+                                        );
+                                    }
+                                });
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Posição");
@@ -4490,6 +4853,29 @@ impl App {
                                 ),
                             );
                         }
+                    }
+                }
+                // região da transição de junção no começo do clipe
+                if clip.join_transition != Transition::None && clip.track == 0 {
+                    let tw = (clip.join_transition_dur as f32 * self.zoom)
+                        .min(crect.width());
+                    if tw > 3.0 {
+                        let trect = egui::Rect::from_min_size(
+                            crect.min,
+                            egui::vec2(tw, crect.height()),
+                        );
+                        painter.rect_filled(
+                            trect,
+                            0.0,
+                            egui::Color32::from_rgba_unmultiplied(168, 85, 247, 90),
+                        );
+                        painter.line_segment(
+                            [
+                                egui::pos2(crect.min.x + tw, crect.min.y),
+                                egui::pos2(crect.min.x + tw, crect.max.y),
+                            ],
+                            egui::Stroke::new(1.5_f32, accent_light()),
+                        );
                     }
                 }
                 painter.with_clip_rect(crect).text(
@@ -5456,122 +5842,277 @@ impl App {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
+        let t = window_anim(ctx, "settings", self.settings_open);
         if !self.settings_open {
+            self.settings_backup = None;
             return;
         }
+        // foto do estado ao abrir: Cancelar reverte, OK/Aplicar mantém
+        if self.settings_backup.is_none() {
+            self.settings_backup = Some(SettingsBackup {
+                theme: theme(),
+                accent_rgb: ACCENT_RGB.load(Ordering::Relaxed),
+                zoom: ui_zoom(),
+                audio_on: self.audio_on,
+                loop_playback: self.loop_playback,
+                export_hd: self.export_hd,
+                export_fps60: self.export_fps60,
+                export_quality: self.export_quality,
+                export_sound: EXPORT_SOUND.load(Ordering::Relaxed),
+                animations: animations_on(),
+            });
+        }
+        const CATS: [&str; 5] = [
+            "Geral",
+            "Interface",
+            "Prévia e Exportação",
+            "Atalhos",
+            "Idioma",
+        ];
+        let screen = ctx.screen_rect();
+        let w = (screen.width() - 48.0).clamp(420.0, 880.0);
+        let h = (screen.height() - 64.0).clamp(360.0, 620.0);
         let mut open = true;
+        let mut action: Option<&str> = None;
         egui::Window::new("Configurações")
             .open(&mut open)
-            .resizable(false)
+            .resizable(true)
             .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .default_size([w, h])
+            .min_size([420.0, 340.0])
+            .max_size([screen.width() - 24.0, screen.height() - 24.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, (1.0 - t) * 14.0])
             .show(ctx, |ui| {
-                ui.set_min_width(320.0);
-                section(ui, "TEMA");
-                ui.horizontal_wrapped(|ui| {
-                    for (i, name) in [
-                        (0u8, "Roxo escuro"),
-                        (5, "Roxo profundo"),
-                        (6, "Roxo claro"),
-                        (1, "Claro"),
-                        (2, "Preto puro"),
-                        (3, "Verde terminal"),
-                        (4, "Azul noite"),
-                    ] {
-                        if ui.selectable_label(theme() == i, name).clicked() {
-                            THEME.store(i, Ordering::Relaxed);
-                            style(ctx);
-                            save_prefs(ui_zoom());
-                        }
-                    }
-                });
-                section(ui, "COR DE DESTAQUE");
-                ui.horizontal(|ui| {
-                    for (name, rgb) in [
-                        ("#A855F7", 0xA855F7u32),
-                        ("#FF2EA6", 0xFF2EA6),
-                        ("#22D3EE", 0x22D3EE),
-                        ("#4AFF8C", 0x4AFF8C),
-                        ("#FACC15", 0xFACC15),
-                    ] {
-                        let c = egui::Color32::from_rgb(
-                            (rgb >> 16) as u8,
-                            (rgb >> 8) as u8,
-                            rgb as u8,
-                        );
-                        let btn = egui::Button::new("■").fill(c).min_size(egui::vec2(34.0, 26.0));
-                        if ui.add(btn).on_hover_text(name).clicked() {
-                            ACCENT_RGB.store(rgb, Ordering::Relaxed);
-                            style(ctx);
-                            save_prefs(ui_zoom());
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                section(ui, "INTERFACE");
-                ui.horizontal(|ui| {
-                    ui.label("Zoom da interface");
-                    let mut z = ui_zoom();
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut z, 0.6..=1.8)
-                                .suffix("x")
-                                .step_by(0.05),
-                        )
-                        .changed()
-                    {
-                        set_ui_zoom(ctx, z);
-                    }
-                });
-                ui.label(egui::RichText::new("atalho: Ctrl + scroll do mouse").small().color(muted()));
-                section(ui, "PRÉVIA E EXPORTAÇÃO");
-                ui.checkbox(&mut self.audio_on, "áudio da prévia ligado");
-                ui.checkbox(&mut self.loop_playback, "loop na timeline");
-                ui.checkbox(&mut self.export_hd, "exportar em HD (1080p)");
-                ui.checkbox(&mut self.export_fps60, "exportar em 60 fps");
-                let mut som_export = EXPORT_SOUND.load(Ordering::Relaxed);
-                if ui.checkbox(&mut som_export, "som ao terminar de exportar").changed() {
-                    EXPORT_SOUND.store(som_export, Ordering::Relaxed);
-                    save_prefs(ui_zoom());
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Qualidade");
-                    for (i, name) in ["Alta", "Normal", "Leve"].iter().enumerate() {
-                        if ui.selectable_label(self.export_quality == i, *name).clicked() {
-                            self.export_quality = i;
-                        }
-                    }
-                });
-                section(ui, "ATALHOS");
-                for line in [
-                    "Espaço — play / pause",
-                    "J / K / L — ré / pausa / play (J e L repetidos aceleram 2x, 4x)",
-                    "S — lâmina de corte (clica no clipe) · Shift+S — cortar no playhead",
-                    "V ou Esc — voltar pra selecionar",
-                    "Ctrl+T — transformar mídia",
-                    "Ctrl+Z — desfazer · Delete — apagar clipe",
-                    "Ctrl+D — duplicar · Ctrl+Shift+D — duplicar vinculado",
-                    "Ctrl+G — agrupar selecionados (Ctrl+clique marca)",
-                    "Setas — navegar 1s (Shift = 5s)",
-                    "Ctrl+V — colar imagem ou caminho",
-                    "Ctrl+scroll — zoom da interface",
-                ] {
-                    ui.label(egui::RichText::new(line).small());
-                }
-                section(ui, "IDIOMA");
-                ui.label("Português (BR)");
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(
-                        "cybergrunge video — DARK. RAW. PRECISE.",
-                    )
-                    .color(muted()),
+                ui.set_opacity(t);
+                // busca filtra as categorias (vibe Illustrator)
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings_search)
+                        .hint_text("Preferências de pesquisa")
+                        .desired_width(240.0),
                 );
-                if ui.button("APLICAR").clicked() {
+                ui.add_space(8.0);
+                let body_h = (ui.available_height() - 52.0).max(180.0);
+                ui.horizontal_top(|ui| {
+                    // lista de categorias à esquerda
+                    ui.vertical(|ui| {
+                        ui.set_width(200.0);
+                        ui.set_height(body_h);
+                        let query = self.settings_search.trim().to_lowercase();
+                        for (i, name) in CATS.iter().enumerate() {
+                            if !query.is_empty()
+                                && !name.to_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
+                            let selected = self.settings_cat == i;
+                            let btn = egui::Button::new(
+                                egui::RichText::new(*name).color(
+                                    if selected { on_accent() } else { text() },
+                                ),
+                            )
+                            .fill(if selected { accent() } else { panel2() })
+                            .min_size(egui::vec2(196.0, 30.0));
+                            if ui.add(btn).clicked() {
+                                self.settings_cat = i;
+                            }
+                            ui.add_space(3.0);
+                        }
+                    });
+                    ui.separator();
+                    // painel da categoria, com rolagem própria:
+                    // nada fica cortado fora da janela
+                    ui.vertical(|ui| {
+                        ui.set_height(body_h);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-scroll")
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(CATS[self.settings_cat])
+                                        .size(17.0)
+                                        .strong(),
+                                );
+                                ui.add_space(8.0);
+                                match self.settings_cat {
+                                    0 => {
+                                        ui.label("cybergrunge video — editor de vídeo estilo CapCut/Clipchamp, cheio de distorção.");
+                                        ui.add_space(6.0);
+                                        ui.label(format!(
+                                            "Versão: {} v{}",
+                                            RELEASE_NAME,
+                                            update::fmt_version(update::APP_VERSION)
+                                        ));
+                                        ui.label(egui::RichText::new("DARK. RAW. PRECISE.").color(muted()));
+                                        ui.add_space(10.0);
+                                        if ui.button("Ver novidades desta versão").clicked() {
+                                            self.show_release_notes = true;
+                                        }
+                                        ui.label(egui::RichText::new("Tema fica em Misc > Temas, na barra de cima.").small().color(muted()));
+                                    }
+                                    1 => {
+                                        section(ui, "COR DE DESTAQUE");
+                                        ui.horizontal(|ui| {
+                                            for (name, rgb) in [
+                                                ("#A855F7", 0xA855F7u32),
+                                                ("#FF2EA6", 0xFF2EA6),
+                                                ("#22D3EE", 0x22D3EE),
+                                                ("#4AFF8C", 0x4AFF8C),
+                                                ("#FACC15", 0xFACC15),
+                                            ] {
+                                                let c = egui::Color32::from_rgb(
+                                                    (rgb >> 16) as u8,
+                                                    (rgb >> 8) as u8,
+                                                    rgb as u8,
+                                                );
+                                                let btn = egui::Button::new("■")
+                                                    .fill(c)
+                                                    .min_size(egui::vec2(38.0, 28.0));
+                                                if ui.add(btn).on_hover_text(name).clicked() {
+                                                    ACCENT_RGB.store(rgb, Ordering::Relaxed);
+                                                    style(ctx);
+                                                    save_prefs(ui_zoom());
+                                                }
+                                            }
+                                        });
+                                        section(ui, "INTERFACE");
+                                        ui.horizontal(|ui| {
+                                            ui.label("Zoom da interface");
+                                            let mut z = ui_zoom();
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut z, 0.6..=1.8)
+                                                        .suffix("x")
+                                                        .step_by(0.05),
+                                                )
+                                                .changed()
+                                            {
+                                                set_ui_zoom(ctx, z);
+                                            }
+                                        });
+                                        ui.label(egui::RichText::new("atalho: Ctrl + scroll do mouse").small().color(muted()));
+                                        let mut anim = animations_on();
+                                        if ui
+                                            .checkbox(&mut anim, "animações da interface (abrir janelas, clique)")
+                                            .changed()
+                                        {
+                                            ANIMATIONS.store(anim, Ordering::Relaxed);
+                                            style(ctx);
+                                            save_prefs(ui_zoom());
+                                        }
+                                    }
+                                    2 => {
+                                        ui.checkbox(&mut self.audio_on, "áudio da prévia ligado");
+                                        ui.checkbox(&mut self.loop_playback, "loop na timeline");
+                                        ui.checkbox(&mut self.export_hd, "exportar em HD (1080p)");
+                                        ui.checkbox(&mut self.export_fps60, "exportar em 60 fps");
+                                        let mut som_export =
+                                            EXPORT_SOUND.load(Ordering::Relaxed);
+                                        if ui
+                                            .checkbox(&mut som_export, "som ao terminar de exportar")
+                                            .changed()
+                                        {
+                                            EXPORT_SOUND.store(som_export, Ordering::Relaxed);
+                                            save_prefs(ui_zoom());
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.label("Qualidade");
+                                            for (i, name) in
+                                                ["Alta", "Normal", "Leve"].iter().enumerate()
+                                            {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.export_quality == i,
+                                                        *name,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.export_quality = i;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    3 => {
+                                        for line in [
+                                            "Espaço — play / pause",
+                                            "J / K / L — ré / pausa / play (J e L repetidos aceleram 2x, 4x)",
+                                            "S — lâmina de corte (clica no clipe) · Shift+S — cortar no playhead",
+                                            "V ou Esc — voltar pra selecionar",
+                                            "Ctrl+T — transformar mídia",
+                                            "Ctrl+Z — desfazer · Delete — apagar clipe",
+                                            "Ctrl+D — duplicar · Ctrl+Shift+D — duplicar vinculado",
+                                            "Ctrl+G — agrupar selecionados (Ctrl+clique marca)",
+                                            "Setas — navegar 1s (Shift = 5s)",
+                                            "Ctrl+V — colar imagem ou caminho",
+                                            "Ctrl+scroll — zoom da interface",
+                                        ] {
+                                            ui.label(line);
+                                            ui.add_space(3.0);
+                                        }
+                                    }
+                                    _ => {
+                                        ui.label("Português (BR)");
+                                        ui.label(egui::RichText::new("outros idiomas ainda não — a interface é em português.").small().color(muted()));
+                                    }
+                                }
+                            });
+                    });
+                });
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("OK").min_size(egui::vec2(96.0, 32.0)))
+                        .clicked()
+                    {
+                        action = Some("ok");
+                    }
+                    if ui
+                        .add(egui::Button::new("Cancelar").min_size(egui::vec2(96.0, 32.0)))
+                        .clicked()
+                    {
+                        action = Some("cancel");
+                    }
+                    if ui
+                        .add(egui::Button::new("Aplicar").min_size(egui::vec2(96.0, 32.0)))
+                        .clicked()
+                    {
+                        action = Some("apply");
+                    }
+                });
+            });
+        match action {
+            Some("cancel") => {
+                if let Some(b) = self.settings_backup.take() {
+                    THEME.store(b.theme, Ordering::Relaxed);
+                    ACCENT_RGB.store(b.accent_rgb, Ordering::Relaxed);
+                    EXPORT_SOUND.store(b.export_sound, Ordering::Relaxed);
+                    ANIMATIONS.store(b.animations, Ordering::Relaxed);
+                    self.audio_on = b.audio_on;
+                    self.loop_playback = b.loop_playback;
+                    self.export_hd = b.export_hd;
+                    self.export_fps60 = b.export_fps60;
+                    self.export_quality = b.export_quality;
+                    set_ui_zoom(ctx, b.zoom);
+                    style(ctx);
+                    save_prefs(b.zoom);
+                }
+                self.settings_open = false;
+            }
+            Some("apply") => {
+                // mantém e tira foto nova (Cancelar depois reverte até aqui)
+                self.settings_backup = None;
+                save_prefs(ui_zoom());
+            }
+            Some(_) => {
+                self.settings_backup = None;
+                save_prefs(ui_zoom());
+                self.settings_open = false;
+            }
+            None => {
+                if !open {
+                    self.settings_backup = None;
                     self.settings_open = false;
                 }
-            });
-        self.settings_open = open;
+            }
+        }
     }
 
     /// Tela inicial NOISE (referência): New Project / Open / Settings / Quit.
@@ -6008,6 +6549,18 @@ fn color_wheel(ui: &mut egui::Ui, params: &mut [f32; 3]) {
     );
 }
 
+/// Progresso 0..1 da abertura de uma janela (fade + subida leve).
+/// Chamar todo frame com o estado aberto/fechado; com animações
+/// desligadas nas Configurações, devolve 1 na hora.
+fn window_anim(ctx: &egui::Context, id: &str, open: bool) -> f32 {
+    if !animations_on() {
+        // mantém o estado interno coerente pra religar sem salto
+        let _ = ctx.animate_bool_with_time(egui::Id::new(("window-anim", id)), open, 0.0);
+        return if open { 1.0 } else { 0.0 };
+    }
+    ctx.animate_bool_with_time(egui::Id::new(("window-anim", id)), open, 0.18)
+}
+
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
     ui.label(
@@ -6037,6 +6590,46 @@ fn open_folder(path: &std::path::Path) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // feedback de clique: anel expandindo onde clicou
+        if animations_on() {
+            if let Some(pos) = ctx.input(|i| {
+                if i.pointer.primary_clicked() {
+                    i.pointer.interact_pos()
+                } else {
+                    None
+                }
+            }) {
+                self.click_anim = Some((pos, Instant::now()));
+            }
+            if let Some((pos, at)) = self.click_anim {
+                let k = at.elapsed().as_secs_f32() / 0.28;
+                if k >= 1.0 {
+                    self.click_anim = None;
+                } else {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("click-anim"),
+                    ));
+                    let alpha = ((1.0 - k) * 160.0) as u8;
+                    painter.circle_stroke(
+                        pos,
+                        4.0 + k * 16.0,
+                        egui::Stroke::new(
+                            1.6_f32,
+                            egui::Color32::from_rgba_unmultiplied(
+                                accent().r(),
+                                accent().g(),
+                                accent().b(),
+                                alpha,
+                            ),
+                        ),
+                    );
+                    ctx.request_repaint();
+                }
+            }
+        } else {
+            self.click_anim = None;
+        }
         if !self.initial_files.is_empty() {
             let files = std::mem::take(&mut self.initial_files);
             self.add_files(files);
@@ -6202,7 +6795,7 @@ fn style(ctx: &egui::Context) {
     style.spacing.slider_width = 190.0;
     style.spacing.scroll.bar_width = 10.0;
     style.spacing.scroll.floating = false;
-    style.animation_time = 0.12;
+    style.animation_time = if animations_on() { 0.12 } else { 0.0 };
     style.text_styles.insert(
         egui::TextStyle::Heading,
         egui::FontId::proportional(20.0),
@@ -6361,7 +6954,10 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod prefs_tests {
-    use super::{clamp_ui_zoom, loop_wrap, on_accent_for, snap_blade_time, zoom_after, Prefs};
+    use super::{
+        clamp_ui_zoom, loop_wrap, on_accent_for, palette_for, snap_blade_time, zoom_after,
+        Prefs, THEME_ACCENTS, THEME_NAMES,
+    };
     use crate::model::{Clip, MediaKind, Project};
 
     #[test]
@@ -6372,6 +6968,7 @@ mod prefs_tests {
         let prefs: Prefs = serde_json::from_str(old).unwrap();
         assert!(!prefs.right_collapsed);
         assert!(prefs.export_sound);
+        assert!(prefs.animations);
         assert_eq!(prefs.theme, 5);
     }
 
@@ -6389,6 +6986,86 @@ mod prefs_tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
         assert!(!back.export_sound);
+    }
+
+    #[test]
+    fn animacoes_desligadas_sobrevivem_ao_roundtrip() {
+        let prefs = Prefs { animations: false, ..Prefs::default() };
+        let text = serde_json::to_string(&prefs).unwrap();
+        let back: Prefs = serde_json::from_str(&text).unwrap();
+        assert!(!back.animations);
+    }
+
+    #[test]
+    fn todos_os_temas_tem_contraste_legivel() {
+        fn lum(v: u32) -> f32 {
+            let f = |c: u32| {
+                let c = c as f32 / 255.0;
+                if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f((v >> 16) & 0xFF)
+                + 0.7152 * f((v >> 8) & 0xFF)
+                + 0.0722 * f(v & 0xFF)
+        }
+        fn ratio(a: u32, b: u32) -> f32 {
+            let (hi, lo) = if lum(a) > lum(b) {
+                (lum(a), lum(b))
+            } else {
+                (lum(b), lum(a))
+            };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        assert_eq!(THEME_NAMES.len(), 12);
+        for i in 0..12u8 {
+            let p = palette_for(i);
+            let (bg, panel, _p2, _border, text_c, muted_c, accent_light, _lav) =
+                (p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+            assert!(
+                ratio(text_c, panel) > 4.5,
+                "{} texto/painel {:.2}",
+                THEME_NAMES[i as usize],
+                ratio(text_c, panel)
+            );
+            assert!(
+                ratio(text_c, bg) > 4.5,
+                "{} texto/fundo {:.2}",
+                THEME_NAMES[i as usize],
+                ratio(text_c, bg)
+            );
+            assert!(
+                ratio(muted_c, panel) > 3.0,
+                "{} muted/painel {:.2}",
+                THEME_NAMES[i as usize],
+                ratio(muted_c, panel)
+            );
+            assert!(
+                ratio(accent_light, panel) > 3.0,
+                "{} accent_light/painel {:.2}",
+                THEME_NAMES[i as usize],
+                ratio(accent_light, panel)
+            );
+            // texto sobre o accent do tema (seleção/aba ativa)
+            let accent = THEME_ACCENTS[i as usize];
+            let fg = on_accent_for(egui::Color32::from_rgb(
+                (accent >> 16) as u8,
+                (accent >> 8) as u8,
+                accent as u8,
+            ));
+            let fg_rgb = ((fg.r() as u32) << 16) | ((fg.g() as u32) << 8) | fg.b() as u32;
+            assert!(
+                ratio(fg_rgb, accent) > 3.0,
+                "{} on_accent/accent {:.2}",
+                THEME_NAMES[i as usize],
+                ratio(fg_rgb, accent)
+            );
+        }
+        // os cinco novos têm identidade própria (fundos distintos)
+        let bgs: Vec<u32> = (7..12u8).map(|i| palette_for(i)[0]).collect();
+        for a in 0..bgs.len() {
+            for b in a + 1..bgs.len() {
+                assert_ne!(bgs[a], bgs[b]);
+            }
+        }
     }
 
     #[test]

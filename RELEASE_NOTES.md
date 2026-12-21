@@ -6,7 +6,32 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Violetcut: 0.37.09 — atual
+## Interlude: 0.38 — atual
+
+[ TRANSIÇÕES ]
+
+- Adicionadas transições entre clipes: crossfade, wipe, deslizar,
+  zoom, flash e glitch, com duração ajustável
+- Adicionado espaço TRANSIÇÕES nos botões da lateral esquerda
+
+[ TEXTO ]
+
+- Adicionadas fontes reais instaladas no computador ao texto e à
+  legenda
+
+[ INTERFACE ]
+
+- Janela de novidades maior, com as mudanças por categoria
+- Configurações refeitas no estilo Illustrator, sem cortar
+- Adicionadas animações ao abrir janelas e clicar, desativáveis
+  nas configurações
+
+[ TEMAS ]
+
+- Adicionados 5 temas novos em Misc: Afterimage, Dissolve,
+  Ghostframe, Interlude e Static Bloom
+
+### Violetcut: 0.37.09
 
 [ REPRODUÇÃO ]
 

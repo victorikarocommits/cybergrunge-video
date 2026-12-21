@@ -2,9 +2,9 @@
 //! com FFmpeg, aplica os efeitos em Rust frame a frame e manda pro
 //! encoder. Formatos: MP4, WebM, GIF animado e MP3 (só áudio).
 
-use crate::effects::{blend_frames, process_clip_frame, Frame, FxState};
+use crate::effects::{blend_frames, compose_join_transition, process_clip_frame, Frame, FxState};
 use crate::media::{decode_command, hide_console, speed_chain, tool_path, DecodeSpec};
-use crate::model::{MediaKind, Project};
+use crate::model::{Clip, MediaKind, Project, Transition};
 use rayon::prelude::*;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -333,7 +333,27 @@ pub fn export(
     let mut timeline_start = 0.0f64;
     let mut failure: Option<String> = None;
 
-    'clips: for clip in project.clips.iter().filter(|c| c.track == 0) {
+    let base_indices: Vec<usize> = project
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.track == 0)
+        .map(|(i, _)| i)
+        .collect();
+    'clips: for (base_pos, &clip_idx) in base_indices.iter().enumerate() {
+        let clip = &project.clips[clip_idx];
+        // transição de junção: stream do fim do clipe anterior
+        let mut join_stream: Option<JoinStream> = None;
+        if clip.join_transition != Transition::None && base_pos > 0 {
+            let prev = &project.clips[base_indices[base_pos - 1]];
+            join_stream = JoinStream::open(
+                prev.clone(),
+                clip.join_transition_dur.clamp(0.05, 3.0),
+                w,
+                h,
+                fps,
+            );
+        }
         let expected = ((clip.duration() * fps as f64).round() as u64).max(1);
         let mut decoder = match spawn_cycle(clip, w, h, fps, true) {
             Ok(d) => d,
@@ -416,6 +436,22 @@ pub fn export(
             }
             for (j, frame) in frames.iter_mut().enumerate() {
                 let local_t = (k + j as u64) as f64 / fps as f64;
+                if let Some(progress) =
+                    project.join_transition_progress(clip_idx, local_t)
+                {
+                    if let Some(stream) = &mut join_stream {
+                        if let Some(prev_frame) =
+                            stream.frame_at(local_t, timeline_start)
+                        {
+                            compose_join_transition(
+                                frame,
+                                &prev_frame,
+                                clip.join_transition,
+                                progress,
+                            );
+                        }
+                    }
+                }
                 overlays.composite(project, frame, timeline_start + local_t);
                 if enc_stdin.write_all(&frame.data).is_err() {
                     failure = Some("encoder fechou no meio da exportação".into());
@@ -464,6 +500,89 @@ pub fn export(
         return Err(format!("FFmpeg falhou na exportação: {tail}"));
     }
     Ok(opts.output.clone())
+}
+
+/// Stream do fim do clipe anterior pra transição de junção:
+/// decodifica sequencialmente o trecho final dele (a janela da
+/// transição) e processa igual ao clipe original.
+struct JoinStream {
+    child: std::process::Child,
+    stdout: std::process::ChildStdout,
+    prev: Clip,
+    state: FxState,
+    /// tempo local do clipe anterior do próximo frame a ler
+    next_local: f64,
+    dur: f64,
+    w: u32,
+    h: u32,
+    fps: u32,
+    last: Option<Frame>,
+}
+
+impl JoinStream {
+    fn open(prev: Clip, dur: f64, w: u32, h: u32, fps: u32) -> Option<Self> {
+        let start_local = (prev.duration() - dur).max(0.0);
+        let spec = DecodeSpec {
+            clip: &prev,
+            source_start: prev.source_time_at(start_local),
+            source_len: Some(dur * prev.speed.max(0.05) + 0.5),
+            w,
+            h,
+            fps_src: fps as f64 / prev.speed.max(0.05),
+            frames: None,
+            reverse: false,
+        };
+        let mut child = decode_command(&spec).spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        Some(Self {
+            child,
+            stdout,
+            prev,
+            state: FxState::default(),
+            next_local: start_local,
+            dur,
+            w,
+            h,
+            fps,
+            last: None,
+        })
+    }
+
+    /// Frame processado do clipe anterior correspondente ao
+    /// tempo local do clipe que entra (0 = começo da transição).
+    fn frame_at(&mut self, local_t: f64, timeline_start: f64) -> Option<Frame> {
+        let target = (self.prev.duration() - self.dur + local_t).max(0.0);
+        let frame_bytes = (self.w * self.h * 4) as usize;
+        while self.next_local <= target + 0.001 {
+            let mut buf = vec![0u8; frame_bytes];
+            match self.stdout.read_exact(&mut buf) {
+                Ok(()) => {
+                    self.last = Some(Frame { w: self.w, h: self.h, data: buf });
+                    self.next_local += 1.0 / self.fps as f64;
+                }
+                // fim do trecho (loop/reverso na borda): segura o
+                // último frame até a transição acabar
+                Err(_) => break,
+            }
+        }
+        let mut frame = self.last.clone()?;
+        let prev_local = target.min(self.prev.duration());
+        process_clip_frame(
+            &mut frame,
+            &self.prev,
+            prev_local,
+            timeline_start - self.dur + local_t,
+            &mut self.state,
+        );
+        Some(frame)
+    }
+}
+
+impl Drop for JoinStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Stream de decodificação de uma camada V2/V3 durante a exportação.
