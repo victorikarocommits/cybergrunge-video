@@ -3,7 +3,7 @@
 //! encoder. Formatos: MP4, WebM, GIF animado e MP3 (só áudio).
 
 use crate::effects::{blend_frames, process_clip_frame, Frame, FxState};
-use crate::media::{atempo_chain, decode_command, hide_console, tool_path, DecodeSpec};
+use crate::media::{decode_command, hide_console, speed_chain, tool_path, DecodeSpec};
 use crate::model::{MediaKind, Project};
 use rayon::prelude::*;
 use std::io::{Read, Write};
@@ -98,14 +98,30 @@ pub fn spawn_export(
 /// Filtro de áudio: corta, inverte se pedir, ajusta velocidade/volume
 /// e concatena os clipes. Retorna (filter_complex, label de saída).
 fn audio_chain(clip: &crate::model::Clip) -> Vec<String> {
+    // esticado além da fonte: corta o trecho [in, fim da fonte),
+    // repete com aloop e apara no tamanho total do clipe
+    let seg_end = if clip.is_looping() {
+        clip.source_duration
+    } else {
+        clip.out_sec
+    };
     let mut chain = vec![
-        format!("atrim=start={:.3}:end={:.3}", clip.in_sec, clip.out_sec),
+        format!("atrim=start={:.3}:end={:.3}", clip.in_sec, seg_end),
         "asetpts=PTS-STARTPTS".to_string(),
     ];
     if clip.reverse {
         chain.push("areverse".to_string());
     }
-    chain.extend(atempo_chain(clip.speed));
+    if clip.is_looping() {
+        chain.push("aloop=loop=-1:size=2147483647".to_string());
+        chain.push(format!(
+            "atrim=start={:.3}:end={:.3}",
+            clip.loop_phase,
+            clip.loop_phase + (clip.out_sec - clip.in_sec)
+        ));
+        chain.push("asetpts=PTS-STARTPTS".to_string());
+    }
+    chain.extend(speed_chain(clip.speed, clip.pitch_follow));
     // ajuste de áudio: EQ 3 bandas, compressor, tirar ruído, normalizar
     if clip.eq[0].abs() > 0.1 {
         chain.push(format!("bass=g={:.1}", clip.eq[0]));
@@ -276,6 +292,40 @@ pub fn export(
         s
     });
 
+    // abre o decoder de um ciclo do clipe: com loop, cada ciclo é
+    // só o trecho [in, fim da fonte) e o decoder reabre no in
+    fn spawn_cycle(
+        clip: &crate::model::Clip,
+        w: u32,
+        h: u32,
+        fps: u32,
+        first: bool,
+    ) -> std::io::Result<std::process::Child> {
+        let seg = clip
+            .loop_segment_len()
+            .filter(|_| clip.is_looping() || clip.kind == MediaKind::Gif);
+        // primeiro ciclo pode começar no meio do trecho (fase do
+        // corte); os seguintes repetem o trecho inteiro do in
+        let (source_start, source_len) = match seg {
+            Some(seg) if first && clip.loop_phase > 0.001 => {
+                (clip.source_time_at(0.0), seg - clip.loop_phase.rem_euclid(seg))
+            }
+            Some(seg) => (clip.in_sec, seg),
+            None => (clip.in_sec, clip.out_sec - clip.in_sec),
+        };
+        let spec = DecodeSpec {
+            clip,
+            source_start,
+            source_len: Some(source_len),
+            w,
+            h,
+            fps_src: fps as f64 / clip.speed.max(0.05),
+            frames: None,
+            reverse: clip.reverse && clip.kind != MediaKind::Image,
+        };
+        decode_command(&spec).spawn()
+    }
+
     let mut overlays = OverlayStreams::new(w, h, fps);
     // ---- frames clipe a clipe
     let frame_bytes = (w * h * 4) as usize;
@@ -285,17 +335,7 @@ pub fn export(
 
     'clips: for clip in project.clips.iter().filter(|c| c.track == 0) {
         let expected = ((clip.duration() * fps as f64).round() as u64).max(1);
-        let spec = DecodeSpec {
-            clip,
-            source_start: clip.in_sec,
-            source_len: Some(clip.out_sec - clip.in_sec),
-            w,
-            h,
-            fps_src: fps as f64 / clip.speed.max(0.05),
-            frames: None,
-            reverse: clip.reverse && clip.kind != MediaKind::Image,
-        };
-        let mut decoder = match decode_command(&spec).spawn() {
+        let mut decoder = match spawn_cycle(clip, w, h, fps, true) {
             Ok(d) => d,
             Err(e) => {
                 failure = Some(format!("não decodifiquei {}: {e}", clip.name));
@@ -321,18 +361,46 @@ pub fn export(
             let mut frames: Vec<Frame> = Vec::with_capacity(n);
             for _ in 0..n {
                 let mut buf = vec![0u8; frame_bytes];
-                match dec_out.read_exact(&mut buf) {
-                    Ok(()) => last = Some(buf.clone()),
-                    Err(_) => match &last {
-                        Some(prev) => buf = prev.clone(),
-                        None => {
-                            failure = Some(format!(
-                                "não consegui ler frames de {} (arquivo existe?)",
-                                clip.name
-                            ));
-                            break 'clips;
+                // fim do trecho com loop: reabre o decoder no in
+                // e o vídeo repete (esticado além da fonte)
+                let mut restarts = 0;
+                loop {
+                    match dec_out.read_exact(&mut buf) {
+                        Ok(()) => {
+                            last = Some(buf.clone());
+                            break;
                         }
-                    },
+                        Err(_) => {
+                            let repeats =
+                                clip.is_looping() || clip.kind == MediaKind::Gif;
+                            if repeats && last.is_some() && restarts < 3 {
+                                restarts += 1;
+                                let _ = decoder.kill();
+                                let _ = decoder.wait();
+                                match spawn_cycle(clip, w, h, fps, false) {
+                                    Ok(mut d) => {
+                                        dec_out = d.stdout.take().unwrap();
+                                        decoder = d;
+                                        continue;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            match &last {
+                                Some(prev) => buf = prev.clone(),
+                                None => {
+                                    failure = Some(format!(
+                                        "não consegui ler frames de {} (arquivo existe?)",
+                                        clip.name
+                                    ));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if failure.is_some() {
+                    break 'clips;
                 }
                 frames.push(Frame { w, h, data: buf });
             }
@@ -426,10 +494,20 @@ impl OverlayStreams {
             let clip = &project.clips[idx];
             let local = t - clip.start_time;
             if !self.streams.contains_key(&clip.id) {
+                let seg = clip
+                    .loop_segment_len()
+                    .filter(|_| clip.is_looping() || clip.kind == MediaKind::Gif);
+                let (source_start, source_len) = match seg {
+                    Some(seg) if clip.loop_phase > 0.001 => {
+                        (clip.source_time_at(0.0), seg - clip.loop_phase.rem_euclid(seg))
+                    }
+                    Some(seg) => (clip.in_sec, seg),
+                    None => (clip.in_sec, clip.out_sec - clip.in_sec),
+                };
                 let spec = DecodeSpec {
                     clip,
-                    source_start: clip.in_sec,
-                    source_len: Some(clip.out_sec - clip.in_sec),
+                    source_start,
+                    source_len: Some(source_len),
                     w: self.w,
                     h: self.h,
                     fps_src: self.fps as f64 / clip.speed.max(0.05),
@@ -454,6 +532,7 @@ impl OverlayStreams {
             let Some(stream) = self.streams.get_mut(&clip.id) else { continue };
             // avança o stream até o tempo pedido (sem abrir FFmpeg novo)
             let frame_bytes = (self.w * self.h * 4) as usize;
+            let mut restarts = 0;
             while stream.next_local <= local + 0.001 {
                 let mut buf = vec![0u8; frame_bytes];
                 match stream.stdout.read_exact(&mut buf) {
@@ -461,7 +540,42 @@ impl OverlayStreams {
                         stream.last = Some(Frame { w: self.w, h: self.h, data: buf });
                         stream.next_local += 1.0 / self.fps as f64;
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        // fim do trecho com loop: reabre no in e repete
+                        let repeats = clip.is_looping() || clip.kind == MediaKind::Gif;
+                        if !repeats
+                            || stream.last.is_none()
+                            || restarts >= 3
+                            || stream.next_local >= clip.duration() - 0.001
+                        {
+                            break;
+                        }
+                        restarts += 1;
+                        let _ = stream.child.kill();
+                        let _ = stream.child.wait();
+                        let seg = clip.loop_segment_len().unwrap_or(clip.out_sec - clip.in_sec);
+                        let spec = DecodeSpec {
+                            clip,
+                            source_start: clip.in_sec,
+                            source_len: Some(seg),
+                            w: self.w,
+                            h: self.h,
+                            fps_src: self.fps as f64 / clip.speed.max(0.05),
+                            frames: None,
+                            reverse: clip.reverse && clip.kind != MediaKind::Image,
+                        };
+                        match decode_command(&spec).spawn() {
+                            Ok(mut child) => {
+                                if let Some(stdout) = child.stdout.take() {
+                                    stream.stdout = stdout;
+                                    stream.child = child;
+                                } else {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
             if let Some(last) = &stream.last {

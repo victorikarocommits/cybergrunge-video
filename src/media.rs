@@ -288,8 +288,8 @@ pub fn decode_command(spec: &DecodeSpec) -> Command {
 pub fn thumbnail(clip: &Clip) -> Option<Frame> {
     let at = match clip.kind {
         MediaKind::Image => 0.0,
-        MediaKind::Audio => (clip.in_sec + 1.0).min(clip.out_sec),
-        _ => clip.in_sec + (clip.out_sec - clip.in_sec).min(2.0) / 2.0,
+        // com loop, a miniatura fica dentro do trecho que repete
+        _ => clip.source_time_at(1.0_f64.min(clip.duration() / 2.0)),
     };
     let spec = DecodeSpec {
         clip,
@@ -308,7 +308,7 @@ pub fn thumbnail(clip: &Clip) -> Option<Frame> {
             let (amp, bands) = visualizer_levels(
                 &clip.path,
                 clip.in_sec,
-                clip.out_sec - clip.in_sec,
+                clip.loop_segment_len().unwrap_or(clip.out_sec - clip.in_sec),
                 at - clip.in_sec,
             );
             crate::effects::draw_visualizer(
@@ -352,7 +352,7 @@ pub fn extract_frame_png(clip: &Clip, source_t: f64, w: u32, h: u32, out: &Path)
         let (amp, bands) = visualizer_levels(
             &clip.path,
             clip.in_sec,
-            clip.out_sec - clip.in_sec,
+            clip.loop_segment_len().unwrap_or(clip.out_sec - clip.in_sec),
             source_t - clip.in_sec,
         );
         crate::effects::draw_visualizer(
@@ -436,6 +436,9 @@ fn preview_thread(cmd_rx: Receiver<PreviewCmd>, frame_tx: SyncSender<PreviewFram
 }
 
 /// Roda um stream de prévia. Retorna o próximo comando se foi interrompido.
+/// Clipe esticado além da fonte (loop): quando o decoder chega no
+/// fim do trecho, reabre no in_sec e repete — é assim que um vídeo
+/// de 6s esticado até 2min toca o mesmo trecho várias vezes.
 #[allow(clippy::too_many_arguments)]
 fn run_preview_stream(
     cmd_rx: &Receiver<PreviewCmd>,
@@ -448,65 +451,49 @@ fn run_preview_stream(
     h: u32,
     playing: bool,
 ) -> Option<PreviewCmd> {
-    let remaining_source = (clip.out_sec - source_start).max(0.05);
-    let spec = DecodeSpec {
-        clip,
-        source_start,
-        // imagem/GIF podem tocar além do "fim" (loop/estática); vídeo/áudio param no corte
-        source_len: match clip.kind {
-            MediaKind::Video | MediaKind::Audio => Some(remaining_source),
-            MediaKind::Image | MediaKind::Gif => None,
-        },
-        w,
-        h,
-        fps_src: 30.0 / clip.speed.max(0.05),
-        frames: if playing { None } else { Some(1) },
-        reverse: false,
-    };
-    let mut child = decode_command(&spec).spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
     let frame_bytes = (w * h * 4) as usize;
     let started = Instant::now();
     let mut i: u64 = 0;
-    let result = loop {
-        let mut buf = vec![0u8; frame_bytes];
-        if stdout.read_exact(&mut buf).is_err() {
-            break None;
-        }
-        if playing {
-            let deadline = started + Duration::from_secs_f64(i as f64 / 30.0);
-            loop {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                match cmd_rx.recv_timeout((deadline - now).min(Duration::from_millis(10))) {
-                    Ok(c) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Some(c);
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(_) => {
-                        let _ = child.kill();
-                        return None;
-                    }
-                }
+    let mut cycle_start = source_start;
+    'cycles: loop {
+        let local_now = local_start + i as f64 / 30.0;
+        let remaining_timeline = (clip.duration() - local_now).max(0.0);
+        let source_len = match clip.kind {
+            MediaKind::Image => None,
+            _ if clip.is_looping() || clip.kind == MediaKind::Gif => {
+                // só até o fim deste ciclo; o próximo reabre no in
+                let seg = clip.loop_segment_len().unwrap_or(clip.source_duration);
+                let phase = (clip.loop_phase + local_now * clip.speed.max(0.05)).rem_euclid(seg);
+                Some(((seg - phase).min(remaining_timeline * clip.speed.max(0.05))).max(0.05))
             }
-        }
-        let local_t = local_start + i as f64 / 30.0;
-        let mut msg = PreviewFrame {
-            clip_id: clip.id,
-            timeline_t: timeline_start + local_t,
-            local_t,
-            frame: Frame { w, h, data: buf },
+            _ => Some((clip.out_sec - cycle_start).max(0.05)),
         };
-        loop {
-            match frame_tx.try_send(msg) {
-                Ok(()) => break,
-                Err(TrySendError::Full(m)) => {
-                    msg = m;
-                    match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+        let spec = DecodeSpec {
+            clip,
+            source_start: cycle_start,
+            source_len,
+            w,
+            h,
+            fps_src: 30.0 / clip.speed.max(0.05),
+            frames: if playing { None } else { Some(1) },
+            reverse: false,
+        };
+        let mut child = decode_command(&spec).spawn().ok()?;
+        let mut stdout = child.stdout.take()?;
+        let mut frames_in_cycle: u64 = 0;
+        let result = loop {
+            let mut buf = vec![0u8; frame_bytes];
+            if stdout.read_exact(&mut buf).is_err() {
+                break None;
+            }
+            if playing {
+                let deadline = started + Duration::from_secs_f64(i as f64 / 30.0);
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match cmd_rx.recv_timeout((deadline - now).min(Duration::from_millis(10))) {
                         Ok(c) => {
                             let _ = child.kill();
                             let _ = child.wait();
@@ -519,23 +506,61 @@ fn run_preview_stream(
                         }
                     }
                 }
-                Err(TrySendError::Disconnected(_)) => {
-                    let _ = child.kill();
-                    return None;
+            }
+            let local_t = local_start + i as f64 / 30.0;
+            let mut msg = PreviewFrame {
+                clip_id: clip.id,
+                timeline_t: timeline_start + local_t,
+                local_t,
+                frame: Frame { w, h, data: buf },
+            };
+            loop {
+                match frame_tx.try_send(msg) {
+                    Ok(()) => break,
+                    Err(TrySendError::Full(m)) => {
+                        msg = m;
+                        match cmd_rx.recv_timeout(Duration::from_millis(8)) {
+                            Ok(c) => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                return Some(c);
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(_) => {
+                                let _ = child.kill();
+                                return None;
+                            }
+                        }
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        let _ = child.kill();
+                        return None;
+                    }
                 }
             }
+            i += 1;
+            frames_in_cycle += 1;
+            if !playing {
+                break None;
+            }
+            if let Ok(c) = cmd_rx.try_recv() {
+                break Some(c);
+            }
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        if result.is_some() {
+            return result;
         }
-        i += 1;
-        if !playing {
-            break None;
+        // fim do ciclo: repete o trecho se ainda falta clipe
+        let local_now = local_start + i as f64 / 30.0;
+        let repeats = clip.is_looping() || clip.kind == MediaKind::Gif;
+        if playing && repeats && frames_in_cycle > 0 && local_now < clip.duration() - 0.02 {
+            cycle_start = clip.in_sec;
+            continue 'cycles;
         }
-        if let Ok(c) = cmd_rx.try_recv() {
-            break Some(c);
-        }
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+        return None;
+    }
 }
 
 // ---------------------------------------------------------------- áudio prévia
@@ -554,12 +579,12 @@ impl AudioPreview {
             let _ = c.wait();
         }
     }
-    pub fn play(&mut self, path: &Path, source_start: f64, source_len: f64, speed: f64, volume: f32) {
+    pub fn play(&mut self, path: &Path, source_start: f64, source_len: f64, speed: f64, volume: f32, pitch_follow: bool) {
         self.stop();
         if volume <= 0.01 {
             return;
         }
-        let mut filters = atempo_chain(speed);
+        let mut filters = speed_chain(speed, pitch_follow);
         filters.push(format!("volume={volume:.2}"));
         let mut cmd = Command::new(tool_path("ffplay"));
         cmd.args([
@@ -575,6 +600,64 @@ impl AudioPreview {
         hide_console(&mut cmd);
         self.child = cmd.spawn().ok();
     }
+
+    /// Áudio de clipe esticado além da fonte: repete o trecho
+    /// [in_sec, source_end) com aloop, começando na fase atual
+    /// (source_start dentro do trecho) pelo tempo que falta.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_looping(
+        &mut self,
+        path: &Path,
+        in_sec: f64,
+        source_end: f64,
+        source_start: f64,
+        total_source_len: f64,
+        speed: f64,
+        volume: f32,
+        pitch_follow: bool,
+    ) {
+        self.stop();
+        if volume <= 0.01 || total_source_len <= 0.0 {
+            return;
+        }
+        let phase = (source_start - in_sec).max(0.0);
+        let mut filters = vec![
+            format!("atrim=start={in_sec:.3}:end={source_end:.3}"),
+            "asetpts=PTS-STARTPTS".to_string(),
+            "aloop=loop=-1:size=2147483647".to_string(),
+            format!("atrim=start={phase:.3}:end={:.3}", phase + total_source_len),
+            "asetpts=PTS-STARTPTS".to_string(),
+        ];
+        filters.extend(speed_chain(speed, pitch_follow));
+        filters.push(format!("volume={volume:.2}"));
+        let mut cmd = Command::new(tool_path("ffplay"));
+        cmd.args([
+            "-v", "error", "-nodisp", "-autoexit",
+            "-af", &filters.join(","),
+        ])
+        .arg(path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+        hide_console(&mut cmd);
+        self.child = cmd.spawn().ok();
+    }
+}
+
+/// Cadeia de velocidade do áudio: manter pitch (atempo) ou
+/// pitch junto (resample — chipmunk acelerando, grave desacelerando).
+pub fn speed_chain(speed: f64, pitch_follow: bool) -> Vec<String> {
+    if pitch_follow {
+        if (speed - 1.0).abs() < 0.001 {
+            return Vec::new();
+        }
+        return vec![
+            "aresample=48000".to_string(),
+            format!("asetrate={:.0}", 48000.0 * speed.max(0.05)),
+            "aresample=48000".to_string(),
+        ];
+    }
+    atempo_chain(speed)
 }
 
 pub fn atempo_chain(speed: f64) -> Vec<String> {
@@ -811,7 +894,7 @@ fn generate_cover3d(opts: &Cover3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf
 /// Extrai um frame do clipe no tempo local (pra compor sobreposição
 /// na prévia). Imagem ignora o tempo; GIF/vídeo buscam o instante.
 pub fn extract_frame(clip: &Clip, local_t: f64, w: u32, h: u32) -> Option<Frame> {
-    let src_t = clip.in_sec + local_t * clip.speed;
+    let src_t = clip.source_time_at(local_t);
     let spec = DecodeSpec {
         clip,
         source_start: src_t,
@@ -1318,5 +1401,16 @@ mod tests {
         let (beats, bpm) = beats_from_pcm(&pcm, sr);
         assert!(beats.len() >= 8, "achou {} batidas", beats.len());
         assert!((bpm - 120.0).abs() < 25.0, "bpm {bpm}");
+    }
+
+    #[test]
+    fn pitch_junto_usa_resample_e_manter_usa_atempo() {
+        let manter = speed_chain(2.0, false);
+        assert!(manter.iter().all(|f| f.starts_with("atempo")));
+        let junto = speed_chain(2.0, true);
+        assert!(junto.iter().any(|f| f == "asetrate=96000"), "{junto:?}");
+        let junto = speed_chain(0.5, true);
+        assert!(junto.iter().any(|f| f == "asetrate=24000"), "{junto:?}");
+        assert!(speed_chain(1.0, true).is_empty());
     }
 }

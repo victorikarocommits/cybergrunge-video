@@ -6,7 +6,17 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Violetcut: 0.37.05 — atual
+## Violetcut: 0.37.06 — atual
+
+- Duplicar vinculado (Ctrl+Shift+D): é o mesmo clipe, editou um,
+  muda todos os vinculados; posição e corte de cada cópia ficam
+  independentes.
+- Esticar o clipe além da fonte repete em loop, na prévia e na
+  exportação, com marcas onde cada repetição começa.
+- Ímã inteligente na lâmina de corte (playhead, batidas, bordas).
+- Pitch na velocidade: manter pitch ou pitch junto.
+
+### Violetcut: 0.37.05
 
 - Lâmina de corte estilo FL Studio: apertou **S**, o cursor vira a
   lâmina azul com linha guia; clica no clipe e corta ali, em

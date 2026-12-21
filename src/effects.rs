@@ -410,15 +410,12 @@ pub fn process_clip_frame(
     // visualizer desenhado em Rust substitui o frame do FFmpeg
     // (prévia e exportação passam por aqui)
     if clip.kind == crate::model::MediaKind::Audio && clip.audio_visual.is_custom() {
-        let src_offset = if clip.reverse {
-            (clip.out_sec - local_t * clip.speed) - clip.in_sec
-        } else {
-            local_t * clip.speed
-        };
+        // com loop, o offset dá wrap dentro do trecho que repete
+        let src_offset = clip.source_time_at(local_t) - clip.in_sec;
         let (amp, bands) = crate::media::visualizer_levels(
             &clip.path,
             clip.in_sec,
-            clip.out_sec - clip.in_sec,
+            clip.loop_segment_len().unwrap_or(clip.out_sec - clip.in_sec),
             src_offset,
         );
         draw_visualizer(frame, clip.audio_visual, src_offset, amp, &bands);

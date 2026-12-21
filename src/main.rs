@@ -36,8 +36,9 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Lâmina de corte estilo FL: S vira a lâmina, clica no clipe e corta ali; Shift+S corta no playhead.",
-    "Painel direito recolhe sem clipe selecionado e o transporte fica centralizado sob a prévia.",
+    "Duplicar vinculado: editou um clipe, muda todos os vinculados.",
+    "Esticar o clipe além da fonte repete em loop, na prévia e na exportação.",
+    "Ímã na lâmina de corte e opção de pitch junto com a velocidade.",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -350,6 +351,40 @@ fn blade_hit(
         }
     }
     None
+}
+
+/// Ímã da lâmina: perto (~9px) de playhead, batidas detectadas,
+/// bordas dos clipes ou zero, o ponto de corte gruda neles.
+/// Devolve (tempo grudado, grudou?).
+fn snap_blade_time(
+    project: &Project,
+    playhead: f64,
+    beat_markers: &[f64],
+    t: f64,
+    zoom: f32,
+) -> (f64, bool) {
+    let tol = 9.0 / zoom.max(1.0) as f64;
+    let mut best: Option<(f64, f64)> = None; // (distância, alvo)
+    let mut consider = |target: f64| {
+        let d = (t - target).abs();
+        if d <= tol && best.map_or(true, |(bd, _)| d < bd) {
+            best = Some((d, target));
+        }
+    };
+    consider(0.0);
+    consider(playhead);
+    for &b in beat_markers {
+        consider(b);
+    }
+    for (i, c) in project.clips.iter().enumerate() {
+        let st = project.clip_start(i);
+        consider(st);
+        consider(st + c.duration());
+    }
+    match best {
+        Some((_, target)) => (target, true),
+        None => (t, false),
+    }
 }
 
 /// Ícone da lâmina seguindo o mouse (estilo slice do FL Studio):
@@ -950,7 +985,7 @@ impl App {
         let offset = self.project.clip_start(sel);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let r = media::detect_beats(&clip.path, clip.in_sec, clip.out_sec - clip.in_sec)
+            let r = media::detect_beats(&clip.path, clip.in_sec, clip.loop_segment_len().unwrap_or(clip.out_sec - clip.in_sec))
                 .map(|(beats, bpm)| {
                     let beats: Vec<f64> = beats.iter().map(|b| b / clip.speed).collect();
                     (beats, bpm * clip.speed, offset)
@@ -1272,12 +1307,9 @@ impl App {
         let clip = self.project.clips[idx].clone();
         let (w, h) = self.project.format.preview_size();
         self.preview_clip = Some(idx);
-        // reverso: prévia mostra o frame certo parado; tocando, aproxima
-        let source_start = if clip.reverse {
-            (clip.out_sec - local * clip.speed).max(clip.in_sec)
-        } else {
-            clip.in_sec + local * clip.speed
-        };
+        // com loop o tempo na fonte dá wrap no trecho que repete;
+        // reverso tocando continua aproximação (frame parado é exato)
+        let source_start = clip.source_time_at(local);
         let _ = self.preview.cmd_tx.send(PreviewCmd::Start {
             clip,
             source_start,
@@ -1291,11 +1323,7 @@ impl App {
         for idx in self.project.overlays_at(self.playhead) {
             let oclip = self.project.clips[idx].clone();
             let olocal = (self.playhead - oclip.start_time).max(0.0);
-            let osource = if oclip.reverse {
-                (oclip.out_sec - olocal * oclip.speed).max(oclip.in_sec)
-            } else {
-                oclip.in_sec + olocal * oclip.speed
-            };
+            let osource = oclip.source_time_at(olocal);
             let preview = self
                 .overlay_previews
                 .entry(oclip.id)
@@ -1348,15 +1376,29 @@ impl App {
                 continue;
             }
             let local = (self.playhead - clip.start_time).max(0.0);
-            let source_start = clip.in_sec + local * clip.speed;
+            let source_start = clip.source_time_at(local);
             let mut player = AudioPreview::new();
-            player.play(
-                &clip.path,
-                source_start,
-                (clip.out_sec - source_start).max(0.0),
-                clip.speed,
-                clip.volume,
-            );
+            if clip.is_looping() {
+                player.play_looping(
+                    &clip.path,
+                    clip.in_sec,
+                    clip.source_duration,
+                    source_start,
+                    (clip.duration() - local).max(0.0) * clip.speed,
+                    clip.speed,
+                    clip.volume,
+                    clip.pitch_follow,
+                );
+            } else {
+                player.play(
+                    &clip.path,
+                    source_start,
+                    (clip.out_sec - source_start).max(0.0),
+                    clip.speed,
+                    clip.volume,
+                    clip.pitch_follow,
+                );
+            }
             self.extra_audio.insert(clip.id, player);
         }
     }
@@ -1369,14 +1411,28 @@ impl App {
         if let Some((idx, _start, local)) = self.project.clip_at(self.playhead) {
             let clip = &self.project.clips[idx];
             if clip.has_audio && !clip.reverse && !clip.muted {
-                let source_start = clip.in_sec + local * clip.speed;
-                self.audio.play(
-                    &clip.path,
-                    source_start,
-                    clip.out_sec - source_start,
-                    clip.speed,
-                    clip.volume,
-                );
+                let source_start = clip.source_time_at(local);
+                if clip.is_looping() {
+                    self.audio.play_looping(
+                        &clip.path,
+                        clip.in_sec,
+                        clip.source_duration,
+                        source_start,
+                        (clip.duration() - local).max(0.0) * clip.speed,
+                        clip.speed,
+                        clip.volume,
+                        clip.pitch_follow,
+                    );
+                } else {
+                    self.audio.play(
+                        &clip.path,
+                        source_start,
+                        clip.out_sec - source_start,
+                        clip.speed,
+                        clip.volume,
+                        clip.pitch_follow,
+                    );
+                }
                 self.audio_clip = Some(idx);
             }
         }
@@ -1761,6 +1817,7 @@ impl App {
         audio.keyframes.clear();
         audio.muted = false;
         audio.group = 0;
+        audio.link_id = 0;
         let track = audio.track;
         self.spawn_thumb(&audio);
         self.project.clips[idx].has_audio = false;
@@ -1810,18 +1867,26 @@ impl App {
         }
     }
 
-    fn duplicate_selected(&mut self) {
+    fn duplicate_selected(&mut self, linked: bool) {
         let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
             return;
         };
         self.snapshot();
-        let mut clip = self.project.clips[sel].clone();
-        clip.id = self.next_id;
+        let id = self.next_id;
         self.next_id += 1;
-        self.spawn_thumb(&clip);
-        self.project.clips.insert(sel + 1, clip);
-        self.selected = Some(sel + 1);
-        self.status = "clipe duplicado".into();
+        if let Some(idx) = self.project.duplicate_clip(sel, id, linked) {
+            let clip = self.project.clips[idx].clone();
+            self.spawn_thumb(&clip);
+            self.selected = Some(idx);
+            self.status = if linked {
+                format!(
+                    "clipe duplicado VINCULADO ({} cópias — editar uma edita todas)",
+                    self.project.linked_count(idx)
+                )
+            } else {
+                "clipe duplicado".into()
+            };
+        }
     }
 
     fn delete_selected(&mut self) {
@@ -1865,11 +1930,7 @@ impl App {
         };
         let clip = self.project.clips[idx].clone();
         let (w, h) = self.project.format.export_size(false);
-        let source_t = if clip.reverse {
-            (clip.out_sec - local * clip.speed).max(clip.in_sec)
-        } else {
-            clip.in_sec + local * clip.speed
-        };
+        let source_t = clip.source_time_at(local);
         let dir = std::env::temp_dir().join("cybergrunge-video-frames");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("frame-{}-{}.bmp", clip.id, (self.playhead * 100.0) as u64));
@@ -2059,8 +2120,21 @@ impl App {
                             self.split_at_playhead();
                             ui.close();
                         }
-                        if ui.button("Duplicar clipe").clicked() {
-                            self.duplicate_selected();
+                        if ui
+                            .button("Duplicar clipe")
+                            .on_hover_text("Ctrl+clique: duplicar vinculado (editar uma cópia edita todas)")
+                            .clicked()
+                        {
+                            let linked = ui.input(|i| i.modifiers.ctrl);
+                            self.duplicate_selected(linked);
+                            ui.close();
+                        }
+                        if ui
+                            .button("Duplicar vinculado")
+                            .on_hover_text("cópia do mesmo clipe: qualquer edição vale pra todas")
+                            .clicked()
+                        {
+                            self.duplicate_selected(true);
                             ui.close();
                         }
                         if ui.button("Apagar clipe (Delete)").clicked() {
@@ -2967,12 +3041,35 @@ impl App {
                             .strong()
                             .color(muted()),
                     );
+                    if self.project.clips[sel].link_id != 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "vinculado a {} cópias — editar aqui edita todas",
+                                    self.project.linked_count(sel)
+                                ))
+                                .small()
+                                .color(accent_light()),
+                            );
+                            if ui.button("Desvincular esta cópia").clicked() {
+                                self.snapshot();
+                                self.project.clips[sel].link_id = 0;
+                                self.status =
+                                    "cópia desvinculada — agora edita sozinha".into();
+                            }
+                        });
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Cortar").on_hover_text("corta no playhead (Shift+S)").clicked() {
                             self.split_at_playhead();
                         }
-                        if ui.button("Duplicar").clicked() {
-                            self.duplicate_selected();
+                        if ui
+                            .button("Duplicar")
+                            .on_hover_text("Ctrl+clique: duplicar vinculado (editar uma cópia edita todas)")
+                            .clicked()
+                        {
+                            let linked = ui.input(|i| i.modifiers.ctrl);
+                            self.duplicate_selected(linked);
                         }
                         if ui.button("Apagar").clicked() {
                             self.delete_selected();
@@ -3286,6 +3383,27 @@ impl App {
                                 .color(muted()),
                             );
                             if clip.has_audio {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Pitch:");
+                                    if ui
+                                        .selectable_label(!clip.pitch_follow, "manter pitch")
+                                        .on_hover_text("velocidade muda, voz continua igual (atempo)")
+                                        .clicked()
+                                    {
+                                        clip.pitch_follow = false;
+                                        restart = true;
+                                    }
+                                    if ui
+                                        .selectable_label(clip.pitch_follow, "pitch junto")
+                                        .on_hover_text("acelerar afina (chipmunk), desacelerar engrossa")
+                                        .clicked()
+                                    {
+                                        clip.pitch_follow = true;
+                                        restart = true;
+                                    }
+                                });
+                            }
+                            if clip.has_audio {
                                 ui.label("Volume");
                                 let mut vol = clip.volume * 100.0;
                                 if ui.add(egui::Slider::new(&mut vol, 0.0..=150.0).suffix("%")).changed() {
@@ -3297,13 +3415,32 @@ impl App {
                             } else {
                                 "Corte — início / fim (s)"
                             });
-                            let max_in = (clip.out_sec - 0.2).max(0.0);
+                            // in fica dentro da fonte; out pode passar
+                            // dela — esticar além repete o trecho (loop)
+                            let max_in = (clip.out_sec - 0.2)
+                                .min(clip.source_duration - 0.2)
+                                .max(0.0);
+                            let before_in = clip.in_sec;
                             let r = ui.add(egui::Slider::new(&mut clip.in_sec, 0.0..=max_in));
+                            if (clip.in_sec - before_in).abs() > 0.0001 {
+                                clip.loop_phase = 0.0;
+                            }
                             restart |= r.drag_stopped() || r.lost_focus();
                             let min_out = clip.in_sec + 0.2;
-                            let src_dur = clip.source_duration;
-                            let r = ui.add(egui::Slider::new(&mut clip.out_sec, min_out..=src_dur));
+                            let max_out = clip.max_out_sec();
+                            let r = ui.add(egui::Slider::new(&mut clip.out_sec, min_out..=max_out));
                             restart |= r.drag_stopped() || r.lost_focus();
+                            if clip.is_looping() {
+                                let seg = clip.loop_segment_len().unwrap_or(1.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "loop: o trecho de {seg:.1}s repete {:.1}x",
+                                        (clip.out_sec - clip.in_sec) / seg
+                                    ))
+                                    .small()
+                                    .color(accent_light()),
+                                );
+                            }
                             ui.horizontal(|ui| {
                                 ui.label("Fade in");
                                 ui.add(egui::Slider::new(&mut clip.fade_in, 0.0..=2.0).suffix("s"));
@@ -3998,8 +4135,13 @@ impl App {
                             "selecionar".into()
                         };
                     }
-                    if ui.button("Duplicar").clicked() {
-                        self.duplicate_selected();
+                    if ui
+                        .button("Duplicar")
+                        .on_hover_text("Ctrl+clique: duplicar vinculado (editar uma cópia edita todas)")
+                        .clicked()
+                    {
+                        let linked = ui.input(|i| i.modifiers.ctrl);
+                        self.duplicate_selected(linked);
                     }
                     if ui.button("Apagar").clicked() {
                         self.delete_selected();
@@ -4239,6 +4381,27 @@ impl App {
                 if clip.muted {
                     label = format!("mutado · {label}");
                 }
+                if clip.link_id != 0 {
+                    label = format!("vinculado · {label}");
+                }
+                // marquinhas onde cada repetição do loop começa
+                if clip.is_looping() {
+                    for b in clip.loop_boundaries() {
+                        let bx = x_of(clip_start + b);
+                        if bx > crect.min.x + 2.0 && bx < crect.max.x - 2.0 {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(bx, crect.min.y),
+                                    egui::pos2(bx, crect.max.y),
+                                ],
+                                egui::Stroke::new(
+                                    1.5_f32,
+                                    egui::Color32::from_white_alpha(170),
+                                ),
+                            );
+                        }
+                    }
+                }
                 painter.with_clip_rect(crect).text(
                     egui::pos2(crect.min.x + 7.0, (crect.max.y - 22.0).max(crect.min.y + 3.0)),
                     egui::Align2::LEFT_TOP,
@@ -4282,7 +4445,13 @@ impl App {
                     0.0,
                     egui::Stroke::new(
                         if marked { 2.0_f32 } else { 1.0_f32 },
-                        if marked { accent() } else { border() },
+                        if marked {
+                            accent()
+                        } else if clip.link_id != 0 {
+                            accent_light()
+                        } else {
+                            border()
+                        },
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -4364,24 +4533,41 @@ impl App {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                     if rect.contains(pos) {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                        // ímã: gruda em playhead/batidas/bordas/zero
+                        let (cut_t, snapped) = snap_blade_time(
+                            &self.project,
+                            self.playhead,
+                            &self.beat_markers,
+                            t_of(pos.x),
+                            zoom,
+                        );
+                        let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let hit = blade_hit(
                             &self.project,
                             &clip_rects,
                             a1_rect,
-                            pos,
-                            t_of(pos.x),
+                            cut_pos,
+                            cut_t,
                         );
                         if let Some(i) = hit {
                             let r = clip_rects[i];
                             painter.line_segment(
                                 [
-                                    egui::pos2(pos.x, r.min.y),
-                                    egui::pos2(pos.x, r.max.y),
+                                    egui::pos2(cut_pos.x, r.min.y),
+                                    egui::pos2(cut_pos.x, r.max.y),
                                 ],
-                                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(0x38, 0xBD, 0xF8)),
+                                egui::Stroke::new(
+                                    if snapped { 2.5_f32 } else { 2.0_f32 },
+                                    if snapped {
+                                        // ciano = grudou, igual ao trim
+                                        egui::Color32::from_rgb(0x22, 0xD3, 0xEE)
+                                    } else {
+                                        egui::Color32::from_rgb(0x38, 0xBD, 0xF8)
+                                    },
+                                ),
                             );
                         }
-                        draw_blade(&painter, pos);
+                        draw_blade(&painter, cut_pos);
                     }
                 }
             }
@@ -4395,14 +4581,22 @@ impl App {
                         // lâmina: corta já e segue cortando no arrasto;
                         // um snapshot pro arrasto inteiro
                         self.snapshot();
+                        let (cut_t, _) = snap_blade_time(
+                            &self.project,
+                            self.playhead,
+                            &self.beat_markers,
+                            t_of(pos.x),
+                            zoom,
+                        );
+                        let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let cut = blade_hit(
                             &self.project,
                             &clip_rects,
                             a1_rect,
-                            pos,
-                            t_of(pos.x),
+                            cut_pos,
+                            cut_t,
                         )
-                        .map(|i| self.blade_cut(i, t_of(pos.x)))
+                        .map(|i| self.blade_cut(i, cut_t))
                         .unwrap_or(false);
                         self.drag = Some(DragKind::Blade(cut));
                     } else {
@@ -4458,14 +4652,22 @@ impl App {
                             self.pending_seek = Some(self.playhead);
                         }
                         DragKind::Blade(cut_any) => {
+                            let (cut_t, _) = snap_blade_time(
+                                &self.project,
+                                self.playhead,
+                                &self.beat_markers,
+                                t_of(pos.x),
+                                zoom,
+                            );
+                            let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                             let cut = blade_hit(
                                 &self.project,
                                 &clip_rects,
                                 a1_rect,
-                                pos,
-                                t_of(pos.x),
+                                cut_pos,
+                                cut_t,
                             )
-                            .map(|i| self.blade_cut(i, t_of(pos.x)))
+                            .map(|i| self.blade_cut(i, cut_t))
                             .unwrap_or(false);
                             if cut && !cut_any {
                                 self.drag = Some(DragKind::Blade(true));
@@ -4498,7 +4700,14 @@ impl App {
                             }
                             self.snap_guide = snapped;
                             let clip = &mut self.project.clips[i];
-                            clip.in_sec = new_in.clamp(0.0, clip.out_sec - 0.2);
+                            let max_in = (clip.out_sec - 0.2)
+                                .min(clip.source_duration - 0.2)
+                                .max(0.0);
+                            let clamped = new_in.clamp(0.0, max_in);
+                            if (clamped - clip.in_sec).abs() > 0.0001 {
+                                clip.loop_phase = 0.0;
+                            }
+                            clip.in_sec = clamped;
                         }
                         DragKind::TrimR(i, origin_x, orig_out) => {
                             let d = (pos.x - origin_x) / zoom;
@@ -4525,8 +4734,9 @@ impl App {
                             }
                             self.snap_guide = snapped;
                             let clip = &mut self.project.clips[i];
-                            clip.out_sec = new_out
-                                .clamp(clip.in_sec + 0.2, clip.source_duration.max(clip.in_sec + 0.2));
+                            // esticar além da fonte: o trecho repete (loop)
+                            let max_out = clip.max_out_sec();
+                            clip.out_sec = new_out.clamp(clip.in_sec + 0.2, max_out);
                         }
                         DragKind::RubberBand(from) => {
                             let sel_rect = egui::Rect::from_two_pos(from, pos);
@@ -4626,14 +4836,22 @@ impl App {
                 if let Some(pos) = pointer {
                     if self.tool == 1 {
                         self.snapshot();
+                        let (cut_t, _) = snap_blade_time(
+                            &self.project,
+                            self.playhead,
+                            &self.beat_markers,
+                            t_of(pos.x),
+                            zoom,
+                        );
+                        let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let cut = blade_hit(
                             &self.project,
                             &clip_rects,
                             a1_rect,
-                            pos,
-                            t_of(pos.x),
+                            cut_pos,
+                            cut_t,
                         )
-                        .map(|i| self.blade_cut(i, t_of(pos.x)))
+                        .map(|i| self.blade_cut(i, cut_t))
                         .unwrap_or(false);
                         if cut {
                             self.seek(self.playhead.min(self.project.total_duration()));
@@ -4733,6 +4951,20 @@ impl App {
                         context_action = Some("dup");
                         ui.close();
                     }
+                    if ui
+                        .button("Duplicar vinculado")
+                        .on_hover_text("cópia do mesmo clipe: qualquer edição vale pra todas")
+                        .clicked()
+                    {
+                        context_action = Some("dup_link");
+                        ui.close();
+                    }
+                    if self.project.clips[i].link_id != 0
+                        && ui.button("Desvincular esta cópia").clicked()
+                    {
+                        context_action = Some("unlink_copy");
+                        ui.close();
+                    }
                     if ui.button("Congelar frame").clicked() {
                         context_action = Some("freeze");
                         ui.close();
@@ -4776,7 +5008,13 @@ impl App {
                 match action {
                     "unlink" => self.unlink_audio(i),
                     "split" => self.split_at_playhead(),
-                    "dup" => self.duplicate_selected(),
+                    "dup" => self.duplicate_selected(false),
+                    "dup_link" => self.duplicate_selected(true),
+                    "unlink_copy" => {
+                        self.snapshot();
+                        self.project.clips[i].link_id = 0;
+                        self.status = "cópia desvinculada — agora edita sozinha".into();
+                    }
                     "freeze" => self.freeze_frame(),
                     "mute" => {
                         self.project.clips[i].muted = !self.project.clips[i].muted;
@@ -4801,6 +5039,9 @@ impl App {
                     let mut clip = src.clone();
                     clip.id = self.next_id;
                     self.next_id += 1;
+                    // arrastar da biblioteca nasce independente;
+                    // vinculado é só pelo Duplicar vinculado
+                    clip.link_id = 0;
                     if let Some(pos) = pointer {
                         clip.track = track_at_y(pos.y - origin.y);
                         if clip.track > 0 {
@@ -5207,6 +5448,8 @@ impl App {
                     "V ou Esc — voltar pra selecionar",
                     "Ctrl+T — transformar mídia",
                     "Ctrl+Z — desfazer · Delete — apagar clipe",
+                    "Ctrl+D — duplicar · Ctrl+Shift+D — duplicar vinculado",
+                    "Ctrl+G — agrupar selecionados (Ctrl+clique marca)",
                     "Setas — navegar 1s (Shift = 5s)",
                     "Ctrl+V — colar imagem ou caminho",
                     "Ctrl+scroll — zoom da interface",
@@ -5385,6 +5628,18 @@ impl App {
                     self.status = "grupo desfeito".into();
                 }
             }
+        }
+        let (ctrl_d, ctrl_shift_d) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::D),
+                i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::D),
+            )
+        });
+        if ctrl_d {
+            self.duplicate_selected(false);
+        }
+        if ctrl_shift_d {
+            self.duplicate_selected(true);
         }
         let ctrl_t = ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::T));
         if ctrl_t {
@@ -5718,6 +5973,8 @@ impl eframe::App for App {
         }
 
         if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
+            // vinculados: edição do selecionado vale pra todas as cópias
+            self.project.sync_linked_from(sel);
             let gid = self.project.clips[sel].group;
             if gid != 0 {
                 let fx = self.project.clips[sel].effects.clone();
@@ -5987,7 +6244,8 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod prefs_tests {
-    use super::Prefs;
+    use super::{snap_blade_time, Prefs};
+    use crate::model::{Clip, MediaKind, Project};
 
     #[test]
     fn prefs_antigas_sem_painel_recolhido_abrem_expandidas() {
@@ -6005,5 +6263,25 @@ mod prefs_tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
         assert!(back.right_collapsed);
+    }
+
+    #[test]
+    fn lamina_gruda_no_playhead_batida_e_borda() {
+        let mut project = Project::default();
+        let mut c = Clip::new(1, std::path::PathBuf::from("a.mp4"), MediaKind::Video, 6.0, 1920, 1080, true);
+        c.source_duration = 6.0;
+        c.out_sec = 6.0;
+        c.track = 1;
+        c.start_time = 10.0;
+        project.clips.push(c);
+        // zoom 40 px/s -> tolerância 9px = 0,225s
+        let (t, snapped) = snap_blade_time(&project, 4.0, &[], 4.1, 40.0);
+        assert!(snapped && (t - 4.0).abs() < 0.001);
+        let (t, snapped) = snap_blade_time(&project, 4.0, &[7.5], 7.4, 40.0);
+        assert!(snapped && (t - 7.5).abs() < 0.001);
+        let (t, snapped) = snap_blade_time(&project, 4.0, &[], 15.9, 40.0);
+        assert!(snapped && (t - 16.0).abs() < 0.001);
+        let (t, snapped) = snap_blade_time(&project, 4.0, &[], 5.0, 40.0);
+        assert!(!snapped && (t - 5.0).abs() < 0.001);
     }
 }

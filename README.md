@@ -4,12 +4,12 @@ Editor de vídeo simplificado estilo CapCut/Clipchamp, em Rust (egui),
 com a pilha de efeitos do cybergrunge inteira — e os que só existem
 em vídeo. FFmpeg por baixo pra ler e exportar qualquer formato.
 
-**Versão atual: Violetcut: 0.37.05** — novidades em
+**Versão atual: Violetcut: 0.37.06** — novidades em
 [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## Rodar
 
-Windows: roda o `CybergrungeVideo-Setup-v0.37.05.exe` (instala na
+Windows: roda o `CybergrungeVideo-Setup-v0.37.06.exe` (instala na
 pasta do usuário, sem pedir admin, com atalhos e desinstalador).
 Sem janela de terminal — é só o app. Se faltar o FFmpeg, o app
 mostra um botão **Baixar FFmpeg agora** (baixa uma vez pra pasta do

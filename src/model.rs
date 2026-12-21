@@ -763,6 +763,21 @@ pub struct Clip {
     /// Mutado: silêncio na prévia e na exportação (sem apagar o volume).
     #[serde(default)]
     pub muted: bool,
+    /// Vínculo (duplicar vinculado): 0 = sem vínculo; cópias com o
+    /// mesmo link_id são "o mesmo clipe" — editar uma (efeitos,
+    /// texto, cor, velocidade...) vale pra todas. Posição na
+    /// timeline, trilha e in/out de cada cópia continuam próprios.
+    #[serde(default)]
+    pub link_id: u64,
+    /// Fase dentro do trecho que repete (loop) no início do clipe:
+    /// 0 normalmente; ao cortar um clipe em loop, a segunda metade
+    /// guarda em que ponto do ciclo ela começa.
+    #[serde(default)]
+    pub loop_phase: f64,
+    /// Velocidade muda o pitch junto (resample, chipmunk/grave).
+    /// false = manter pitch (atempo), o comportamento clássico.
+    #[serde(default)]
+    pub pitch_follow: bool,
 }
 
 impl Clip {
@@ -846,10 +861,138 @@ impl Clip {
             mask_feather: 0.05,
             group: 0,
             muted: false,
+            link_id: 0,
+            loop_phase: 0.0,
+            pitch_follow: false,
         }
     }
     pub fn duration(&self) -> f64 {
         ((self.out_sec - self.in_sec) / self.speed.max(0.05)).max(0.05)
+    }
+
+    /// Trecho da fonte que repete quando o clipe é esticado além
+    /// do fim dela: [in_sec, source_duration). None pra imagem
+    /// (estática, só estica) e quando o trecho é inválido.
+    pub fn loop_segment_len(&self) -> Option<f64> {
+        if self.kind == MediaKind::Image {
+            return None;
+        }
+        let seg = self.source_duration - self.in_sec;
+        if seg > 0.05 {
+            Some(seg)
+        } else {
+            None
+        }
+    }
+
+    /// Esticado além do fim da fonte: o trecho repete em loop
+    /// (vídeo de 6s arrastado até 2min toca o mesmo trecho várias
+    /// vezes). out_sec pode passar de source_duration.
+    pub fn is_looping(&self) -> bool {
+        self.loop_segment_len().is_some() && self.out_sec > self.source_duration + 0.001
+    }
+
+    /// Maior out_sec permitido ao esticar (borda/slider): bem além
+    /// da fonte, pro loop poder repetir muitas vezes.
+    pub fn max_out_sec(&self) -> f64 {
+        (self.source_duration * 40.0).clamp(180.0, 3600.0).max(self.out_sec)
+    }
+
+    /// Tempo na fonte correspondente ao tempo local do clipe,
+    /// com wrap do loop: local além do fim do trecho volta pro
+    /// in_sec e repete. Reverso em loop inverte cada repetição.
+    pub fn source_time_at(&self, local_t: f64) -> f64 {
+        let elapsed = (local_t.max(0.0)) * self.speed.max(0.05);
+        if self.is_looping() {
+            let seg = self.loop_segment_len().unwrap();
+            let phase = (self.loop_phase + elapsed).rem_euclid(seg);
+            if self.reverse {
+                // fim do trecho descendo; clamp pra não cair no
+                // frame exato do fim (que é o começo da próxima)
+                (self.source_duration - phase).min(self.source_duration - 0.001)
+            } else {
+                self.in_sec + phase
+            }
+        } else if self.reverse {
+            (self.out_sec - elapsed).clamp(self.in_sec, self.out_sec)
+        } else {
+            (self.in_sec + elapsed).min(self.out_sec.max(self.in_sec))
+        }
+    }
+
+    /// Tempos locais onde cada repetição do loop começa (pra
+    /// desenhar as marquinhas na timeline). Vazio sem loop.
+    pub fn loop_boundaries(&self) -> Vec<f64> {
+        if !self.is_looping() {
+            return Vec::new();
+        }
+        let seg = self.loop_segment_len().unwrap();
+        let step = seg / self.speed.max(0.05);
+        let dur = self.duration();
+        let mut out = Vec::new();
+        // primeira repetição pode vir antes (fase do corte)
+        let first = ((seg - self.loop_phase.rem_euclid(seg)) % seg) / self.speed.max(0.05);
+        let mut t = if first < 0.001 { step } else { first };
+        // teto pra não desenhar milhares de linhas num clipe gigante
+        while t < dur - 0.01 && out.len() < 500 {
+            out.push(t);
+            t += step;
+        }
+        out
+    }
+
+    /// Copia a "edição" deste clipe pra outro (vínculo): efeitos,
+    /// texto, cor, velocidade, volume, máscara, EQ etc. NÃO copia
+    /// posição/trilha/in/out/duração — cada cópia fica onde está.
+    pub fn copy_edit_to(&self, other: &mut Clip) {
+        other.speed = self.speed;
+        other.pitch_follow = self.pitch_follow;
+        other.volume = self.volume;
+        other.muted = self.muted;
+        other.effects = self.effects.clone();
+        other.text = self.text.clone();
+        other.text_size = self.text_size;
+        other.text_pos = self.text_pos;
+        other.text_color = self.text_color;
+        other.text_bg = self.text_bg;
+        other.text_anim = self.text_anim;
+        other.brightness = self.brightness;
+        other.contrast = self.contrast;
+        other.saturation = self.saturation;
+        other.exposure = self.exposure;
+        other.gamma = self.gamma;
+        other.temperature = self.temperature;
+        other.tint = self.tint;
+        other.vibrance = self.vibrance;
+        other.shadows = self.shadows;
+        other.highlights = self.highlights;
+        other.black_point = self.black_point;
+        other.white_point = self.white_point;
+        other.hue = self.hue;
+        other.fade_in = self.fade_in;
+        other.fade_out = self.fade_out;
+        other.transition = self.transition;
+        other.fit = self.fit;
+        other.rotation = self.rotation;
+        other.flip_h = self.flip_h;
+        other.flip_v = self.flip_v;
+        other.crop_zoom = self.crop_zoom;
+        other.transform_scale = self.transform_scale;
+        other.transform_x = self.transform_x;
+        other.transform_y = self.transform_y;
+        other.reverse = self.reverse;
+        other.opacity = self.opacity;
+        other.blend = self.blend;
+        other.keyframes = self.keyframes.clone();
+        other.crop = self.crop;
+        other.eq = self.eq;
+        other.compressor = self.compressor;
+        other.denoise = self.denoise;
+        other.normalize = self.normalize;
+        other.audio_visual = self.audio_visual;
+        other.mask_shape = self.mask_shape;
+        other.mask_size = self.mask_size;
+        other.mask_feather = self.mask_feather;
     }
     pub fn has_effect(&self, kind: EffectKind) -> bool {
         self.effects.iter().any(|e| e.kind == kind && e.enabled)
@@ -1002,6 +1145,49 @@ impl Project {
         });
         if busy { 4 } else { 3 }
     }
+    /// Duplica o clipe idx logo depois dele. Vinculado: original e
+    /// cópia ganham o mesmo link_id (novo, se o original ainda não
+    /// tinha) e passam a ser "o mesmo clipe" — editar um edita
+    /// todos. Normal: cópia independente (link_id zerado).
+    pub fn duplicate_clip(&mut self, idx: usize, new_id: u64, linked: bool) -> Option<usize> {
+        let mut clip = self.clips.get(idx)?.clone();
+        clip.id = new_id;
+        if linked {
+            if self.clips[idx].link_id == 0 {
+                let lid = self.clips.iter().map(|c| c.link_id).max().unwrap_or(0) + 1;
+                self.clips[idx].link_id = lid;
+            }
+            clip.link_id = self.clips[idx].link_id;
+        } else {
+            clip.link_id = 0;
+        }
+        self.clips.insert(idx + 1, clip);
+        Some(idx + 1)
+    }
+
+    /// Propaga a edição do clipe sel pra todos os vinculados a ele
+    /// (mesmo link_id). Posição/trilha/in/out de cada um não mudam.
+    pub fn sync_linked_from(&mut self, sel: usize) {
+        let Some(src) = self.clips.get(sel).cloned() else { return };
+        if src.link_id == 0 {
+            return;
+        }
+        for (i, c) in self.clips.iter_mut().enumerate() {
+            if i != sel && c.link_id == src.link_id {
+                src.copy_edit_to(c);
+            }
+        }
+    }
+
+    /// Quantas cópias vinculadas existem (incluindo ele mesmo).
+    pub fn linked_count(&self, idx: usize) -> usize {
+        let Some(c) = self.clips.get(idx) else { return 0 };
+        if c.link_id == 0 {
+            return 0;
+        }
+        self.clips.iter().filter(|x| x.link_id == c.link_id).count()
+    }
+
     pub fn split_at(&mut self, t: f64, new_id: u64) -> Option<usize> {
         let (idx, _start, local) = self.clip_at(t)?;
         if local < 0.15 || local > self.clips[idx].duration() - 0.15 {
@@ -1014,21 +1200,42 @@ impl Project {
     /// t da timeline — a lâmina (S) estilo FL Studio. Respeita
     /// velocidade e in/out; sobreposto: a segunda metade começa em t.
     pub fn split_clip_at(&mut self, idx: usize, t: f64, new_id: u64) -> Option<usize> {
-        let clip = self.clips.get(idx)?;
+        let clip = self.clips.get(idx)?.clone();
+        let clip = &clip;
         let local = t - self.clip_start(idx);
         if local < 0.05 || local > clip.duration() - 0.05 {
             return None;
         }
-        let cut_source = clip.in_sec + local * clip.speed;
+        // com loop, o ponto de corte na fonte dá wrap; a segunda
+        // metade começa nesse ponto repetido e mantém o tempo
+        // restante (out ajustado pra duração não mudar)
+        let elapsed = local * clip.speed;
+        let remaining = (clip.out_sec - clip.in_sec) - elapsed;
         let mut second = clip.clone();
         second.id = new_id;
-        second.in_sec = cut_source;
+        if clip.is_looping() {
+            // mantém o trecho [in, fim) e guarda a fase do ciclo
+            let seg = clip.loop_segment_len().unwrap();
+            second.loop_phase = (clip.loop_phase + elapsed).rem_euclid(seg);
+            second.in_sec = clip.in_sec;
+        } else if clip.reverse {
+            second.in_sec = clip.in_sec;
+        } else {
+            second.in_sec = clip.in_sec + elapsed;
+        }
+        second.out_sec = second.in_sec + remaining;
         second.fade_in = 0.0;
         second.transition = Transition::None;
         if second.track > 0 {
             second.start_time = t;
         }
-        self.clips[idx].out_sec = cut_source;
+        if clip.reverse && !clip.is_looping() {
+            // reverso: primeira metade é o trecho final da fonte
+            self.clips[idx].in_sec = clip.out_sec - elapsed;
+            self.clips[idx].out_sec = clip.out_sec;
+        } else {
+            self.clips[idx].out_sec = clip.in_sec + elapsed;
+        }
         self.clips[idx].fade_out = 0.0;
         self.clips.insert(idx + 1, second);
         Some(idx + 1)
@@ -1234,6 +1441,114 @@ mod tests {
         v["clips"][0].as_object_mut().unwrap().remove("muted");
         let back: Project = serde_json::from_value(v).unwrap();
         assert!(!back.clips[0].muted);
+    }
+
+    #[test]
+    fn linked_duplicate_syncs_edit_not_position() {
+        let mut p = Project::default();
+        let mut a = clip(1, 6.0);
+        a.track = 1;
+        a.start_time = 10.0;
+        p.clips = vec![a];
+        let idx = p.duplicate_clip(0, 2, true).unwrap();
+        assert_eq!(idx, 1);
+        assert_ne!(p.clips[0].link_id, 0);
+        assert_eq!(p.clips[0].link_id, p.clips[1].link_id);
+        assert_eq!(p.linked_count(0), 2);
+        // cópia em outro lugar, com outro corte
+        p.clips[1].start_time = 30.0;
+        p.clips[1].track = 2;
+        p.clips[1].in_sec = 1.0;
+        p.clips[1].out_sec = 4.0;
+        // edita o original: vale pra cópia, sem mexer na posição dela
+        p.clips[0].effects.push(EffectInstance::new(EffectKind::Glitch, 70.0));
+        p.clips[0].text = "oi".into();
+        p.clips[0].speed = 2.0;
+        p.clips[0].volume = 0.5;
+        p.clips[0].muted = true;
+        p.clips[0].opacity = 0.4;
+        p.clips[0].brightness = 20.0;
+        p.sync_linked_from(0);
+        let c = &p.clips[1];
+        assert!(c.has_effect(EffectKind::Glitch));
+        assert_eq!(c.text, "oi");
+        assert_eq!(c.speed, 2.0);
+        assert_eq!(c.volume, 0.5);
+        assert!(c.muted);
+        assert_eq!(c.opacity, 0.4);
+        assert_eq!(c.brightness, 20.0);
+        assert_eq!(c.start_time, 30.0);
+        assert_eq!(c.track, 2);
+        assert_eq!(c.in_sec, 1.0);
+        assert_eq!(c.out_sec, 4.0);
+        // duplicar normal: independente
+        let idx = p.duplicate_clip(0, 3, false).unwrap();
+        assert_eq!(p.clips[idx].link_id, 0);
+        // duplicar vinculado de quem já tem vínculo: entra no mesmo
+        let idx = p.duplicate_clip(0, 4, true).unwrap();
+        assert_eq!(p.clips[idx].link_id, p.clips[0].link_id);
+        assert_eq!(p.linked_count(0), 3);
+    }
+
+    #[test]
+    fn loop_wrap_source_time() {
+        // vídeo de 6s esticado até 20s: repete o trecho [0,6)
+        let mut c = clip(1, 6.0);
+        c.out_sec = 20.0;
+        assert!(c.is_looping());
+        assert!((c.duration() - 20.0).abs() < 1e-9);
+        assert!((c.source_time_at(0.0) - 0.0).abs() < 1e-9);
+        assert!((c.source_time_at(5.5) - 5.5).abs() < 1e-9);
+        assert!((c.source_time_at(6.0) - 0.0).abs() < 1e-9);
+        assert!((c.source_time_at(13.0) - 1.0).abs() < 1e-9);
+        assert!((c.source_time_at(19.9) - 1.9).abs() < 1e-9);
+        assert_eq!(c.loop_boundaries(), vec![6.0, 12.0, 18.0]);
+        // com in=2: repete [2,6), ciclo de 4s
+        c.in_sec = 2.0;
+        c.out_sec = 14.0;
+        assert!((c.source_time_at(3.0) - 5.0).abs() < 1e-9);
+        assert!((c.source_time_at(4.0) - 2.0).abs() < 1e-9);
+        assert!((c.source_time_at(9.0) - 3.0).abs() < 1e-9);
+        // velocidade 2x: ciclo dura metade na timeline
+        c.speed = 2.0;
+        assert!((c.source_time_at(2.0) - 2.0).abs() < 1e-9);
+        assert_eq!(c.loop_boundaries(), vec![2.0, 4.0]);
+        // sem esticar: sem loop, tempo normal
+        let mut d = clip(2, 6.0);
+        d.out_sec = 4.0;
+        assert!(!d.is_looping());
+        assert!((d.source_time_at(3.0) - 3.0).abs() < 1e-9);
+        assert!(d.loop_boundaries().is_empty());
+        // imagem nunca entra em loop (é estática)
+        let mut img = Clip::new(3, PathBuf::from("c.png"), MediaKind::Image, 0.0, 10, 10, false);
+        img.out_sec = 120.0;
+        assert!(!img.is_looping());
+    }
+
+    #[test]
+    fn split_looping_clip_keeps_duration() {
+        let mut p = Project::default();
+        let mut a = clip(1, 6.0);
+        a.out_sec = 20.0; // loop
+        p.clips = vec![a];
+        let idx = p.split_at(10.0, 99).unwrap();
+        assert!((p.total_duration() - 20.0).abs() < 1e-9);
+        // segunda metade mantém o trecho e guarda a fase (10 mod 6 = 4)
+        assert!((p.clips[idx].in_sec - 0.0).abs() < 1e-9);
+        assert!((p.clips[idx].loop_phase - 4.0).abs() < 1e-9);
+        assert!(p.clips[idx].is_looping());
+        assert!((p.clips[idx].source_time_at(0.0) - 4.0).abs() < 1e-9);
+        assert!((p.clips[idx].source_time_at(2.0) - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn old_project_without_link_id_opens() {
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 5.0)];
+        let mut v: serde_json::Value = serde_json::to_value(&p).unwrap();
+        v["clips"][0].as_object_mut().unwrap().remove("link_id");
+        let back: Project = serde_json::from_value(v).unwrap();
+        assert_eq!(back.clips[0].link_id, 0);
     }
 
     #[test]
