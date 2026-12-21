@@ -6,7 +6,29 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Interlude: 0.38 — atual
+## Textlude: 0.38.5 — atual
+
+[ TRANSIÇÕES ]
+
+- Adicionadas 10 transições estilo Movie Maker: Page Peel,
+  Sticker Peel, Page Turn, Star Wipe, Heart Wipe, Checkerboard,
+  Clock Wipe, Blinds, Spiral Wipe e Iris Wipe
+
+[ TEXTO ]
+
+- Corrigida a aba TEXTO, com painel próprio refletindo na prévia
+  na hora
+- Adicionados 13 geradores de texto estilo Movie Maker
+- Adicionado gerador Brat
+
+[ INTERFACE ]
+
+- Atualização grande agora aplica o tema dela automaticamente
+- Corrigidos botões cortados nas Configurações
+- Barra lateral agora desliza suavemente
+- Adicionada seção Animações com liga/desliga por tipo
+
+### Interlude: 0.38
 
 [ TRANSIÇÕES ]
 

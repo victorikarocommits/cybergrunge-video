@@ -2,7 +2,9 @@
 //! pelo tempo. Servem igual pra prévia e pra exportação.
 
 use crate::font;
-use crate::model::{BlendMode, Clip, EffectInstance, EffectKind, TextAnim, TextPos, Transition};
+use crate::model::{
+    BlendMode, Clip, EffectInstance, EffectKind, TextAnim, TextPos, TextPreset, Transition,
+};
 use std::collections::VecDeque;
 use rayon::prelude::*;
 
@@ -400,6 +402,68 @@ pub fn apply_transform(frame: &mut Frame, scale: f32, ox: f32, oy: f32) {
 
 /// Processa um frame de clipe: transformação, ajustes, efeitos,
 /// transição, fade e legenda.
+
+/// Preenche o frame com uma cor sólida (fundo dos geradores).
+fn fill_solid(frame: &mut Frame, rgb: [u8; 3]) {
+    for px in frame.data.chunks_exact_mut(4) {
+        px[0] = rgb[0];
+        px[1] = rgb[1];
+        px[2] = rgb[2];
+        px[3] = 255;
+    }
+}
+
+/// Borra o frame (box blur 2 passadas) — o "borradinho" do Brat.
+fn blur_frame(frame: &mut Frame, radius: i32) {
+    let (w, h) = (frame.w as i32, frame.h as i32);
+    if radius < 1 || w < 2 || h < 2 {
+        return;
+    }
+    for horizontal in [true, false] {
+        let src = frame.data.clone();
+        frame
+            .data
+            .par_chunks_mut((frame.w * 4) as usize)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for x in 0..w {
+                    let mut acc = [0f32; 3];
+                    let mut n = 0f32;
+                    for d in -radius..=radius {
+                        let (sx, sy) = if horizontal {
+                            ((x + d).clamp(0, w - 1), y as i32)
+                        } else {
+                            (x, (y as i32 + d).clamp(0, h - 1))
+                        };
+                        let i = ((sy * w + sx) * 4) as usize;
+                        acc[0] += src[i] as f32;
+                        acc[1] += src[i + 1] as f32;
+                        acc[2] += src[i + 2] as f32;
+                        n += 1.0;
+                    }
+                    let i = (x * 4) as usize;
+                    row[i] = clamp255(acc[0] / n);
+                    row[i + 1] = clamp255(acc[1] / n);
+                    row[i + 2] = clamp255(acc[2] / n);
+                }
+            });
+    }
+}
+
+/// Fonte estilo Arial Narrow pro Brat: procura uma "narrow"
+/// instalada, depois Arial/Helvetica/DejaVu Sans.
+fn brat_font_path() -> Option<String> {
+    let fonts = font::system_fonts();
+    for needle in ["narrow", "arial", "helvetica", "liberationsans", "dejavusans"] {
+        if let Some(f) = fonts.iter().find(|f| {
+            f.name.to_lowercase().replace(' ', "").contains(needle)
+        }) {
+            return Some(f.path.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 pub fn process_clip_frame(
     frame: &mut Frame,
     clip: &Clip,
@@ -501,6 +565,12 @@ pub fn process_clip_frame(
                 });
             }
             Transition::None => {}
+            // transições Movie Maker também servem de entrada:
+            // revelam o clipe a partir do preto
+            kind => {
+                let black = Frame::new(frame.w, frame.h);
+                compose_join_transition(frame, &black, kind, 1.0 - k);
+            }
         }
     }
 
@@ -532,6 +602,126 @@ pub fn process_clip_frame(
         let mut text = clip.text.clone();
         let mut x_off = 0.0f32;
         let mut y_off = 0.0f32;
+        let mut color = clip.text_color;
+        let mut bg = clip.text_bg;
+        let mut font_path = clip.text_font.clone();
+        let progress = if dur > 0.01 {
+            (local_t / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        // geradores de texto estilo Movie Maker + Brat
+        let mut text_alpha = 1.0f32;
+        let mut layered = false;
+        let mut exploding = false;
+        let ease_out = |k: f32| 1.0 - (1.0 - k.clamp(0.0, 1.0)).powi(3);
+        match clip.text_preset {
+            TextPreset::None => {}
+            TextPreset::Typewriter => {
+                let n = (local_t * 12.0) as usize;
+                text = text.chars().take(n).collect::<String>()
+                    + if (local_t * 2.0) as i64 % 2 == 0 { "_" } else { " " };
+            }
+            TextPreset::Flashing => {
+                if (local_t * 2.5) as i64 % 2 == 1 {
+                    text_alpha = 0.0;
+                }
+            }
+            TextPreset::ExplodingOutline => {
+                exploding = true;
+            }
+            TextPreset::FlyInTopLeft => {
+                let e = ease_out((local_t / 0.8) as f32);
+                x_off = (1.0 - e) * -(frame.w as f32) * 0.6;
+                y_off = (1.0 - e) * -(frame.h as f32) * 0.45;
+            }
+            TextPreset::FlyInFades => {
+                let e = ease_out((local_t / 0.8) as f32);
+                x_off = (1.0 - e) * frame.w as f32 * 0.6;
+                // voa pra dentro e desaparece suave no fim
+                text_alpha = if progress > 0.75 {
+                    1.0 - (progress - 0.75) / 0.25
+                } else {
+                    e
+                };
+            }
+            TextPreset::FlyOut => {
+                let k = ((progress - 0.45) / 0.55).clamp(0.0, 1.0);
+                let e = k * k;
+                x_off = e * frame.w as f32 * 0.85;
+                y_off = e * -(frame.h as f32) * 0.3;
+            }
+            TextPreset::FlyInFlyOut => {
+                if progress < 0.35 {
+                    let e = ease_out(progress / 0.35);
+                    x_off = (1.0 - e) * -(frame.w as f32) * 0.75;
+                } else if progress > 0.65 {
+                    let k = (progress - 0.65) / 0.35;
+                    x_off = k * k * frame.w as f32 * 0.85;
+                }
+            }
+            TextPreset::TickerTape | TextPreset::NewsBanner => {
+                // tarja vermelha embaixo; Ticker corre, Banner
+                // sobe, fica e desce sumindo
+                let band_h = (size * 1.7) as i32;
+                let slide = if clip.text_preset == TextPreset::NewsBanner {
+                    let up = ease_out((local_t / 0.5) as f32);
+                    let down = if progress > 0.8 {
+                        (progress - 0.8) / 0.2
+                    } else {
+                        0.0
+                    };
+                    (1.0 - up + down) * band_h as f32
+                } else {
+                    0.0
+                };
+                let y0 = frame.h as i32 - band_h + slide as i32;
+                for yy in y0.max(0)..frame.h as i32 {
+                    for xx in 0..frame.w as i32 {
+                        let i = ((yy * frame.w as i32 + xx) * 4) as usize;
+                        frame.data[i] = 180;
+                        frame.data[i + 1] = 16;
+                        frame.data[i + 2] = 32;
+                        frame.data[i + 3] = 255;
+                    }
+                }
+                if clip.text_preset == TextPreset::TickerTape {
+                    let text_w = text.chars().count() as f32 * size * 0.62;
+                    x_off = frame.w as f32 * 0.55
+                        - progress * (frame.w as f32 + text_w);
+                }
+                y_off = frame.h as f32 * 0.045 + slide;
+                color = [255, 255, 255];
+                bg = false;
+            }
+            TextPreset::ScrollPerspective => {
+                // sobe encolhendo, igual abertura em perspectiva
+                y_off = frame.h as f32 * (0.55 - 1.1 * progress);
+                size *= 1.15 - 0.75 * progress;
+            }
+            TextPreset::MovingTitlesLayered => {
+                layered = true;
+                x_off = (progress - 0.5) * frame.w as f32 * 0.25;
+            }
+            TextPreset::FadeInOut => {
+                text_alpha = (progress / 0.25).min(1.0)
+                    * ((1.0 - progress) / 0.25).min(1.0);
+            }
+            TextPreset::Scroll => {
+                y_off = frame.h as f32 * (0.62 - 1.35 * progress);
+            }
+            TextPreset::Brat => {
+                fill_solid(frame, [138, 206, 0]);
+                text = text.to_lowercase();
+                color = [0, 0, 0];
+                bg = false;
+                if font_path.trim().is_empty() {
+                    if let Some(path) = brat_font_path() {
+                        font_path = path;
+                    }
+                }
+            }
+        }
         match clip.text_anim {
             TextAnim::None => {}
             TextAnim::Pulse => {
@@ -551,36 +741,82 @@ pub fn process_clip_frame(
                 text = text.chars().take(n.max(1)).collect();
             }
         }
-        let real_font = !clip.text_font.trim().is_empty();
+        let real_font = !font_path.trim().is_empty();
         let th = if real_font {
             font::text_height_real(&text, size)
         } else {
             font::text_height(&text, frame.w, size)
         };
-        let y = match clip.text_pos {
+        let y = match if clip.text_preset == TextPreset::Brat {
+            TextPos::Center
+        } else {
+            clip.text_pos
+        } {
             TextPos::Top => frame.h as f32 * 0.06,
             TextPos::Center => (frame.h as f32 - th) / 2.0,
             TextPos::Bottom => frame.h as f32 * 0.94 - th,
         } + y_off;
         // fonte instalada escolhida; se o arquivo sumiu, bitmap
-        let drawn = real_font
-            && font::draw_text_real(
-                &mut frame.data,
-                frame.w,
-                frame.h,
-                &text,
-                &clip.text_font,
-                y,
-                size,
-                clip.text_color,
-                clip.text_bg,
-                x_off,
-            );
-        if !drawn {
-            font::draw_text_styled(
-                &mut frame.data, frame.w, frame.h, &text, y, size, clip.text_color,
-                clip.text_bg, x_off,
-            );
+        let before = if text_alpha < 0.999 {
+            Some(frame.data.clone())
+        } else {
+            None
+        };
+        let mut draw_once = |frame: &mut Frame,
+                             text: &str,
+                             y: f32,
+                             size: f32,
+                             color: [u8; 3],
+                             bg: bool,
+                             x_off: f32| {
+            let drawn = real_font
+                && font::draw_text_real(
+                    &mut frame.data, frame.w, frame.h, text, &font_path, y, size,
+                    color, bg, x_off,
+                );
+            if !drawn {
+                font::draw_text_styled(
+                    &mut frame.data, frame.w, frame.h, text, y, size, color, bg,
+                    x_off,
+                );
+            }
+        };
+        if exploding {
+            // contornos crescendo pra fora, em ciclo
+            let cyc = (local_t as f32 * 0.9).fract();
+            for (i, rgb) in [[255, 46, 166], [34, 211, 238], [250, 204, 21]]
+                .iter()
+                .enumerate()
+            {
+                let grow = 1.0 + cyc * 0.9 + i as f32 * 0.28;
+                draw_once(
+                    frame,
+                    &text,
+                    y - size * (grow - 1.0) * 0.5,
+                    size * grow,
+                    *rgb,
+                    false,
+                    x_off,
+                );
+            }
+        }
+        if layered {
+            // camadas sobrepostas se movendo em sentidos opostos
+            draw_once(frame, &text, y - size * 0.55, size * 0.8, [255, 46, 166], false, -x_off);
+            draw_once(frame, &text, y + size * 0.55, size * 0.8, [34, 211, 238], false, x_off * 0.6);
+        }
+        draw_once(frame, &text, y, size, color, bg, x_off);
+        if let Some(before) = before {
+            let a = text_alpha.clamp(0.0, 1.0);
+            for (px, old) in frame.data.chunks_exact_mut(4).zip(before.chunks_exact(4)) {
+                for c in 0..3 {
+                    px[c] = clamp255(mix(old[c] as f32, px[c] as f32, a));
+                }
+            }
+        }
+        if clip.text_preset == TextPreset::Brat {
+            // borradinho igual à capa
+            blur_frame(frame, (frame.h as i32 / 360).clamp(1, 3));
         }
     }
 }
@@ -589,6 +825,60 @@ pub fn process_clip_frame(
 /// do clipe que sai (`prev`, já processado) com o do que entra
 /// (`frame`, já processado) no progresso k (0 = só o anterior,
 /// 1 = só o novo). Vale igual na prévia e na exportação.
+
+/// Máscara das transições vibe Movie Maker: true onde o clipe novo
+/// já apareceu no progresso k. u/v são 0..1 na tela.
+fn join_mask(kind: Transition, u: f32, v: f32, aspect: f32, k: f32) -> bool {
+    let (du, dv) = (u - 0.5, v - 0.5);
+    match kind {
+        Transition::Iris => {
+            let d = ((du * aspect).powi(2) + dv.powi(2)).sqrt();
+            let max = (0.25 * aspect * aspect + 0.25).sqrt();
+            d < k * max
+        }
+        Transition::StarWipe => {
+            // estrela de 5 pontas expandindo do centro
+            let d = ((du * aspect).powi(2) + dv.powi(2)).sqrt();
+            let ang = dv.atan2(du * aspect);
+            // 5 pontas de verdade: onda triangular no ângulo
+            let turns = ang / (2.0 * std::f32::consts::PI);
+            let phase = (turns * 5.0).rem_euclid(1.0);
+            let tri = 1.0 - (2.0 * phase - 1.0).abs();
+            let star = 0.52 + 0.48 * tri.powf(1.4);
+            d < k * 0.9 * star
+        }
+        Transition::HeartWipe => {
+            // coração expandindo: equação implícita clássica
+            let sc = (k * 1.02).max(0.001);
+            let (x, y) = (du * aspect / sc, -dv / sc + 0.12);
+            let a = x * x + y * y - 1.0;
+            a * a * a - x * x * y * y * y < 0.0
+        }
+        Transition::ClockWipe => {
+            // varredura circular igual ponteiro de relógio
+            let ang = du.atan2(-dv); // 0 no topo, horário positivo
+            let frac = if ang < 0.0 {
+                ang / (2.0 * std::f32::consts::PI) + 1.0
+            } else {
+                ang / (2.0 * std::f32::consts::PI)
+            };
+            frac < k
+        }
+        Transition::Blinds => (v * 8.0).fract() < k,
+        Transition::Checker => {
+            let (cx, cy) = ((u * 8.0) as i64, (v * 6.0) as i64);
+            let t = ((cx + cy) % 2) as f32 * 0.5 + hash01(cx, cy, 7) * 0.45;
+            k > t
+        }
+        Transition::Spiral => {
+            let d = ((du * aspect).powi(2) + dv.powi(2)).sqrt();
+            let ang = dv.atan2(du * aspect) / (2.0 * std::f32::consts::PI) + 0.5;
+            (ang + d * 1.6).fract() < k || d < k * 0.12
+        }
+        _ => true,
+    }
+}
+
 pub fn compose_join_transition(frame: &mut Frame, prev: &Frame, kind: Transition, k: f32) {
     let k = k.clamp(0.0, 1.0);
     if kind == Transition::None || k >= 0.999 {
@@ -681,6 +971,82 @@ pub fn compose_join_transition(frame: &mut Frame, prev: &Frame, kind: Transition
             apply_one(frame, EffectKind::Glitch, amt, k as f64, &mut st);
             apply_one(frame, EffectKind::RgbSplit, amt * 0.8, k as f64, &mut st);
             compose_join_transition(frame, prev, Transition::Fade, k);
+        }
+        Transition::Iris
+        | Transition::StarWipe
+        | Transition::HeartWipe
+        | Transition::ClockWipe
+        | Transition::Blinds
+        | Transition::Checker
+        | Transition::Spiral => {
+            let aspect = w as f32 / h.max(1) as f32;
+            frame
+                .data
+                .par_chunks_mut(width * 4)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let v = y as f32 / h.max(1) as f32;
+                    for x in 0..width {
+                        let u = x as f32 / w.max(1) as f32;
+                        if !join_mask(kind, u, v, aspect, k) {
+                            let p = prev.px(x as i32, y as i32);
+                            let i = x * 4;
+                            row[i] = p[0];
+                            row[i + 1] = p[1];
+                            row[i + 2] = p[2];
+                            row[i + 3] = 255;
+                        }
+                    }
+                });
+        }
+        Transition::PageCurl | Transition::PagePeel | Transition::StickerPeel => {
+            // página virando: dobra diagonal varre da direita pra
+            // esquerda; a parte virada mostra o clipe anterior
+            // espelhado e sombreado, o novo aparece atrás da dobra
+            let cur = frame.clone();
+            let edge = k * 1.6 - 0.2; // posição da dobra
+            frame
+                .data
+                .par_chunks_mut(width * 4)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    let v = y as f32 / h.max(1) as f32;
+                    for x in 0..width {
+                        let u = x as f32 / w.max(1) as f32;
+                        let diag = u + v * 0.35;
+                        let i = x * 4;
+                        if diag < edge {
+                            // já virou: clipe novo
+                            let p = cur.px(x as i32, y as i32);
+                            row[i] = p[0];
+                            row[i + 1] = p[1];
+                            row[i + 2] = p[2];
+                        } else if diag < edge + 0.22 {
+                            // verso da página: anterior espelhado
+                            // na dobra, com sombra perto da borda
+                            let mx = ((2.0 * (edge + 0.11) - diag) * w as f32) as i32;
+                            let p = prev.px(mx, y as i32);
+                            let shade = 0.55 + 0.45 * ((diag - edge) / 0.22);
+                            if kind == Transition::StickerPeel {
+                                // verso do adesivo: branco com sombra
+                                let v = clamp255(235.0 * shade);
+                                row[i] = v;
+                                row[i + 1] = v;
+                                row[i + 2] = clamp255(225.0 * shade);
+                            } else {
+                                row[i] = clamp255(p[0] as f32 * shade);
+                                row[i + 1] = clamp255(p[1] as f32 * shade);
+                                row[i + 2] = clamp255(p[2] as f32 * shade);
+                            }
+                        } else {
+                            let p = prev.px(x as i32, y as i32);
+                            row[i] = p[0];
+                            row[i + 1] = p[1];
+                            row[i + 2] = p[2];
+                        }
+                        row[i + 3] = 255;
+                    }
+                });
         }
         Transition::None => {}
     }
@@ -3081,6 +3447,87 @@ mod tests {
         for kind in Transition::join_all() {
             let mut f = demo_frame(96, 54, 0.7);
             compose_join_transition(&mut f, &prev, *kind, 0.4);
+        }
+    }
+
+
+    #[test]
+    fn transicoes_movie_maker_misturam_no_meio() {
+        let solid = |rgb: [u8; 3]| {
+            let mut f = Frame::new(160, 90);
+            for px in f.data.chunks_exact_mut(4) {
+                px[..3].copy_from_slice(&rgb);
+                px[3] = 255;
+            }
+            f
+        };
+        let prev = solid([255, 0, 0]);
+        let novas = [
+            Transition::PagePeel,
+            Transition::StickerPeel,
+            Transition::PageCurl,
+            Transition::StarWipe,
+            Transition::HeartWipe,
+            Transition::Checker,
+            Transition::ClockWipe,
+            Transition::Blinds,
+            Transition::Spiral,
+            Transition::Iris,
+        ];
+        assert_eq!(Transition::join_all().len(), 16);
+        for kind in novas {
+            // meio da transição: os dois clipes aparecem
+            let mut f = solid([0, 0, 255]);
+            compose_join_transition(&mut f, &prev, kind, 0.5);
+            let blue = f.data.chunks_exact(4).filter(|p| p[2] > 150 && p[0] < 80).count();
+            let red = f.data.chunks_exact(4).filter(|p| p[0] > 120 && p[2] < 80).count();
+            assert!(blue > 200, "{kind:?}: clipe novo quase não aparece ({blue})");
+            assert!(red > 200, "{kind:?}: clipe anterior sumiu cedo ({red})");
+            // progresso maior = mais clipe novo
+            let mut f2 = solid([0, 0, 255]);
+            compose_join_transition(&mut f2, &prev, kind, 0.85);
+            let blue2 = f2.data.chunks_exact(4).filter(|p| p[2] > 150 && p[0] < 80).count();
+            assert!(blue2 > blue, "{kind:?}: não avança ({blue} -> {blue2})");
+        }
+    }
+
+    #[test]
+    fn geradores_de_texto_desenham() {
+        let base_clip = |preset: TextPreset| {
+            let mut c = Clip::new(1, "x.mp4".into(), crate::model::MediaKind::Video, 4.0, 320, 180, false);
+            c.text = "brat summer".into();
+            c.apply_text_preset(preset);
+            c
+        };
+        let render = |preset: TextPreset, t: f64| {
+            let clip = base_clip(preset);
+            let mut f = Frame::new(320, 180);
+            for px in f.data.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            process_clip_frame(&mut f, &clip, t, t, &mut FxState::default());
+            f
+        };
+        // Brat: fundo verde brat dominante + texto escuro
+        let f = render(TextPreset::Brat, 1.0);
+        let green = f.data.chunks_exact(4)
+            .filter(|p| p[1] > 150 && p[0] > 80 && p[0] < 200 && p[2] < 80).count();
+        let dark = f.data.chunks_exact(4)
+            .filter(|p| p[0] < 60 && p[1] < 90 && p[2] < 60).count();
+        assert!(green > 30000, "fundo brat fraco: {green}");
+        assert!(dark > 100, "texto brat não apareceu: {dark}");
+        // ticker: tarja vermelha embaixo
+        let f = render(TextPreset::TickerTape, 1.0);
+        let red = f.data.chunks_exact(4)
+            .filter(|p| p[0] > 120 && p[1] < 60 && p[2] < 80).count();
+        assert!(red > 1000, "tarja de notícias fraca: {red}");
+        // créditos andam: frame do começo != frame do fim
+        let a = render(TextPreset::Scroll, 0.2);
+        let b = render(TextPreset::Scroll, 3.5);
+        assert_ne!(a.data, b.data);
+        // todos os geradores rodam sem panicar
+        for &preset in TextPreset::all() {
+            let _ = render(preset, 1.3);
         }
     }
 

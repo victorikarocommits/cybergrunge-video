@@ -168,6 +168,17 @@ pub enum Transition {
     Glitch,
     Slide,
     Wipe,
+    // vibe Windows Movie Maker (Textlude)
+    PagePeel,
+    StickerPeel,
+    PageCurl,
+    StarWipe,
+    HeartWipe,
+    Checker,
+    ClockWipe,
+    Blinds,
+    Spiral,
+    Iris,
 }
 
 impl Transition {
@@ -180,6 +191,16 @@ impl Transition {
             Self::Glitch => "glitch",
             Self::Slide => "deslizar",
             Self::Wipe => "wipe",
+            Self::PagePeel => "Page Peel",
+            Self::StickerPeel => "Sticker Peel",
+            Self::PageCurl => "Page Turn",
+            Self::StarWipe => "Star Wipe",
+            Self::HeartWipe => "Heart Wipe",
+            Self::Checker => "Checkerboard",
+            Self::ClockWipe => "Clock Wipe",
+            Self::Blinds => "Blinds",
+            Self::Spiral => "Spiral Wipe",
+            Self::Iris => "Iris Wipe",
         }
     }
     /// Transições oferecidas na junção entre dois clipes.
@@ -191,6 +212,16 @@ impl Transition {
             Self::Zoom,
             Self::Flash,
             Self::Glitch,
+            Self::PagePeel,
+            Self::StickerPeel,
+            Self::PageCurl,
+            Self::StarWipe,
+            Self::HeartWipe,
+            Self::Checker,
+            Self::ClockWipe,
+            Self::Blinds,
+            Self::Spiral,
+            Self::Iris,
         ]
     }
 }
@@ -203,6 +234,88 @@ pub enum TextAnim {
     Glitch,
     SlideUp,
     Typewriter,
+}
+
+/// Gerador/preset de texto estilo Movie Maker (Textlude): muda a
+/// forma de desenhar o texto do clipe na prévia e na exportação.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum TextPreset {
+    #[default]
+    None,
+    Typewriter,
+    Flashing,
+    ExplodingOutline,
+    FlyInTopLeft,
+    FlyInFades,
+    FlyOut,
+    FlyInFlyOut,
+    TickerTape,
+    NewsBanner,
+    ScrollPerspective,
+    MovingTitlesLayered,
+    FadeInOut,
+    Scroll,
+    /// Trend Brat: fundo verde, minúsculo, levemente borrado.
+    Brat,
+}
+
+impl TextPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "nenhum",
+            Self::Typewriter => "Typewriter",
+            Self::Flashing => "Flashing",
+            Self::ExplodingOutline => "Exploding Outline",
+            Self::FlyInTopLeft => "Fly In Top Left",
+            Self::FlyInFades => "Fly In Fades",
+            Self::FlyOut => "Fly Out",
+            Self::FlyInFlyOut => "Fly In Fly Out",
+            Self::TickerTape => "Ticker Tape",
+            Self::NewsBanner => "News Banner",
+            Self::ScrollPerspective => "Scroll Perspective",
+            Self::MovingTitlesLayered => "Moving Titles Layered",
+            Self::FadeInOut => "Fade In and Out",
+            Self::Scroll => "Scroll",
+            Self::Brat => "Brat",
+        }
+    }
+    pub fn desc(self) -> &'static str {
+        match self {
+            Self::None => "texto normal do clipe",
+            Self::Typewriter => "letra por letra, igual máquina de escrever",
+            Self::Flashing => "piscando na tela",
+            Self::ExplodingOutline => "contorno explodindo pra fora",
+            Self::FlyInTopLeft => "entra pelo canto superior esquerdo",
+            Self::FlyInFades => "voa pra dentro e desaparece suave",
+            Self::FlyOut => "aparece e voa pra fora",
+            Self::FlyInFlyOut => "entra voando e sai voando",
+            Self::TickerTape => "faixa de notícias passando",
+            Self::NewsBanner => "faixa de notícias que aparece e desaparece",
+            Self::ScrollPerspective => "rolando em perspectiva, igual abertura de filme",
+            Self::MovingTitlesLayered => "textos sobrepostos em camadas se movendo",
+            Self::FadeInOut => "surge e desaparece gradual",
+            Self::Scroll => "subindo pela tela, igual créditos",
+            Self::Brat => "verde brat, minúsculo e borradinho, igual à capa",
+        }
+    }
+    pub fn all() -> &'static [TextPreset] {
+        &[
+            Self::Typewriter,
+            Self::Flashing,
+            Self::ExplodingOutline,
+            Self::FlyInTopLeft,
+            Self::FlyInFades,
+            Self::FlyOut,
+            Self::FlyInFlyOut,
+            Self::TickerTape,
+            Self::NewsBanner,
+            Self::ScrollPerspective,
+            Self::MovingTitlesLayered,
+            Self::FadeInOut,
+            Self::Scroll,
+            Self::Brat,
+        ]
+    }
 }
 
 // ---------------------------------------------------------------- efeitos
@@ -701,6 +814,8 @@ pub struct Clip {
     /// computador; vazio = fonte bitmap cybergrunge embutida.
     #[serde(default)]
     pub text_font: String,
+    #[serde(default)]
+    pub text_preset: TextPreset,
     // ajustes base (antes da pilha de efeitos)
     #[serde(default)]
     pub brightness: f32,
@@ -862,6 +977,7 @@ impl Clip {
             text_bg: false,
             text_anim: TextAnim::None,
             text_font: String::new(),
+            text_preset: TextPreset::None,
             brightness: 0.0,
             contrast: 0.0,
             saturation: 0.0,
@@ -1001,6 +1117,7 @@ impl Clip {
         other.text_bg = self.text_bg;
         other.text_anim = self.text_anim;
         other.text_font = self.text_font.clone();
+        other.text_preset = self.text_preset;
         other.brightness = self.brightness;
         other.contrast = self.contrast;
         other.saturation = self.saturation;
@@ -1062,6 +1179,33 @@ impl Clip {
         self.transform_scale = 1.0;
         self.transform_x = 0.0;
         self.transform_y = 0.0;
+    }
+    /// Aplica um gerador de texto: ajusta posição/cor/animação
+    /// pro estilo e guarda o preset (o desenho especial fica em
+    /// effects::process_clip_frame). Não mexe no texto escrito.
+    pub fn apply_text_preset(&mut self, preset: TextPreset) {
+        self.text_preset = preset;
+        match preset {
+            TextPreset::None => {}
+            TextPreset::TickerTape | TextPreset::NewsBanner => {
+                self.text_pos = TextPos::Bottom;
+                self.text_color = [255, 255, 255];
+                self.text_bg = false;
+                self.text_anim = TextAnim::None;
+            }
+            TextPreset::Brat => {
+                self.text_pos = TextPos::Center;
+                self.text_color = [0, 0, 0];
+                self.text_bg = false;
+                self.text_anim = TextAnim::None;
+                self.text_size = self.text_size.max(72.0);
+            }
+            _ => {
+                self.text_pos = TextPos::Center;
+                self.text_anim = TextAnim::None;
+                self.text_size = self.text_size.max(56.0);
+            }
+        }
     }
     pub fn reset_adjustments(&mut self) {
         self.brightness = 0.0;
@@ -1787,11 +1931,13 @@ mod tests {
             o.remove("join_transition");
             o.remove("join_transition_dur");
             o.remove("text_font");
+            o.remove("text_preset");
         }
         let back: Project = serde_json::from_value(v).unwrap();
         assert_eq!(back.clips[1].join_transition, Transition::None);
         assert_eq!(back.clips[1].join_transition_dur, 0.5);
         assert!(back.clips[1].text_font.is_empty());
+        assert_eq!(back.clips[1].text_preset, TextPreset::None);
     }
 
     #[test]

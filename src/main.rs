@@ -18,7 +18,7 @@ use effects::Frame;
 use media::{AudioPreview, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
 use model::{
     fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
-    FitMode, MediaKind, Project, TextAnim, TextPos, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
+    FitMode, MediaKind, Project, TextAnim, TextPos, TextPreset, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
 };
 use render::{ExportFormat, ExportMsg, ExportOpts};
 use std::collections::HashMap;
@@ -35,33 +35,31 @@ use std::time::{Duration, Instant};
 static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xA855F7);
 /// Cada atualização tem número e nome (estilo Hydra Launcher):
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
-const RELEASE_NAME: &str = "Interlude";
+const RELEASE_NAME: &str = "Textlude";
 /// Notas da versão por categoria, estilo Counter-Strike:
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
         "TRANSIÇÕES",
         &[
-            "Adicionadas transições entre clipes: crossfade, wipe, deslizar, zoom, flash e glitch",
-            "Adicionado espaço TRANSIÇÕES nos botões da lateral esquerda",
+            "Adicionadas 10 transições estilo Movie Maker: Page Peel, Sticker Peel, Page Turn, Star Wipe, Heart Wipe, Checkerboard, Clock Wipe, Blinds, Spiral Wipe e Iris Wipe",
         ],
     ),
     (
         "TEXTO",
-        &["Adicionadas fontes reais instaladas no computador ao texto e à legenda"],
+        &[
+            "Corrigida a aba TEXTO, com painel próprio refletindo na prévia na hora",
+            "Adicionados 13 geradores de texto estilo Movie Maker",
+            "Adicionado gerador Brat",
+        ],
     ),
     (
         "INTERFACE",
         &[
-            "Janela de novidades maior, com as mudanças por categoria",
-            "Configurações refeitas no estilo Illustrator, sem cortar",
-            "Adicionadas animações ao abrir janelas e clicar, desativáveis nas configurações",
-        ],
-    ),
-    (
-        "TEMAS",
-        &[
-            "Adicionados 5 temas novos em Misc: Afterimage, Dissolve, Ghostframe, Interlude e Static Bloom",
+            "Atualização grande agora aplica o tema dela automaticamente",
+            "Corrigidos botões cortados nas Configurações",
+            "Barra lateral agora desliza suavemente",
+            "Adicionada seção Animações com liga/desliga por tipo",
         ],
     ),
 ];
@@ -85,10 +83,21 @@ struct Prefs {
     /// ligado, que é o padrão pedido.
     #[serde(default = "default_export_sound")]
     export_sound: bool,
-    /// Animações da interface (abrir janelas, clique). Ausente
-    /// em prefs antigas = ligado.
+    /// Animações da interface: interruptor mestre. Ausente em
+    /// prefs antigas = ligado.
     #[serde(default = "default_animations")]
     animations: bool,
+    /// Toggles por tipo (Configurações > Animações): abrir janela,
+    /// clique, barra lateral e transições de painel/abas.
+    /// Ausentes em prefs antigas = ligados.
+    #[serde(default = "default_animations")]
+    anim_window: bool,
+    #[serde(default = "default_animations")]
+    anim_click: bool,
+    #[serde(default = "default_animations")]
+    anim_sidebar: bool,
+    #[serde(default = "default_animations")]
+    anim_tabs: bool,
 }
 /// Espelho do `right_collapsed` do App, no mesmo padrão do tema e
 /// do destaque: é daqui que o `save_prefs` lê, então qualquer
@@ -98,8 +107,35 @@ static RIGHT_COLLAPSED: AtomicBool = AtomicBool::new(false);
 static EXPORT_SOUND: AtomicBool = AtomicBool::new(true);
 fn default_export_sound() -> bool { true }
 static ANIMATIONS: AtomicBool = AtomicBool::new(true);
+static ANIM_WINDOW: AtomicBool = AtomicBool::new(true);
+static ANIM_CLICK: AtomicBool = AtomicBool::new(true);
+static ANIM_SIDEBAR: AtomicBool = AtomicBool::new(true);
+static ANIM_TABS: AtomicBool = AtomicBool::new(true);
 fn default_animations() -> bool { true }
 fn animations_on() -> bool { ANIMATIONS.load(Ordering::Relaxed) }
+/// Um tipo de animação só roda com o mestre E o toggle dele ligados.
+fn anim_effective(master: bool, specific: bool) -> bool { master && specific }
+fn anim_window_on() -> bool {
+    anim_effective(animations_on(), ANIM_WINDOW.load(Ordering::Relaxed))
+}
+fn anim_click_on() -> bool {
+    anim_effective(animations_on(), ANIM_CLICK.load(Ordering::Relaxed))
+}
+fn anim_sidebar_on() -> bool {
+    anim_effective(animations_on(), ANIM_SIDEBAR.load(Ordering::Relaxed))
+}
+fn anim_tabs_on() -> bool {
+    anim_effective(animations_on(), ANIM_TABS.load(Ordering::Relaxed))
+}
+/// Suavização (ease-out cúbico) das animações de painel.
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+/// Largura deslizando entre `from` e `to` pelo progresso 0..1.
+fn slide_width(from: f32, to: f32, progress: f32) -> f32 {
+    from + (to - from) * ease_out(progress)
+}
 fn default_accent_rgb() -> u32 { 0xA855F7 }
 fn default_ui_zoom() -> f32 { 1.0 }
 impl Default for Prefs {
@@ -111,6 +147,10 @@ impl Default for Prefs {
             right_collapsed: false,
             export_sound: true,
             animations: true,
+            anim_window: true,
+            anim_click: true,
+            anim_sidebar: true,
+            anim_tabs: true,
         }
     }
 }
@@ -142,8 +182,17 @@ fn load_prefs() -> f32 {
     RIGHT_COLLAPSED.store(prefs.right_collapsed, Ordering::Relaxed);
     EXPORT_SOUND.store(prefs.export_sound, Ordering::Relaxed);
     ANIMATIONS.store(prefs.animations, Ordering::Relaxed);
+    ANIM_WINDOW.store(prefs.anim_window, Ordering::Relaxed);
+    ANIM_CLICK.store(prefs.anim_click, Ordering::Relaxed);
+    ANIM_SIDEBAR.store(prefs.anim_sidebar, Ordering::Relaxed);
+    ANIM_TABS.store(prefs.anim_tabs, Ordering::Relaxed);
     let zoom = clamp_ui_zoom(prefs.zoom);
     UI_ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
+    // Atualização grande (linha nova, ex. Violetcut -> Interlude)
+    // força o tema que combina com o nome da atualização.
+    if apply_line_theme_if_new() {
+        save_prefs(zoom);
+    }
     zoom
 }
 fn save_prefs(zoom: f32) {
@@ -154,6 +203,10 @@ fn save_prefs(zoom: f32) {
         right_collapsed: RIGHT_COLLAPSED.load(Ordering::Relaxed),
         export_sound: EXPORT_SOUND.load(Ordering::Relaxed),
         animations: ANIMATIONS.load(Ordering::Relaxed),
+        anim_window: ANIM_WINDOW.load(Ordering::Relaxed),
+        anim_click: ANIM_CLICK.load(Ordering::Relaxed),
+        anim_sidebar: ANIM_SIDEBAR.load(Ordering::Relaxed),
+        anim_tabs: ANIM_TABS.load(Ordering::Relaxed),
     };
     if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
         let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
@@ -217,6 +270,69 @@ const THEME_ACCENTS: [u32; 12] = [
 ];
 static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 fn theme() -> u8 { THEME.load(Ordering::Relaxed) }
+fn theme_index_for_name(name: &str) -> Option<u8> {
+    THEME_NAMES
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(name.trim()))
+        .map(|i| i as u8)
+}
+/// Tema a forçar ao abrir numa linha nova de atualização: a linha
+/// mudou (nome guardado difere do atual, ou — legado sem nome
+/// guardado — o meio da versão subiu) e existe tema com o nome da
+/// linha. Correção na mesma linha (0.38.01) não força nada, e
+/// primeira instalação também não.
+fn forced_theme_for_line(
+    seen_line: Option<&str>,
+    seen_version: Option<update::Version>,
+    current_name: &str,
+    current_version: update::Version,
+) -> Option<u8> {
+    let new_line = match seen_line.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(line) => !line.eq_ignore_ascii_case(current_name),
+        None => seen_version.is_some_and(|v| {
+            (v.0, v.1) != (current_version.0, current_version.1) && current_version > v
+        }),
+    };
+    if new_line {
+        theme_index_for_name(current_name)
+    } else {
+        None
+    }
+}
+/// Lê a última linha vista (.cgv-last-line; legado: .cgv-last-version),
+/// força o tema da linha nova se for o caso e guarda a linha atual.
+/// Devolve true se o tema mudou (quem chama salva as prefs).
+fn apply_line_theme_if_new() -> bool {
+    let Some(dir) = exe_dir() else { return false };
+    let seen_line = std::fs::read_to_string(dir.join(".cgv-last-line")).ok();
+    let seen_version = std::fs::read_to_string(dir.join(".cgv-last-version"))
+        .ok()
+        .and_then(|t| update::parse_remote_version(&t));
+    let forced = forced_theme_for_line(
+        seen_line.as_deref(),
+        seen_version,
+        RELEASE_NAME,
+        update::APP_VERSION,
+    );
+    let _ = std::fs::write(dir.join(".cgv-last-line"), RELEASE_NAME);
+    match forced {
+        Some(idx) => {
+            THEME.store(idx, Ordering::Relaxed);
+            ACCENT_RGB.store(THEME_ACCENTS[idx as usize], Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+/// Tamanho de janela que sempre cabe na tela, com margem: nunca
+/// passa da área útil, mesmo em tela pequena ou com zoom alto.
+fn fit_window_size(screen: egui::Vec2, desired: egui::Vec2) -> egui::Vec2 {
+    let avail = egui::vec2(
+        (screen.x - 48.0).max(160.0),
+        (screen.y - 48.0).max(160.0),
+    );
+    egui::vec2(desired.x.min(avail.x), desired.y.min(avail.y))
+}
 /// Temas de fundo claro (base Visuals::light): claro e roxo claro.
 fn theme_is_light() -> bool { matches!(theme(), 1 | 6 | 9) }
 fn rgb(v: u32) -> egui::Color32 {
@@ -658,6 +774,20 @@ struct App {
     join_dur: f64,
     /// Feedback de clique: (posição, quando) do último clique.
     click_anim: Option<(egui::Pos2, Instant)>,
+    /// Larguras expandidas lembradas dos painéis laterais (a que o
+    /// usuário deixou arrastando), pra deslizar de/para elas.
+    left_panel_w: f32,
+    right_panel_w: f32,
+    /// Deslize do painel direito: (largura de partida, quando).
+    right_slide: Option<(f32, Instant)>,
+    /// Largura atual desenhada do painel direito (partida do deslize).
+    right_current_w: f32,
+    /// Troca de painel esquerdo/aba direita: modo anterior e quando
+    /// trocou, pra fade/deslize do conteúdo.
+    left_prev_mode: u8,
+    left_switch_at: Option<Instant>,
+    right_prev_tab: u8,
+    right_switch_at: Option<Instant>,
 }
 
 /// Foto das configurações ao abrir a janela (Cancelar reverte).
@@ -673,6 +803,10 @@ struct SettingsBackup {
     export_quality: usize,
     export_sound: bool,
     animations: bool,
+    anim_window: bool,
+    anim_click: bool,
+    anim_sidebar: bool,
+    anim_tabs: bool,
 }
 
 impl App {
@@ -817,6 +951,18 @@ impl App {
             settings_backup: None,
             join_dur: 0.5,
             click_anim: None,
+            left_panel_w: 252.0,
+            right_panel_w: 320.0,
+            right_slide: None,
+            right_current_w: if RIGHT_COLLAPSED.load(Ordering::Relaxed) {
+                36.0
+            } else {
+                320.0
+            },
+            left_prev_mode: 0,
+            left_switch_at: None,
+            right_prev_tab: 0,
+            right_switch_at: None,
         }
     }
 
@@ -972,16 +1118,14 @@ impl App {
             return;
         }
         let screen = ctx.screen_rect();
-        let w = (screen.width() - 48.0).clamp(360.0, 680.0);
-        let h = (screen.height() - 64.0).clamp(320.0, 560.0);
+        let size = fit_window_size(screen.size(), egui::vec2(680.0, 560.0));
+        let (w, h) = (size.x, size.y);
         let mut open = true;
         let mut dismiss = false;
         egui::Window::new("Novidades")
             .collapsible(false)
-            .resizable(true)
-            .default_size([w, h])
-            .min_size([360.0, 300.0])
-            .max_size([screen.width() - 24.0, screen.height() - 24.0])
+            .resizable(false)
+            .fixed_size([w, h])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, (1.0 - t) * 14.0])
             .open(&mut open)
             .show(ctx, |ui| {
@@ -1002,9 +1146,12 @@ impl App {
                 );
                 ui.add_space(8.0);
                 ui.separator();
+                // altura da rolagem calculada do tamanho fixo da
+                // janela (cabeçalho + rodapé reservados): o botão
+                // nunca sai da tela
                 egui::ScrollArea::vertical()
                     .id_salt("release-notes-scroll")
-                    .max_height(ui.available_height() - 58.0)
+                    .max_height((h - 196.0).max(80.0))
                     .show(ui, |ui| {
                         for (category, items) in RELEASE_NOTES {
                             ui.add_space(12.0);
@@ -1018,7 +1165,9 @@ impl App {
                             for item in *items {
                                 ui.horizontal(|ui| {
                                     ui.label(egui::RichText::new("-").color(muted()));
-                                    ui.label(egui::RichText::new(*item).size(14.0));
+                                    ui.label(
+                                        egui::RichText::new(*item).size(14.0).color(text()),
+                                    );
                                 });
                             }
                         }
@@ -1876,6 +2025,15 @@ impl App {
             ((clip.opacity * 100.0) as i32).hash(&mut hasher);
             ((clip.transform_scale * 100.0) as i32).hash(&mut hasher);
             clip.text.hash(&mut hasher);
+            ((clip.text_size * 10.0) as i32).hash(&mut hasher);
+            format!("{:?}", clip.text_pos).hash(&mut hasher);
+            clip.text_color.hash(&mut hasher);
+            clip.text_bg.hash(&mut hasher);
+            format!("{:?}", clip.text_anim).hash(&mut hasher);
+            clip.text_font.hash(&mut hasher);
+            format!("{:?}", clip.text_preset).hash(&mut hasher);
+            format!("{:?}", clip.join_transition).hash(&mut hasher);
+            ((clip.join_transition_dur * 100.0) as i32).hash(&mut hasher);
             self.project.overlays_at(*timeline_t).len().hash(&mut hasher);
             format!("{:?}", self.blend_preview).hash(&mut hasher);
             format!("{:?}", self.fx_blend_preview).hash(&mut hasher);
@@ -2807,7 +2965,7 @@ impl App {
                             4 => self.left_mode == 2,
                             // recolhido, nenhuma aba está "acesa":
                             // clicar em TEXTO/EFEITOS reabre o painel
-                            5 => !self.right_collapsed && self.right_tab == 0,
+                            5 => self.left_mode == 5,
                             6 => !self.right_collapsed && self.right_tab == 1,
                             _ => self.settings_open,
                         };
@@ -2827,7 +2985,7 @@ impl App {
                                 2 => self.left_mode = 3,
                                 3 => self.left_mode = 4,
                                 4 => self.left_mode = 2,
-                                5 => self.open_right_tab(ctx, 0),
+                                5 => self.left_mode = 5,
                                 6 => self.open_right_tab(ctx, 1),
                                 _ => self.settings_open = true,
                             }
@@ -2839,13 +2997,212 @@ impl App {
     }
 
     fn left_panel(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("left")
-            .resizable(true)
-            .default_width(252.0)
-            .width_range(180.0..=520.0)
-            .frame(panel_frame(panel()))
-            .show(ctx, |ui| {
+        // trocar de painel no rail desliza a largura e faz fade do
+        // conteúdo (toggle "barra lateral"/"painel e abas")
+        if self.left_mode != self.left_prev_mode {
+            self.left_prev_mode = self.left_mode;
+            self.left_switch_at = if anim_sidebar_on() || anim_tabs_on() {
+                Some(Instant::now())
+            } else {
+                None
+            };
+        }
+        let progress = match self.left_switch_at {
+            Some(at) => {
+                let k = at.elapsed().as_secs_f32() / 0.2;
+                if k >= 1.0 {
+                    self.left_switch_at = None;
+                    1.0
+                } else {
+                    ctx.request_repaint();
+                    k
+                }
+            }
+            None => 1.0,
+        };
+        let settled = progress >= 1.0;
+        let width = if anim_sidebar_on() {
+            slide_width((self.left_panel_w - 36.0).max(120.0), self.left_panel_w, progress)
+        } else {
+            self.left_panel_w
+        };
+        let opacity = if anim_tabs_on() {
+            0.3 + 0.7 * ease_out(progress)
+        } else {
+            1.0
+        };
+        let panel = egui::SidePanel::left("left").frame(panel_frame(panel()));
+        let panel = if settled {
+            panel
+                .resizable(true)
+                .default_width(self.left_panel_w)
+                .width_range(180.0..=520.0)
+        } else {
+            panel.resizable(false).exact_width(width)
+        };
+        let resp = panel.show(ctx, |ui| {
+              ui.set_opacity(opacity);
               egui::ScrollArea::vertical().id_salt("left-scroll").show(ui, |ui| {
+                if self.left_mode == 5 {
+                    section(ui, "TEXTO");
+                    let sel = self.selected.filter(|&i| i < self.project.clips.len());
+                    match sel {
+                        None => {
+                            ui.label(egui::RichText::new("seleciona um clipe na timeline pra escrever nele").color(muted()));
+                        }
+                        Some(sel) => {
+                            ui.label(egui::RichText::new(format!("clipe: {}", self.project.clips[sel].name)).small().color(muted()));
+                            ui.add_space(4.0);
+                            let mut apply_preset: Option<TextPreset> = None;
+                            {
+                                let clip = &mut self.project.clips[sel];
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut clip.text)
+                                        .hint_text("escreve o texto aqui…")
+                                        .desired_rows(3)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label("Tamanho");
+                                    ui.add(egui::Slider::new(&mut clip.text_size, 20.0..=160.0));
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Posição");
+                                    for (pos, name) in [(TextPos::Top, "em cima"), (TextPos::Center, "centro"), (TextPos::Bottom, "embaixo")] {
+                                        if ui.selectable_label(clip.text_pos == pos, name).clicked() {
+                                            clip.text_pos = pos;
+                                        }
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Cor");
+                                    for (name, rgb) in [
+                                        ("branco", [255, 255, 255]),
+                                        ("preto", [0, 0, 0]),
+                                        ("magenta", [255, 46, 166]),
+                                        ("ciano", [34, 211, 238]),
+                                        ("amarelo", [250, 204, 21]),
+                                        ("verde brat", [138, 206, 0]),
+                                    ] {
+                                        let btn = egui::Button::new("■")
+                                            .fill(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                            .small();
+                                        if ui.add(btn).on_hover_text(name).clicked() {
+                                            clip.text_color = rgb;
+                                        }
+                                    }
+                                    ui.color_edit_button_srgb(&mut clip.text_color);
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(&mut clip.text_bg, "fundo escuro");
+                                    ui.label("Animação");
+                                    egui::ComboBox::from_id_salt("textanim-panel")
+                                        .selected_text(match clip.text_anim {
+                                            TextAnim::None => "nenhuma",
+                                            TextAnim::Pulse => "pulsar",
+                                            TextAnim::Glitch => "glitch",
+                                            TextAnim::SlideUp => "subir",
+                                            TextAnim::Typewriter => "digitando",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut clip.text_anim, TextAnim::None, "nenhuma");
+                                            ui.selectable_value(&mut clip.text_anim, TextAnim::Pulse, "pulsar");
+                                            ui.selectable_value(&mut clip.text_anim, TextAnim::Glitch, "glitch");
+                                            ui.selectable_value(&mut clip.text_anim, TextAnim::SlideUp, "subir");
+                                            ui.selectable_value(&mut clip.text_anim, TextAnim::Typewriter, "digitando");
+                                        });
+                                });
+                                // fonte instalada com busca
+                                ui.horizontal(|ui| {
+                                    ui.label("Fonte");
+                                    let current_name = if clip.text_font.trim().is_empty() {
+                                        "cybergrunge".to_string()
+                                    } else {
+                                        std::path::Path::new(&clip.text_font)
+                                            .file_stem()
+                                            .map(|s| s.to_string_lossy().replace(['-', '_'], " "))
+                                            .unwrap_or_else(|| clip.text_font.clone())
+                                    };
+                                    egui::ComboBox::from_id_salt("text-font-panel")
+                                        .selected_text(current_name)
+                                        .width(190.0)
+                                        .height(340.0)
+                                        .show_ui(ui, |ui| {
+                                            let search_id = egui::Id::new("font-search-panel");
+                                            let mut query: String = ui.memory(|m| m.data.get_temp(search_id)).unwrap_or_default();
+                                            if ui.add(egui::TextEdit::singleline(&mut query).hint_text("buscar fonte...").desired_width(220.0)).changed() {
+                                                ui.memory_mut(|m| m.data.insert_temp(search_id, query.clone()));
+                                            }
+                                            if ui.selectable_label(clip.text_font.trim().is_empty(), "cybergrunge (bitmap)").clicked() {
+                                                clip.text_font.clear();
+                                            }
+                                            let q = query.trim().to_lowercase();
+                                            let mut shown = 0;
+                                            for f in crate::font::system_fonts() {
+                                                if shown >= 250 { break; }
+                                                if !q.is_empty() && !f.name.to_lowercase().contains(&q) { continue; }
+                                                shown += 1;
+                                                let path = f.path.to_string_lossy().into_owned();
+                                                if ui.selectable_label(clip.text_font == path, &f.name).clicked() {
+                                                    clip.text_font = path;
+                                                }
+                                            }
+                                            if shown == 0 {
+                                                ui.label(egui::RichText::new("nenhuma fonte encontrada").small().color(muted()));
+                                            }
+                                        });
+                                });
+                            }
+                            ui.add_space(8.0);
+                            section(ui, "GERADORES DE TEXTO");
+                            ui.label(egui::RichText::new("estilo Movie Maker — clica e aplica no clipe").small().color(muted()));
+                            ui.add_space(4.0);
+                            let current_preset = self.project.clips[sel].text_preset;
+                            for &preset in TextPreset::all() {
+                                let active = current_preset == preset;
+                                let (fill, fg) = if preset == TextPreset::Brat {
+                                    (egui::Color32::from_rgb(138, 206, 0), egui::Color32::BLACK)
+                                } else if active {
+                                    (accent(), on_accent())
+                                } else {
+                                    (panel2(), text())
+                                };
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(format!("{}\n{}", preset.label(), preset.desc()))
+                                        .size(12.0)
+                                        .color(fg),
+                                )
+                                .fill(fill)
+                                .min_size(egui::vec2(ui.available_width(), 46.0));
+                                if ui.add(btn).clicked() {
+                                    apply_preset = Some(preset);
+                                }
+                                ui.add_space(4.0);
+                            }
+                            if current_preset != TextPreset::None
+                                && ui.button("Tirar gerador (texto normal)").clicked()
+                            {
+                                apply_preset = Some(TextPreset::None);
+                            }
+                            if let Some(preset) = apply_preset {
+                                self.snapshot();
+                                let clip = &mut self.project.clips[sel];
+                                if clip.text.trim().is_empty() {
+                                    clip.text = if preset == TextPreset::Brat {
+                                        "brat".into()
+                                    } else {
+                                        "seu texto aqui".into()
+                                    };
+                                }
+                                clip.apply_text_preset(preset);
+                                let start = self.project.clip_start(sel);
+                                self.seek(start);
+                                self.status = format!("gerador {} aplicado — play pra ver", preset.label());
+                            }
+                        }
+                    }
+                    return;
+                }
                 if self.left_mode == 4 {
                     section(ui, "TRANSIÇÕES");
                     ui.label(egui::RichText::new("clica pra aplicar na junção do clipe selecionado com o anterior da V1").small().color(muted()));
@@ -2865,6 +3222,16 @@ impl App {
                         (Transition::Zoom, "o novo chega ampliado e assenta"),
                         (Transition::Flash, "clarão branco no meio da junção"),
                         (Transition::Glitch, "o novo entra glitchado e resolve"),
+                        (Transition::PagePeel, "imagem descolada revelando a outra"),
+                        (Transition::StickerPeel, "arrancando um adesivo, verso branco"),
+                        (Transition::PageCurl, "página de livro virando"),
+                        (Transition::StarWipe, "estrela expandindo e substituindo"),
+                        (Transition::HeartWipe, "a próxima aparece dentro de um coração"),
+                        (Transition::Checker, "quadradinhos revelando a próxima"),
+                        (Transition::ClockWipe, "varredura circular igual relógio"),
+                        (Transition::Blinds, "persianas revelando em faixas"),
+                        (Transition::Spiral, "espiral girando e abrindo"),
+                        (Transition::Iris, "círculo abrindo igual lente de câmera"),
                     ] {
                         let active = current == Some(kind);
                         let btn = egui::Button::new(
@@ -2998,7 +3365,7 @@ impl App {
                                             .into()
                                 }
                                 2 => self.open_right_tab(ctx, 0),
-                                3 => self.open_right_tab(ctx, 0),
+                                3 => self.left_mode = 5,
                                 4 => self.enter_transform(),
                                 5 => self.freeze_frame(),
                                 _ => {}
@@ -3281,6 +3648,9 @@ impl App {
                 }
               });
             });
+        if settled {
+            self.left_panel_w = resp.response.rect.width().clamp(180.0, 520.0);
+        }
     }
 
     /// Recolhe/expande o painel direito e persiste a preferência.
@@ -3294,6 +3664,12 @@ impl App {
             self.right_collapsed = collapsed;
             RIGHT_COLLAPSED.store(collapsed, Ordering::Relaxed);
             save_prefs(ui_zoom());
+            // deslize suave de largura a partir da largura atual
+            self.right_slide = if anim_sidebar_on() {
+                Some((self.right_current_w, Instant::now()))
+            } else {
+                None
+            };
         }
     }
 
@@ -3317,42 +3693,81 @@ impl App {
     }
 
     fn right_panel(&mut self, ctx: &egui::Context) {
-        if self.right_collapsed {
-            // Faixa fina com o botão de mostrar sempre alcançável.
-            // Id próprio ("right-collapsed") pra largura arrastada
-            // do painel expandido ("right") não ser sobrescrita:
-            // ao expandir, volta a largura que o usuário deixou.
-            egui::SidePanel::right("right-collapsed")
-                .resizable(false)
-                .exact_width(36.0)
-                .frame(
-                    egui::Frame::default()
-                        .fill(panel())
-                        .inner_margin(egui::Margin::same(4)),
-                )
-                .show(ctx, |ui| {
-                    let btn = egui::Button::new(
-                        egui::RichText::new("◀").strong().color(text()),
-                    )
-                    .fill(panel2())
-                    .corner_radius(egui::CornerRadius::ZERO)
-                    .min_size(egui::vec2(28.0, 36.0));
-                    if ui
-                        .add(btn)
-                        .on_hover_text("Mostrar painel do clipe (inspector, efeitos e áudio)")
-                        .clicked()
-                    {
-                        self.set_right_collapsed(ctx, false);
-                    }
-                });
-            return;
+        // troca de aba: fade do conteúdo (toggle "painel e abas")
+        if self.right_tab != self.right_prev_tab {
+            self.right_prev_tab = self.right_tab;
+            self.right_switch_at = if anim_tabs_on() {
+                Some(Instant::now())
+            } else {
+                None
+            };
         }
-        egui::SidePanel::right("right")
-            .resizable(true)
-            .default_width(320.0)
-            .width_range(260.0..=600.0)
-            .frame(panel_frame(panel()))
-            .show(ctx, |ui| {
+        let tab_opacity = match self.right_switch_at {
+            Some(at) => {
+                let k = at.elapsed().as_secs_f32() / 0.18;
+                if k >= 1.0 {
+                    self.right_switch_at = None;
+                    1.0
+                } else {
+                    ctx.request_repaint();
+                    0.3 + 0.7 * ease_out(k)
+                }
+            }
+            None => 1.0,
+        };
+        // recolher/expandir desliza a largura entre a faixa fina
+        // (36) e a largura expandida que o usuário deixou
+        let target = if self.right_collapsed {
+            36.0
+        } else {
+            self.right_panel_w
+        };
+        let (width, settled) = match self.right_slide {
+            Some((from, at)) if anim_sidebar_on() => {
+                let k = at.elapsed().as_secs_f32() / 0.22;
+                if k >= 1.0 {
+                    self.right_slide = None;
+                    (target, true)
+                } else {
+                    ctx.request_repaint();
+                    (slide_width(from, target, k), false)
+                }
+            }
+            _ => {
+                self.right_slide = None;
+                (target, true)
+            }
+        };
+        self.right_current_w = width;
+        let panel = egui::SidePanel::right("right").frame(panel_frame(panel()));
+        let panel = if settled && !self.right_collapsed {
+            panel
+                .resizable(true)
+                .default_width(self.right_panel_w)
+                .width_range(260.0..=600.0)
+        } else {
+            panel.resizable(false).exact_width(width)
+        };
+        let resp = panel.show(ctx, |ui| {
+            if width < 120.0 {
+                // faixa fina (recolhido ou deslizando): só o botão
+                // de mostrar, sempre alcançável
+                let btn = egui::Button::new(
+                    egui::RichText::new("◀").strong().color(text()),
+                )
+                .fill(panel2())
+                .corner_radius(egui::CornerRadius::ZERO)
+                .min_size(egui::vec2(28.0, 36.0));
+                if ui
+                    .add(btn)
+                    .on_hover_text("Mostrar painel do clipe (inspector, efeitos e áudio)")
+                    .clicked()
+                {
+                    self.set_right_collapsed(ctx, false);
+                }
+                return;
+            }
+            ui.set_opacity(tab_opacity);
                 // abas INSPECTOR / EFFECTS / AUDIO (referência NOISE)
                 ui.horizontal(|ui| {
                     for (i, label) in ["CLIPE", "EFEITOS", "ÁUDIO"].iter().enumerate() {
@@ -3990,7 +4405,7 @@ impl App {
                     });
 
                     // ---------- texto
-                    egui::CollapsingHeader::new("Texto / legenda").default_open(false).show(ui, |ui| {
+                    egui::CollapsingHeader::new("Texto / legenda").default_open(true).show(ui, |ui| {
                         let clip = &mut self.project.clips[sel];
                         ui.add(
                             egui::TextEdit::multiline(&mut clip.text)
@@ -4362,6 +4777,10 @@ impl App {
                     }
                 });
             });
+        if settled && !self.right_collapsed {
+            self.right_panel_w = resp.response.rect.width().clamp(260.0, 600.0);
+            self.right_current_w = self.right_panel_w;
+        }
     }
 
     fn center(&mut self, ctx: &egui::Context) {
@@ -5860,27 +6279,32 @@ impl App {
                 export_quality: self.export_quality,
                 export_sound: EXPORT_SOUND.load(Ordering::Relaxed),
                 animations: animations_on(),
+                anim_window: ANIM_WINDOW.load(Ordering::Relaxed),
+                anim_click: ANIM_CLICK.load(Ordering::Relaxed),
+                anim_sidebar: ANIM_SIDEBAR.load(Ordering::Relaxed),
+                anim_tabs: ANIM_TABS.load(Ordering::Relaxed),
             });
         }
-        const CATS: [&str; 5] = [
+        const CATS: [&str; 6] = [
             "Geral",
             "Interface",
+            "Animações",
             "Prévia e Exportação",
             "Atalhos",
             "Idioma",
         ];
         let screen = ctx.screen_rect();
-        let w = (screen.width() - 48.0).clamp(420.0, 880.0);
-        let h = (screen.height() - 64.0).clamp(360.0, 620.0);
+        // tamanho fixo que sempre cabe na tela com margem: a janela
+        // não cresce além da área útil e o rodapé fica visível
+        let size = fit_window_size(screen.size(), egui::vec2(880.0, 620.0));
+        let (w, h) = (size.x, size.y);
         let mut open = true;
         let mut action: Option<&str> = None;
         egui::Window::new("Configurações")
             .open(&mut open)
-            .resizable(true)
+            .resizable(false)
             .collapsible(false)
-            .default_size([w, h])
-            .min_size([420.0, 340.0])
-            .max_size([screen.width() - 24.0, screen.height() - 24.0])
+            .fixed_size([w, h])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, (1.0 - t) * 14.0])
             .show(ctx, |ui| {
                 ui.set_opacity(t);
@@ -5888,15 +6312,23 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings_search)
                         .hint_text("Preferências de pesquisa")
-                        .desired_width(240.0),
+                        .desired_width(240.0_f32.min(w - 32.0)),
                 );
                 ui.add_space(8.0);
-                let body_h = (ui.available_height() - 52.0).max(180.0);
+                // corpo calculado do tamanho fixo: busca em cima e
+                // rodapé OK/Cancelar/Aplicar embaixo sempre visíveis,
+                // fora da área rolável
+                let body_h = (h - 148.0).max(96.0);
+                let cat_w = if w < 560.0 { 150.0 } else { 200.0 };
                 ui.horizontal_top(|ui| {
                     // lista de categorias à esquerda
                     ui.vertical(|ui| {
-                        ui.set_width(200.0);
+                        ui.set_width(cat_w);
                         ui.set_height(body_h);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-cats-scroll")
+                            .max_height(body_h)
+                            .show(ui, |ui| {
                         let query = self.settings_search.trim().to_lowercase();
                         for (i, name) in CATS.iter().enumerate() {
                             if !query.is_empty()
@@ -5911,25 +6343,29 @@ impl App {
                                 ),
                             )
                             .fill(if selected { accent() } else { panel2() })
-                            .min_size(egui::vec2(196.0, 30.0));
+                            .min_size(egui::vec2(cat_w - 4.0, 30.0));
                             if ui.add(btn).clicked() {
                                 self.settings_cat = i;
                             }
                             ui.add_space(3.0);
                         }
+                            });
                     });
                     ui.separator();
                     // painel da categoria, com rolagem própria:
                     // nada fica cortado fora da janela
                     ui.vertical(|ui| {
+                        ui.set_width((w - cat_w - 48.0).max(160.0));
                         ui.set_height(body_h);
                         egui::ScrollArea::vertical()
                             .id_salt("settings-scroll")
+                            .max_height(body_h)
                             .show(ui, |ui| {
                                 ui.label(
                                     egui::RichText::new(CATS[self.settings_cat])
                                         .size(17.0)
-                                        .strong(),
+                                        .strong()
+                                        .color(text()),
                                 );
                                 ui.add_space(8.0);
                                 match self.settings_cat {
@@ -5989,17 +6425,43 @@ impl App {
                                             }
                                         });
                                         ui.label(egui::RichText::new("atalho: Ctrl + scroll do mouse").small().color(muted()));
-                                        let mut anim = animations_on();
+                                        ui.label(egui::RichText::new("animações ficam na categoria Animações.").small().color(muted()));
+                                    }
+                                    2 => {
+                                        // mestre + toggles por tipo: desligar
+                                        // um tipo desliga só ele
+                                        let mut master = animations_on();
                                         if ui
-                                            .checkbox(&mut anim, "animações da interface (abrir janelas, clique)")
+                                            .checkbox(&mut master, "animações da interface")
                                             .changed()
                                         {
-                                            ANIMATIONS.store(anim, Ordering::Relaxed);
+                                            ANIMATIONS.store(master, Ordering::Relaxed);
                                             style(ctx);
                                             save_prefs(ui_zoom());
                                         }
+                                        ui.add_space(6.0);
+                                        for (label, store) in [
+                                            ("abrir janela", &ANIM_WINDOW),
+                                            ("clique", &ANIM_CLICK),
+                                            ("barra lateral (recolher/expandir e trocar painel)", &ANIM_SIDEBAR),
+                                            ("transições de painel e abas", &ANIM_TABS),
+                                        ] {
+                                            let mut on = store.load(Ordering::Relaxed);
+                                            let resp = ui.add_enabled(
+                                                master,
+                                                egui::Checkbox::new(&mut on, label),
+                                            );
+                                            if resp.changed() {
+                                                store.store(on, Ordering::Relaxed);
+                                                style(ctx);
+                                                save_prefs(ui_zoom());
+                                            }
+                                        }
+                                        if !master {
+                                            ui.label(egui::RichText::new("com o mestre desligado, nenhum tipo anima.").small().color(muted()));
+                                        }
                                     }
-                                    2 => {
+                                    3 => {
                                         ui.checkbox(&mut self.audio_on, "áudio da prévia ligado");
                                         ui.checkbox(&mut self.loop_playback, "loop na timeline");
                                         ui.checkbox(&mut self.export_hd, "exportar em HD (1080p)");
@@ -6030,7 +6492,7 @@ impl App {
                                             }
                                         });
                                     }
-                                    3 => {
+                                    4 => {
                                         for line in [
                                             "Espaço — play / pause",
                                             "J / K / L — ré / pausa / play (J e L repetidos aceleram 2x, 4x)",
@@ -6085,6 +6547,10 @@ impl App {
                     ACCENT_RGB.store(b.accent_rgb, Ordering::Relaxed);
                     EXPORT_SOUND.store(b.export_sound, Ordering::Relaxed);
                     ANIMATIONS.store(b.animations, Ordering::Relaxed);
+                    ANIM_WINDOW.store(b.anim_window, Ordering::Relaxed);
+                    ANIM_CLICK.store(b.anim_click, Ordering::Relaxed);
+                    ANIM_SIDEBAR.store(b.anim_sidebar, Ordering::Relaxed);
+                    ANIM_TABS.store(b.anim_tabs, Ordering::Relaxed);
                     self.audio_on = b.audio_on;
                     self.loop_playback = b.loop_playback;
                     self.export_hd = b.export_hd;
@@ -6553,7 +7019,7 @@ fn color_wheel(ui: &mut egui::Ui, params: &mut [f32; 3]) {
 /// Chamar todo frame com o estado aberto/fechado; com animações
 /// desligadas nas Configurações, devolve 1 na hora.
 fn window_anim(ctx: &egui::Context, id: &str, open: bool) -> f32 {
-    if !animations_on() {
+    if !anim_window_on() {
         // mantém o estado interno coerente pra religar sem salto
         let _ = ctx.animate_bool_with_time(egui::Id::new(("window-anim", id)), open, 0.0);
         return if open { 1.0 } else { 0.0 };
@@ -6591,7 +7057,7 @@ fn open_folder(path: &std::path::Path) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // feedback de clique: anel expandindo onde clicou
-        if animations_on() {
+        if anim_click_on() {
             if let Some(pos) = ctx.input(|i| {
                 if i.pointer.primary_clicked() {
                     i.pointer.interact_pos()
@@ -6795,7 +7261,7 @@ fn style(ctx: &egui::Context) {
     style.spacing.slider_width = 190.0;
     style.spacing.scroll.bar_width = 10.0;
     style.spacing.scroll.floating = false;
-    style.animation_time = if animations_on() { 0.12 } else { 0.0 };
+    style.animation_time = if anim_tabs_on() { 0.12 } else { 0.0 };
     style.text_styles.insert(
         egui::TextStyle::Heading,
         egui::FontId::proportional(20.0),
@@ -6955,7 +7421,8 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod prefs_tests {
     use super::{
-        clamp_ui_zoom, loop_wrap, on_accent_for, palette_for, snap_blade_time, zoom_after,
+        anim_effective, clamp_ui_zoom, ease_out, fit_window_size, forced_theme_for_line,
+        loop_wrap, on_accent_for, palette_for, slide_width, snap_blade_time, zoom_after,
         Prefs, THEME_ACCENTS, THEME_NAMES,
     };
     use crate::model::{Clip, MediaKind, Project};
@@ -6969,6 +7436,8 @@ mod prefs_tests {
         assert!(!prefs.right_collapsed);
         assert!(prefs.export_sound);
         assert!(prefs.animations);
+        assert!(prefs.anim_window && prefs.anim_click);
+        assert!(prefs.anim_sidebar && prefs.anim_tabs);
         assert_eq!(prefs.theme, 5);
     }
 
@@ -7066,6 +7535,83 @@ mod prefs_tests {
                 assert_ne!(bgs[a], bgs[b]);
             }
         }
+    }
+
+    #[test]
+    fn toggles_de_animacao_por_tipo_sobrevivem_ao_roundtrip() {
+        let prefs = Prefs {
+            anim_click: false,
+            anim_sidebar: false,
+            ..Prefs::default()
+        };
+        let text = serde_json::to_string(&prefs).unwrap();
+        let back: Prefs = serde_json::from_str(&text).unwrap();
+        assert!(!back.anim_click && !back.anim_sidebar);
+        assert!(back.anim_window && back.anim_tabs && back.animations);
+        // mestre desligado desliga tudo; tipo desligado, só ele
+        assert!(anim_effective(true, true));
+        assert!(!anim_effective(true, false));
+        assert!(!anim_effective(false, true));
+        assert!(!anim_effective(false, false));
+    }
+
+    #[test]
+    fn deslize_de_largura_e_suave_e_chega_no_alvo() {
+        assert_eq!(slide_width(36.0, 320.0, 0.0), 36.0);
+        assert_eq!(slide_width(36.0, 320.0, 1.0), 320.0);
+        let mid = slide_width(36.0, 320.0, 0.5);
+        assert!(mid > 36.0 && mid < 320.0, "mid={mid}");
+        // recolher também desliza de volta
+        assert_eq!(slide_width(320.0, 36.0, 1.0), 36.0);
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        assert_eq!(ease_out(2.0), 1.0);
+    }
+
+    #[test]
+    fn linha_nova_forca_tema_da_atualizacao() {
+        // Violetcut -> Interlude: força o tema Interlude (índice 10)
+        assert_eq!(
+            forced_theme_for_line(Some("Violetcut"), Some((0, 37, 9)), "Interlude", (0, 38, 0)),
+            Some(10)
+        );
+        // legado sem nome guardado: meio da versão subiu, força
+        assert_eq!(
+            forced_theme_for_line(None, Some((0, 37, 9)), "Interlude", (0, 38, 1)),
+            Some(10)
+        );
+        // correção na mesma linha não força
+        assert_eq!(
+            forced_theme_for_line(Some("Interlude"), Some((0, 38, 0)), "Interlude", (0, 38, 1)),
+            None
+        );
+        assert_eq!(
+            forced_theme_for_line(None, Some((0, 38, 0)), "Interlude", (0, 38, 1)),
+            None
+        );
+        // primeira instalação não força
+        assert_eq!(forced_theme_for_line(None, None, "Interlude", (0, 38, 0)), None);
+        // linha nova sem tema com esse nome mantém o atual
+        assert_eq!(
+            forced_theme_for_line(Some("Interlude"), Some((0, 38, 1)), "SemTema", (0, 39, 0)),
+            None
+        );
+    }
+
+    #[test]
+    fn janela_sempre_cabe_na_tela() {
+        // tela grande: tamanho desejado
+        assert_eq!(
+            fit_window_size(egui::vec2(1440.0, 900.0), egui::vec2(880.0, 620.0)),
+            egui::vec2(880.0, 620.0)
+        );
+        // tela menor que a janela: encolhe com margem de 24 por lado
+        let s = fit_window_size(egui::vec2(800.0, 500.0), egui::vec2(880.0, 620.0));
+        assert_eq!(s, egui::vec2(752.0, 452.0));
+        assert!(s.x <= 800.0 - 48.0 && s.y <= 500.0 - 48.0);
+        // tela bem pequena continua cabendo
+        let s = fit_window_size(egui::vec2(360.0, 300.0), egui::vec2(680.0, 560.0));
+        assert!(s.x < 360.0 && s.y < 300.0, "{s:?}");
     }
 
     #[test]
