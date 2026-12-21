@@ -6,7 +6,19 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Violetcut: 0.37.08 — atual
+## Violetcut: 0.37.09 — atual
+
+[ REPRODUÇÃO ]
+
+- Corrigido loop brusco com efeitos ativos: a emenda não zera o
+  Gross Beat nem pula fase
+
+[ INTERFACE ]
+
+- Corrigidos títulos invisíveis no painel direito
+- Corrigido zoom da interface e Ctrl+scroll instáveis
+
+### Violetcut: 0.37.08
 
 - Som ao terminar de exportar (som escolhido pelo Victor, embutido
   no app); erro tem som grave diferente; dá pra desligar nas

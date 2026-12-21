@@ -37,7 +37,9 @@ static ACCENT_RGB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// "Eyesync: 0.36.0". Atualizar nome e lista a cada versão nova.
 const RELEASE_NAME: &str = "Violetcut";
 const RELEASE_NOTES: &[&str] = &[
-    "Som ao terminar de exportar (dá pra desligar nas Configurações).",
+    "Loop suave com efeitos: a emenda não zera o Gross Beat nem pula fase.",
+    "Títulos do painel direito visíveis em qualquer tema.",
+    "Zoom da interface e Ctrl+scroll funcionando, slider aplicando na hora.",
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -82,6 +84,22 @@ impl Default for Prefs {
 }
 /// Lê as prefs e aplica tema/destaque nos atômicos; devolve o zoom.
 /// Arquivo ausente ou corrompido = padrão, sem quebrar a abertura.
+/// Espelho do zoom da interface: é a fonte única do valor atual.
+/// Ler `ctx.zoom_factor()` pra decidir o próximo zoom era a causa
+/// da instabilidade — ele só atualiza no fim do pass, então slider
+/// e Ctrl+scroll liam o valor atrasado e brigavam com o aplicado.
+static UI_ZOOM_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+fn clamp_ui_zoom(z: f32) -> f32 {
+    if z.is_finite() { z.clamp(0.6, 1.8) } else { 1.0 }
+}
+fn ui_zoom() -> f32 {
+    clamp_ui_zoom(f32::from_bits(UI_ZOOM_BITS.load(Ordering::Relaxed)))
+}
+/// Zoom depois de um delta multiplicativo (Ctrl+scroll/pinch do egui).
+fn zoom_after(current: f32, delta_factor: f32) -> f32 {
+    clamp_ui_zoom(current * delta_factor)
+}
 fn load_prefs() -> f32 {
     let prefs: Prefs = exe_dir()
         .and_then(|d| std::fs::read_to_string(d.join(".cgv-prefs.json")).ok())
@@ -91,7 +109,9 @@ fn load_prefs() -> f32 {
     ACCENT_RGB.store(prefs.accent_rgb & 0xFF_FFFF, Ordering::Relaxed);
     RIGHT_COLLAPSED.store(prefs.right_collapsed, Ordering::Relaxed);
     EXPORT_SOUND.store(prefs.export_sound, Ordering::Relaxed);
-    if prefs.zoom.is_finite() { prefs.zoom.clamp(0.6, 1.8) } else { 1.0 }
+    let zoom = clamp_ui_zoom(prefs.zoom);
+    UI_ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
+    zoom
 }
 fn save_prefs(zoom: f32) {
     let prefs = Prefs {
@@ -107,7 +127,8 @@ fn save_prefs(zoom: f32) {
 }
 /// Zoom da interface + persistência (todo caminho de zoom passa aqui).
 fn set_ui_zoom(ctx: &egui::Context, z: f32) {
-    let z = z.clamp(0.6, 1.8);
+    let z = clamp_ui_zoom(z);
+    UI_ZOOM_BITS.store(z.to_bits(), Ordering::Relaxed);
     ctx.set_zoom_factor(z);
     save_prefs(z);
 }
@@ -119,7 +140,9 @@ fn accent() -> egui::Color32 {
 /// Cor legível sobre o accent (que o usuário pode trocar):
 /// branco em accent escuro, quase-preto em accent claro.
 fn on_accent() -> egui::Color32 {
-    let c = accent();
+    on_accent_for(accent())
+}
+fn on_accent_for(c: egui::Color32) -> egui::Color32 {
     let lum = 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
     if lum > 150.0 {
         egui::Color32::from_rgb(0x14, 0x10, 0x1C)
@@ -463,6 +486,14 @@ struct App {
     fx_state: effects::FxState,
     fx_state_before: effects::FxState,
     fx_last_t: f64,
+    /// Tempo acumulado dos loops da timeline: os efeitos recebem
+    /// timeline_t + isto, então fase (Gross Beat) e histórico
+    /// atravessam a emenda do loop sem salto nem reset.
+    fx_time_offset: f64,
+    /// Geração do stream de prévia base / das camadas: frame de
+    /// geração antiga (fila de antes do seek/loop) é descartado.
+    preview_gen: u64,
+    overlay_gens: std::collections::HashMap<u64, u64>,
     effect_row_rects: Vec<egui::Rect>,
     effect_drag: Option<usize>,
     export_format: ExportFormat,
@@ -591,6 +622,9 @@ impl App {
             fx_state: effects::FxState::default(),
             fx_state_before: effects::FxState::default(),
             fx_last_t: -1.0,
+            fx_time_offset: 0.0,
+            preview_gen: 0,
+            overlay_gens: std::collections::HashMap::new(),
             effect_row_rects: Vec::new(),
             effect_drag: None,
             export_format: ExportFormat::Mp4,
@@ -805,7 +839,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let btn = egui::Button::new(
-                        egui::RichText::new("Atualizar agora").strong().color(egui::Color32::WHITE),
+                        egui::RichText::new("Atualizar agora").strong().color(on_accent()),
                     )
                     .fill(accent());
                     if ui.add(btn).clicked() {
@@ -847,7 +881,7 @@ impl App {
             }
             ui.add_space(10.0);
             let btn = egui::Button::new(
-                egui::RichText::new("Bora editar").strong().color(egui::Color32::WHITE),
+                egui::RichText::new("Bora editar").strong().color(on_accent()),
             )
             .fill(accent())
             .min_size(egui::vec2(ui.available_width(), 34.0));
@@ -1300,6 +1334,7 @@ impl App {
         self.fx_state.reset();
         self.fx_state_before.reset();
         self.fx_last_t = -1.0;
+        self.fx_time_offset = 0.0;
         let total = self.project.total_duration();
         self.playhead = t.clamp(0.0, total.max(0.0));
         self.last_seek_at = Instant::now();
@@ -1316,10 +1351,13 @@ impl App {
         let clip = self.project.clips[idx].clone();
         let (w, h) = self.project.format.preview_size();
         self.preview_clip = Some(idx);
+        self.preview_gen += 1;
+        let gen = self.preview_gen;
         // com loop o tempo na fonte dá wrap no trecho que repete;
         // reverso tocando continua aproximação (frame parado é exato)
         let source_start = clip.source_time_at(local);
         let _ = self.preview.cmd_tx.send(PreviewCmd::Start {
+            gen,
             clip,
             source_start,
             local_start: local,
@@ -1337,7 +1375,11 @@ impl App {
                 .overlay_previews
                 .entry(oclip.id)
                 .or_insert_with(media::spawn_preview);
+            let ogen = self.overlay_gens.entry(oclip.id).or_insert(0);
+            *ogen += 1;
+            let ogen = *ogen;
             let _ = preview.cmd_tx.send(PreviewCmd::Start {
+                gen: ogen,
                 clip: oclip.clone(),
                 source_start: osource,
                 local_start: olocal,
@@ -1461,6 +1503,10 @@ impl App {
         } else {
             if self.playhead >= self.project.total_duration() - 0.05 {
                 self.playhead = 0.0;
+                self.fx_state.reset();
+                self.fx_state_before.reset();
+                self.fx_last_t = -1.0;
+                self.fx_time_offset = 0.0;
             }
             self.playing = true;
             self.last_tick = Instant::now();
@@ -1507,10 +1553,18 @@ impl App {
             }
             let total = self.project.total_duration();
             if self.playhead >= total {
-                if self.loop_playback {
-                    // loop: volta pro início e continua tocando
-                    self.playhead = 0.0;
-                    self.seek(0.0);
+                if self.loop_playback && total > 0.0 {
+                    // Loop suave: carrega o overshoot (não descarta o
+                    // pedaço que passou do fim), NÃO reseta o estado
+                    // dos efeitos — histórico do Gross Beat/eco e a
+                    // fase atravessam a emenda via fx_time_offset —
+                    // e reinicia preview/áudio uma vez só, já na
+                    // posição certa. Frames velhos da fila são
+                    // descartados pela geração do stream.
+                    let (wrapped, loops) = loop_wrap(self.playhead, total);
+                    self.playhead = wrapped;
+                    self.fx_time_offset += total * loops as f64;
+                    self.overlay_cache.clear();
                     self.start_preview();
                     self.start_audio();
                 } else {
@@ -1558,7 +1612,9 @@ impl App {
         // frames da prévia: fica só com o mais recente
         let mut latest = None;
         while let Ok(f) = self.preview.frame_rx.try_recv() {
-            latest = Some(f);
+            if f.gen == self.preview_gen {
+                latest = Some(f);
+            }
         }
         if let Some(f) = latest {
             self.raw_frame = Some((f.clip_id, f.timeline_t, f.local_t, f.frame));
@@ -1692,7 +1748,7 @@ impl App {
             self.fx_state = self.fx_state_before.clone();
         }
         let mut frame = raw.clone();
-        effects::process_clip_frame(&mut frame, &clip, *local_t, *timeline_t, &mut self.fx_state);
+        effects::process_clip_frame(&mut frame, &clip, *local_t, *timeline_t + self.fx_time_offset, &mut self.fx_state);
         // camadas V2/V3 compostas sobre a base (mesclagem do inspector)
         let t = *timeline_t;
         for idx in self.project.overlays_at(t) {
@@ -1719,7 +1775,7 @@ impl App {
                     }
                 }
                 let mut st = effects::FxState::default();
-                effects::process_clip_frame(&mut over, &oclip, local, t, &mut st);
+                effects::process_clip_frame(&mut over, &oclip, local, t + self.fx_time_offset, &mut st);
                 let mode = match self.blend_preview {
                     Some((i, m)) if i == idx => m,
                     _ => oclip.blend,
@@ -2196,11 +2252,11 @@ impl App {
                         }
                         ui.separator();
                         if ui.button("Zoom da interface +").clicked() {
-                            set_ui_zoom(ctx, ctx.zoom_factor() * 1.1);
+                            set_ui_zoom(ctx, zoom_after(ui_zoom(), 1.1));
                             ui.close();
                         }
                         if ui.button("Zoom da interface -").clicked() {
-                            set_ui_zoom(ctx, ctx.zoom_factor() / 1.1);
+                            set_ui_zoom(ctx, zoom_after(ui_zoom(), 1.0 / 1.1));
                             ui.close();
                         }
                         if ui.button("Zoom da interface 100%").clicked() {
@@ -2551,7 +2607,7 @@ impl App {
                             egui::RichText::new(*tip)
                                 .size(10.0)
                                 .strong()
-                                .color(if active { egui::Color32::WHITE } else { muted() }),
+                                .color(if active { on_accent() } else { muted() }),
                         )
                         .fill(if active { accent() } else { bg() })
                         .min_size(egui::vec2(62.0, 40.0));
@@ -2653,7 +2709,7 @@ impl App {
                         let btn = egui::Button::new(
                             egui::RichText::new(format!("{name}\n{desc}"))
                                 .size(12.0)
-                                .color(if active { egui::Color32::WHITE } else { text() }),
+                                .color(if active { on_accent() } else { text() }),
                         )
                         .fill(if active { accent() } else { panel2() })
                         .min_size(egui::vec2(ui.available_width(), 42.0));
@@ -2957,11 +3013,11 @@ impl App {
     /// selecionar expande de volta. Expandir manualmente sem
     /// seleção fica aberto até desselecionar de novo ou recolher
     /// no botão — a sincronização só age quando a seleção muda.
-    fn set_right_collapsed(&mut self, ctx: &egui::Context, collapsed: bool) {
+    fn set_right_collapsed(&mut self, _ctx: &egui::Context, collapsed: bool) {
         if self.right_collapsed != collapsed {
             self.right_collapsed = collapsed;
             RIGHT_COLLAPSED.store(collapsed, Ordering::Relaxed);
-            save_prefs(ctx.zoom_factor());
+            save_prefs(ui_zoom());
         }
     }
 
@@ -3025,9 +3081,12 @@ impl App {
                 ui.horizontal(|ui| {
                     for (i, label) in ["CLIPE", "EFEITOS", "ÁUDIO"].iter().enumerate() {
                         let active = self.right_tab == i as u8;
+                        // aba ativa: fundo accent (selection do egui),
+                        // então o texto é on_accent — accent sobre
+                        // accent sumia (issue de visibilidade)
                         let text = egui::RichText::new(*label)
                             .strong()
-                            .color(if active { accent() } else { muted() });
+                            .color(if active { on_accent() } else { muted() });
                         if ui.selectable_label(active, text).clicked() {
                             self.right_tab = i as u8;
                         }
@@ -3923,7 +3982,7 @@ impl App {
                                             if active { "●" } else { "+" },
                                             kind.name()
                                         ))
-                                        .color(if active { egui::Color32::WHITE } else { text() }),
+                                        .color(if active { on_accent() } else { text() }),
                                     )
                                     .fill(if active { accent() } else { panel2() })
                                     .min_size(egui::vec2(ui.available_width(), 26.0));
@@ -4148,7 +4207,7 @@ impl App {
                     ui.separator();
                     let blade_btn = egui::Button::new(
                         egui::RichText::new("Cortar (S)").strong().color(if self.tool == 1 {
-                            egui::Color32::WHITE
+                            on_accent()
                         } else {
                             text()
                         }),
@@ -4180,7 +4239,7 @@ impl App {
                     ui.separator();
                     let loop_btn = egui::Button::new(
                         egui::RichText::new("LOOP").strong().color(if self.loop_playback {
-                            egui::Color32::WHITE
+                            on_accent()
                         } else {
                             muted()
                         }),
@@ -4223,7 +4282,7 @@ impl App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
-                            egui::RichText::new("EXPORT").strong().color(egui::Color32::WHITE),
+                            egui::RichText::new("EXPORT").strong().color(on_accent()),
                         )
                         .fill(accent());
                         if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
@@ -5224,7 +5283,7 @@ impl App {
                         }
                     }
                     let btn = egui::Button::new(
-                        egui::RichText::new("EXPORT").strong().color(egui::Color32::WHITE),
+                        egui::RichText::new("EXPORT").strong().color(on_accent()),
                     )
                     .fill(accent())
                     .min_size(egui::vec2(ui.available_width(), 36.0));
@@ -5342,7 +5401,7 @@ impl App {
                     let btn = egui::Button::new(
                         egui::RichText::new("Gerar capa girando")
                             .strong()
-                            .color(egui::Color32::WHITE),
+                            .color(on_accent()),
                     )
                     .fill(accent())
                     .min_size(egui::vec2(ui.available_width(), 36.0));
@@ -5422,7 +5481,7 @@ impl App {
                         if ui.selectable_label(theme() == i, name).clicked() {
                             THEME.store(i, Ordering::Relaxed);
                             style(ctx);
-                            save_prefs(ctx.zoom_factor());
+                            save_prefs(ui_zoom());
                         }
                     }
                 });
@@ -5444,7 +5503,7 @@ impl App {
                         if ui.add(btn).on_hover_text(name).clicked() {
                             ACCENT_RGB.store(rgb, Ordering::Relaxed);
                             style(ctx);
-                            save_prefs(ctx.zoom_factor());
+                            save_prefs(ui_zoom());
                         }
                     }
                 });
@@ -5452,8 +5511,15 @@ impl App {
                 section(ui, "INTERFACE");
                 ui.horizontal(|ui| {
                     ui.label("Zoom da interface");
-                    let mut z = ctx.zoom_factor();
-                    if ui.add(egui::Slider::new(&mut z, 0.6..=1.8).suffix("x")).changed() {
+                    let mut z = ui_zoom();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut z, 0.6..=1.8)
+                                .suffix("x")
+                                .step_by(0.05),
+                        )
+                        .changed()
+                    {
                         set_ui_zoom(ctx, z);
                     }
                 });
@@ -5466,7 +5532,7 @@ impl App {
                 let mut som_export = EXPORT_SOUND.load(Ordering::Relaxed);
                 if ui.checkbox(&mut som_export, "som ao terminar de exportar").changed() {
                     EXPORT_SOUND.store(som_export, Ordering::Relaxed);
-                    save_prefs(ctx.zoom_factor());
+                    save_prefs(ui_zoom());
                 }
                 ui.horizontal(|ui| {
                     ui.label("Qualidade");
@@ -5528,7 +5594,7 @@ impl App {
                 );
                 ui.add_space(14.0);
                 let btn = egui::Button::new(
-                    egui::RichText::new("Novo projeto  →").strong().color(egui::Color32::WHITE),
+                    egui::RichText::new("Novo projeto  →").strong().color(on_accent()),
                 )
                 .fill(accent())
                 .min_size(egui::vec2(ui.available_width(), 36.0));
@@ -5583,26 +5649,28 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        // Ctrl+scroll (mouse sobre a UI) e Ctrl +/-/0: zoom da interface
-        let (ctrl, scroll, plus, minus, zero) = ctx.input(|i| {
+        // Ctrl+scroll e Ctrl +/-/0: zoom da interface. O Ctrl+roda
+        // chega como zoom_delta do egui (suavizado por ele, sem
+        // brigar com o scroll normal dos painéis) — ler o scroll
+        // comum com Ctrl nunca disparava, porque o egui desvia o
+        // Ctrl+roda pro bucket de zoom dele.
+        let (ctrl, zoom_delta, plus, minus, zero) = ctx.input(|i| {
             (
                 i.modifiers.ctrl,
-                i.smooth_scroll_delta.y,
+                i.zoom_delta(),
                 i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
                 i.key_pressed(egui::Key::Minus),
                 i.key_pressed(egui::Key::Num0),
             )
         });
-        if ctrl && scroll.abs() > 0.5 {
-            let z = (ctx.zoom_factor() * (1.0 + scroll.signum() * 0.1)).clamp(0.6, 1.8);
+        if (zoom_delta - 1.0).abs() > 0.0001 {
+            let z = zoom_after(ui_zoom(), zoom_delta);
             set_ui_zoom(ctx, z);
             self.status = format!("zoom da interface: {:.0}%", z * 100.0);
         } else if ctrl && plus {
-            let z = (ctx.zoom_factor() * 1.1).clamp(0.6, 1.8);
-            set_ui_zoom(ctx, z);
+            set_ui_zoom(ctx, zoom_after(ui_zoom(), 1.1));
         } else if ctrl && minus {
-            let z = (ctx.zoom_factor() / 1.1).clamp(0.6, 1.8);
-            set_ui_zoom(ctx, z);
+            set_ui_zoom(ctx, zoom_after(ui_zoom(), 1.0 / 1.1));
         } else if ctrl && zero {
             set_ui_zoom(ctx, 1.0);
         }
@@ -6040,7 +6108,9 @@ impl eframe::App for App {
         for (id, preview) in &self.overlay_previews {
             let mut latest = None;
             while let Ok(f) = preview.frame_rx.try_recv() {
-                latest = Some(f);
+                if Some(&f.gen) == self.overlay_gens.get(id) {
+                    latest = Some(f);
+                }
             }
             if let Some(f) = latest {
                 self.overlay_cache
@@ -6088,7 +6158,7 @@ fn style(ctx: &egui::Context) {
     visuals.weak_text_color = Some(muted());
     visuals.hyperlink_color = accent_light();
     visuals.selection.bg_fill = accent();
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, lavender());
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, on_accent());
     visuals.window_corner_radius = egui::CornerRadius::ZERO;
     visuals.menu_corner_radius = egui::CornerRadius::ZERO;
     visuals.window_stroke = egui::Stroke::new(1.0_f32, border());
@@ -6109,7 +6179,7 @@ fn style(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = accent();
     visuals.widgets.active.weak_bg_fill = accent();
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, accent_light());
-    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, on_accent());
     visuals.widgets.open.bg_fill = panel2();
     visuals.widgets.open.weak_bg_fill = panel2();
     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, border());
@@ -6150,6 +6220,17 @@ fn style(ctx: &egui::Context) {
         .text_styles
         .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
     ctx.set_style(style);
+}
+
+/// Wrap do playhead no loop da timeline: devolve a posição dentro
+/// de [0, total) carregando o overshoot e quantas voltas completas
+/// passaram (o offset de tempo dos efeitos soma total * voltas).
+fn loop_wrap(playhead: f64, total: f64) -> (f64, u64) {
+    if total <= 0.0 || playhead < total {
+        return (playhead.max(0.0), 0);
+    }
+    let loops = (playhead / total).floor() as u64;
+    (playhead - total * loops as f64, loops.max(1))
 }
 
 fn main() -> eframe::Result<()> {
@@ -6280,7 +6361,7 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod prefs_tests {
-    use super::{snap_blade_time, Prefs};
+    use super::{clamp_ui_zoom, loop_wrap, on_accent_for, snap_blade_time, zoom_after, Prefs};
     use crate::model::{Clip, MediaKind, Project};
 
     #[test]
@@ -6308,6 +6389,55 @@ mod prefs_tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
         assert!(!back.export_sound);
+    }
+
+    #[test]
+    fn zoom_da_interface_clampa_e_acumula_delta() {
+        assert_eq!(clamp_ui_zoom(0.2), 0.6);
+        assert_eq!(clamp_ui_zoom(3.0), 1.8);
+        assert_eq!(clamp_ui_zoom(f32::NAN), 1.0);
+        // Ctrl+scroll: deltas multiplicativos pequenos acumulam
+        let mut z = 1.0;
+        for _ in 0..10 {
+            z = zoom_after(z, 1.02);
+        }
+        assert!((z - 1.219).abs() < 0.01, "z={z}");
+        assert_eq!(zoom_after(1.8, 1.5), 1.8);
+        assert_eq!(zoom_after(0.6, 0.5), 0.6);
+        assert_eq!(zoom_after(1.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn loop_carrega_overshoot_e_conta_voltas() {
+        let (t, loops) = loop_wrap(6.03, 6.0);
+        assert!((t - 0.03).abs() < 1e-9 && loops == 1);
+        let (t, loops) = loop_wrap(13.5, 6.0);
+        assert!((t - 1.5).abs() < 1e-9 && loops == 2);
+        let (t, loops) = loop_wrap(3.0, 6.0);
+        assert_eq!((t, loops), (3.0, 0));
+        // fase do efeito contínua: t + total*voltas não salta
+        let (t, loops) = loop_wrap(6.03, 6.0);
+        assert!((t + 6.0 * loops as f64 - 6.03).abs() < 1e-9);
+    }
+
+    #[test]
+    fn texto_sobre_accent_tem_contraste() {
+        // accents oferecidos nas Configurações + padrão
+        fn lum(c: egui::Color32) -> f32 {
+            let f = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        }
+        for rgb in [0xA855F7u32, 0xFF2EA6, 0x22D3EE, 0x4AFF8C, 0xFACC15] {
+            let bg = egui::Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+            let fg = on_accent_for(bg);
+            let (hi, lo) = if lum(fg) > lum(bg) { (lum(fg), lum(bg)) } else { (lum(bg), lum(fg)) };
+            let ratio = (hi + 0.05) / (lo + 0.05);
+            assert!(ratio > 3.0, "accent {rgb:06X} contraste {ratio:.2}");
+            assert_ne!(fg, bg);
+        }
     }
 
     #[test]

@@ -387,6 +387,9 @@ pub fn extract_frame_png(clip: &Clip, source_t: f64, w: u32, h: u32, out: &Path)
 
 pub enum PreviewCmd {
     Start {
+        /// Geração do stream: frames de gerações antigas (fila de
+        /// antes de um seek/loop) são descartados pela UI.
+        gen: u64,
         clip: Clip,
         source_start: f64,
         local_start: f64,
@@ -399,6 +402,7 @@ pub enum PreviewCmd {
 }
 
 pub struct PreviewFrame {
+    pub gen: u64,
     pub clip_id: u64,
     pub timeline_t: f64,
     pub local_t: f64,
@@ -427,9 +431,9 @@ fn preview_thread(cmd_rx: Receiver<PreviewCmd>, frame_tx: SyncSender<PreviewFram
                 Err(_) => return,
             },
         };
-        if let PreviewCmd::Start { clip, source_start, local_start, timeline_start, w, h, playing } = cmd {
+        if let PreviewCmd::Start { gen, clip, source_start, local_start, timeline_start, w, h, playing } = cmd {
             pending = run_preview_stream(
-                &cmd_rx, &frame_tx, &clip, source_start, local_start, timeline_start, w, h, playing,
+                &cmd_rx, &frame_tx, gen, &clip, source_start, local_start, timeline_start, w, h, playing,
             );
         }
     }
@@ -443,6 +447,7 @@ fn preview_thread(cmd_rx: Receiver<PreviewCmd>, frame_tx: SyncSender<PreviewFram
 fn run_preview_stream(
     cmd_rx: &Receiver<PreviewCmd>,
     frame_tx: &SyncSender<PreviewFrame>,
+    gen: u64,
     clip: &Clip,
     source_start: f64,
     local_start: f64,
@@ -509,6 +514,7 @@ fn run_preview_stream(
             }
             let local_t = local_start + i as f64 / 30.0;
             let mut msg = PreviewFrame {
+                gen,
                 clip_id: clip.id,
                 timeline_t: timeline_start + local_t,
                 local_t,
