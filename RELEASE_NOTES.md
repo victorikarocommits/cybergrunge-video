@@ -6,13 +6,7 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Interlude: 0.38.52 — atual
-
-[ ATUALIZAÇÃO ]
-
-- Corrigida falha de compilação ao atualizar
-
-### Interlude: 0.38.51
+## Interlude: 0.38.51 — atual
 
 [ TRANSIÇÕES ]
 
