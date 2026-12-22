@@ -6,7 +6,27 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.13 — atual
+## Cozygrade: 0.40 — atual
+
+[ EFEITOS ]
+
+- Adicionado Copy Color Grading: copiar a coloração de
+  uma imagem de referência pro vídeo
+
+[ TIMELINE ]
+
+- Adicionada Edição Dinâmica: corta pausas de 3s ou mais
+  do vídeo e do áudio
+- Toolbar da timeline só com ícones
+
+[ INTERFACE ]
+
+- Removido botão Efeitos do painel esquerdo
+- Novidades da atualização grande nas Configurações
+- Temas Cozygrade e animações repaginadas
+- Autosave abre automaticamente por padrão
+
+### Keylight: 0.39.13
 
 [ EFEITOS ]
 

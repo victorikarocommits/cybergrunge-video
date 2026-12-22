@@ -527,6 +527,7 @@ pub enum EffectKind {
     ChannelGreen,
     ChannelBlue,
     ChromaKey,
+    PaletteCopyFx,
     BlurFx,
     SharpenFx,
     // textura / grunge
@@ -641,6 +642,7 @@ impl EffectKind {
             ChannelGreen => "Só Verde",
             ChannelBlue => "Só Azul",
             ChromaKey => "Chroma Key",
+            PaletteCopyFx => "Copy Color Grading",
             BlurFx => "Desfoque",
             SharpenFx => "Nitidez",
             Grain => "Granulado",
@@ -673,7 +675,7 @@ impl EffectKind {
             | BlackWhiteFx | DesaturateFx | PhotoFilterFx | ChannelMixerFx | SelectiveColorFx
             | ShadowsHighlightsFx | HdrFx | EqualizeFx | QuantizeFx | GameBoyPalette
             | CgaPalette | DitherBayer | DitherFloyd | Halftone | Ascii | ChannelRed
-            | ChannelGreen | ChannelBlue | ChromaKey | BlurFx | SharpenFx => "Cor e ajustes",
+            | ChannelGreen | ChannelBlue | ChromaKey | PaletteCopyFx | BlurFx | SharpenFx => "Cor e ajustes",
             Grain | FilmGrain | Scanlines | Crt | TvStatic | DustScratches | Concrete
             | DirtyPaper | Rust | XeroxFx | PhotocopyFx | InkBleed | DistressedEdges
             | VintagePrint | BurnedPaper | GrungeOverlay | Vignette => "Textura grunge",
@@ -695,7 +697,7 @@ impl EffectKind {
             ColorBalanceFx, RecolorFx, TemperatureFx, VibranceFx, BlackWhiteFx, DesaturateFx,
             PhotoFilterFx, ChannelMixerFx, SelectiveColorFx, ShadowsHighlightsFx, HdrFx,
             EqualizeFx, QuantizeFx, GameBoyPalette, CgaPalette, DitherBayer, DitherFloyd,
-            Halftone, Ascii, ChannelRed, ChannelGreen, ChannelBlue, ChromaKey, BlurFx, SharpenFx,
+            Halftone, Ascii, ChannelRed, ChannelGreen, ChannelBlue, ChromaKey, PaletteCopyFx, BlurFx, SharpenFx,
             Grain, FilmGrain, Scanlines, Crt, TvStatic, DustScratches, Concrete, DirtyPaper,
             Rust, XeroxFx, PhotocopyFx, InkBleed, DistressedEdges, VintagePrint, BurnedPaper,
             GrungeOverlay, Vignette,
@@ -720,6 +722,81 @@ fn default_params() -> [f32; 3] {
     [50.0, 50.0, 100.0]
 }
 
+
+/// Referência de coloração extraída de uma imagem (print de filme,
+/// foto...): estatísticas Lab (Reinhard) + paleta dominante +
+/// miniatura. Fica guardada no efeito — depois de extrair, o
+/// arquivo original pode sumir que a coloração continua valendo;
+/// o caminho é só pra mostrar de onde veio.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PaletteRef {
+    /// Nome do arquivo de referência (pra mostrar no painel).
+    #[serde(default)]
+    pub name: String,
+    /// Caminho original, só informativo.
+    #[serde(default)]
+    pub path: String,
+    /// Média Lab da referência.
+    pub mean: [f32; 3],
+    /// Desvio-padrão Lab da referência.
+    pub std: [f32; 3],
+    /// Cores dominantes (RGB), da mais presente pra menos.
+    #[serde(default)]
+    pub palette: Vec<[u8; 3]>,
+    /// Peso de cada cor da paleta (fração da imagem, soma ~1).
+    #[serde(default)]
+    pub weights: Vec<f32>,
+    #[serde(default)]
+    pub thumb_w: u32,
+    #[serde(default)]
+    pub thumb_h: u32,
+    /// Miniatura RGB crua em base64 (thumb_w x thumb_h x 3 bytes).
+    #[serde(default)]
+    pub thumb_b64: String,
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+pub fn b64_decode(s: &str) -> Vec<u8> {
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 { break; }
+        let v: Vec<Option<u32>> = chunk.iter().map(|&c| val(c)).collect();
+        let n = (v[0].unwrap_or(0) << 18)
+            | (v[1].unwrap_or(0) << 12)
+            | (v.get(2).copied().flatten().unwrap_or(0) << 6)
+            | v.get(3).copied().flatten().unwrap_or(0);
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 && chunk[2] != b'=' { out.push((n >> 8) as u8); }
+        if chunk.len() > 3 && chunk[3] != b'=' { out.push(n as u8); }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EffectInstance {
     pub kind: EffectKind,
@@ -734,11 +811,16 @@ pub struct EffectInstance {
     /// clássico, sem compor.
     #[serde(default)]
     pub blend: BlendMode,
+    /// Referência da Copy Color Grading:
+    /// estatísticas + paleta extraídas da imagem escolhida.
+    /// None = ainda não escolheu (efeito não faz nada).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette: Option<PaletteRef>,
 }
 
 impl EffectInstance {
     pub fn new(kind: EffectKind, intensity: f32) -> Self {
-        Self { kind, intensity, enabled: true, params: default_params(), blend: BlendMode::Normal }
+        Self { kind, intensity, enabled: true, params: default_params(), blend: BlendMode::Normal, palette: None }
     }
 }
 
@@ -765,6 +847,7 @@ impl EffectKind {
             RecolorFx => ["Matiz", "Saturação", "Mistura"],
             GrossBeatFx => ["Preset", "Tamanho do ciclo", "Mistura"],
             ChromaKey => ["Matiz da cor-chave", "Tolerância", "Suavidade"],
+            PaletteCopyFx => ["Força da paleta", "Brilho da referência", "Mistura"],
             ExposureFx | LevelsFx | CurvesFx | ColorBalanceFx | TemperatureFx
             | VibranceFx | ShadowsHighlightsFx | HdrFx => ["Variação", "Força da cor", "Mistura"],
             BlurFx | SharpenFx => ["Variação", "Raio", "Mistura"],
@@ -1452,6 +1535,11 @@ impl Clip {
             e.params = [33.0, 35.0, 20.0]; // verde, tolerância, suavidade
             e.intensity = 100.0;
         }
+        if kind == EffectKind::PaletteCopyFx {
+            // força da paleta, brilho da referência, mistura
+            e.params = [55.0, 50.0, 100.0];
+            e.intensity = 85.0;
+        }
         self.effects.push(e);
     }
     pub fn transform_active(&self) -> bool {
@@ -1994,6 +2082,89 @@ impl Project {
         indices
     }
 
+
+    /// Edição Dinâmica: remove trechos (tempos locais do clipe,
+    /// em segundos de timeline) cortando vídeo e áudio juntos —
+    /// o clipe vira os pedaços que sobram, encostados um no
+    /// outro (a timeline compacta). Devolve quantos trechos
+    /// saíram. Reverso/loop não entra (a fonte não é linear).
+    pub fn remove_ranges_from_clip(
+        &mut self,
+        idx: usize,
+        ranges: &[(f64, f64)],
+        next_id: &mut u64,
+    ) -> usize {
+        let Some(clip) = self.clips.get(idx).cloned() else {
+            return 0;
+        };
+        if clip.reverse || clip.is_looping() || ranges.is_empty() {
+            return 0;
+        }
+        let dur = clip.duration();
+        // normaliza: clamp, ordena, funde sobrepostos
+        let mut cuts: Vec<(f64, f64)> = ranges
+            .iter()
+            .map(|(a, b)| (a.clamp(0.0, dur), b.clamp(0.0, dur)))
+            .filter(|(a, b)| b - a > 0.05)
+            .collect();
+        cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for c in cuts {
+            if let Some(last) = merged.last_mut() {
+                if c.0 <= last.1 + 0.01 {
+                    last.1 = last.1.max(c.1);
+                    continue;
+                }
+            }
+            merged.push(c);
+        }
+        if merged.is_empty() {
+            return 0;
+        }
+        // pedaços que ficam (complemento), mínimo de 0,1s cada
+        let mut keeps: Vec<(f64, f64)> = Vec::new();
+        let mut cursor = 0.0;
+        for (a, b) in &merged {
+            if a - cursor >= 0.1 {
+                keeps.push((cursor, *a));
+            }
+            cursor = cursor.max(*b);
+        }
+        if dur - cursor >= 0.1 {
+            keeps.push((cursor, dur));
+        }
+        if keeps.is_empty() {
+            return 0; // não apaga o clipe inteiro
+        }
+        let start_abs = self.clip_start(idx);
+        let mut pieces: Vec<Clip> = Vec::with_capacity(keeps.len());
+        let mut kept_before = 0.0f64;
+        for (n, (a, b)) in keeps.iter().enumerate() {
+            let mut piece = clip.clone();
+            if n > 0 {
+                piece.id = *next_id;
+                *next_id += 1;
+                piece.fade_in = 0.0;
+                piece.transition = Transition::None;
+                piece.join_transition = Transition::None;
+                piece.overlap_prev = 0.0;
+            }
+            if n + 1 < keeps.len() {
+                piece.fade_out = 0.0;
+            }
+            piece.in_sec = clip.in_sec + a * clip.speed;
+            piece.out_sec = clip.in_sec + b * clip.speed;
+            if piece.track > 0 {
+                piece.start_time = start_abs + kept_before;
+            }
+            kept_before += b - a;
+            pieces.push(piece);
+        }
+        let removed = merged.len();
+        self.clips.splice(idx..idx + 1, pieces);
+        removed
+    }
+
     pub fn split_at(&mut self, t: f64, new_id: u64) -> Option<usize> {
         let (idx, _start, local) = self.clip_at(t)?;
         if local < 0.15 || local > self.clips[idx].duration() - 0.15 {
@@ -2187,6 +2358,40 @@ mod tests {
         assert_eq!(back.format, CanvasFormat::Custom);
         assert_eq!((back.custom_width, back.custom_height), (1001, 8));
         assert!(CanvasFormat::all().contains(&CanvasFormat::Custom));
+    }
+
+
+    #[test]
+    fn edicao_dinamica_remove_pausas_e_compacta() {
+        let mut p = Project::default();
+        p.clips = vec![clip(1, 20.0), clip(2, 5.0)];
+        let mut next_id = 100;
+        // pausa de 4s no meio do primeiro clipe
+        let removed = p.remove_ranges_from_clip(0, &[(6.0, 10.0)], &mut next_id);
+        assert_eq!(removed, 1);
+        assert_eq!(p.clips.len(), 3);
+        assert!((p.clips[0].duration() - 6.0).abs() < 1e-9);
+        assert!((p.clips[1].in_sec - 10.0).abs() < 1e-9);
+        assert!((p.clips[1].duration() - 10.0).abs() < 1e-9);
+        // timeline compacta: total 25 -> 21, segundo clipe encosta
+        assert!((p.total_duration() - 21.0).abs() < 1e-9);
+        assert!((p.clip_start(2) - 16.0).abs() < 1e-9);
+        // ids novos únicos, primeiro pedaço mantém o id
+        assert_eq!(p.clips[0].id, 1);
+        assert_ne!(p.clips[1].id, 1);
+        // velocidade: trecho local vira trecho de fonte x2
+        let mut p2 = Project::default();
+        let mut fast = clip(1, 20.0);
+        fast.speed = 2.0;
+        p2.clips = vec![fast];
+        assert_eq!(p2.remove_ranges_from_clip(0, &[(3.0, 5.0)], &mut next_id), 1);
+        assert!((p2.clips[1].in_sec - 10.0).abs() < 1e-9);
+        assert!((p2.total_duration() - 8.0).abs() < 1e-9);
+        // não apaga tudo nem mexe em reverso
+        let mut p3 = Project::default();
+        p3.clips = vec![clip(1, 10.0)];
+        assert_eq!(p3.remove_ranges_from_clip(0, &[(0.0, 10.0)], &mut next_id), 0);
+        assert_eq!(p3.clips.len(), 1);
     }
 
     #[test]

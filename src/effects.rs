@@ -3,8 +3,8 @@
 
 use crate::font;
 use crate::model::{
-    BlendMode, ChromaBgMode, Clip, EffectInstance, EffectKind, MediaKind, TextAnim, TextPos,
-    TextPreset, Transition,
+    b64_encode, BlendMode, ChromaBgMode, Clip, EffectInstance, EffectKind, MediaKind, PaletteRef,
+    TextAnim, TextPos, TextPreset, Transition,
 };
 use std::collections::VecDeque;
 use rayon::prelude::*;
@@ -53,6 +53,11 @@ thread_local! {
     /// Fator de tamanho/detalhe do efeito sendo aplicado (param 2).
     static DETAIL: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
     static PARAMS: std::cell::Cell<[f32; 3]> = const { std::cell::Cell::new([50.0, 50.0, 100.0]) };
+    /// Referência do Copy Color Grading sendo aplicado (vem do
+    /// EffectInstance, igual ao PARAMS). None = sem referência,
+    /// efeito não faz nada.
+    static PALETTE_REF: std::cell::RefCell<Option<PaletteRef>> =
+        const { std::cell::RefCell::new(None) };
 }
 fn detail() -> f32 {
     DETAIL.with(|d| d.get())
@@ -122,6 +127,7 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
             let mix_amt = (e.params[2] / 100.0).clamp(0.0, 1.0);
             DETAIL.with(|d| d.set(detail));
             PARAMS.with(|p| p.set(e.params));
+            PALETTE_REF.with(|p| *p.borrow_mut() = e.palette.clone());
             if e.blend != BlendMode::Normal {
                 // mesclagem dentro do efeito: compõe o resultado sobre
                 // o frame de entrada. A "Mistura" (params[2]) vira a
@@ -1775,6 +1781,252 @@ pub fn gross_beat_phase(preset: usize, phase: f32) -> Option<f32> {
     })
 }
 
+
+// ------------------------------------------------- Copy Color Grading
+// Transferência de coloração de uma imagem de referência (qualquer
+// imagem: print de filme, foto, capa...) pro vídeo: Reinhard no
+// espaço Lab (média/desvio por canal) + remapeamento pra paleta
+// dominante da referência, mantendo a luminância da cena.
+
+/// sRGB (0..255) -> CIE Lab (D65). L 0..100, a/b ~-128..127.
+pub fn srgb_to_lab(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let lin = |v: f32| {
+        let v = (v / 255.0).clamp(0.0, 1.0);
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let (r, g, b) = (lin(r), lin(g), lin(b));
+    // sRGB -> XYZ (D65)
+    let x = (r * 0.4124 + g * 0.3576 + b * 0.1805) / 0.95047;
+    let y = r * 0.2126 + g * 0.7152 + b * 0.0722;
+    let z = (r * 0.0193 + g * 0.1192 + b * 0.9505) / 1.08883;
+    let f = |v: f32| {
+        if v > 0.008856 { v.cbrt() } else { 7.787 * v + 16.0 / 116.0 }
+    };
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// CIE Lab -> sRGB (0..255, pode sair da faixa; quem chama clampa).
+pub fn lab_to_srgb(l: f32, a: f32, b: f32) -> [f32; 3] {
+    let fy = (l + 16.0) / 116.0;
+    let fx = fy + a / 500.0;
+    let fz = fy - b / 200.0;
+    let inv = |v: f32| {
+        let v3 = v * v * v;
+        if v3 > 0.008856 { v3 } else { (v - 16.0 / 116.0) / 7.787 }
+    };
+    let x = inv(fx) * 0.95047;
+    let y = if l > 903.3 * 0.008856 { fy * fy * fy } else { l / 903.3 };
+    let z = inv(fz) * 1.08883;
+    let r = x * 3.2406 + y * -1.5372 + z * -0.4986;
+    let g = x * -0.9689 + y * 1.8758 + z * 0.0415;
+    let b = x * 0.0557 + y * -0.2040 + z * 1.0570;
+    let enc = |v: f32| {
+        let v = if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055
+        };
+        v * 255.0
+    };
+    [enc(r), enc(g), enc(b)]
+}
+
+fn lab_stats(samples: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    let n = samples.len().max(1) as f64;
+    let mut mean = [0f64; 3];
+    for s in samples {
+        for c in 0..3 {
+            mean[c] += s[c] as f64;
+        }
+    }
+    for c in 0..3 {
+        mean[c] /= n;
+    }
+    let mut var = [0f64; 3];
+    for s in samples {
+        for c in 0..3 {
+            var[c] += (s[c] as f64 - mean[c]).powi(2);
+        }
+    }
+    (
+        [mean[0] as f32, mean[1] as f32, mean[2] as f32],
+        [
+            (var[0] / n).sqrt() as f32,
+            (var[1] / n).sqrt() as f32,
+            (var[2] / n).sqrt() as f32,
+        ],
+    )
+}
+
+/// Extrai a referência de coloração de um frame/imagem: média e
+/// desvio Lab, paleta dominante (quantização por histograma,
+/// cores parecidas fundidas) e miniatura. Determinístico.
+pub fn palette_from_frame(frame: &Frame, name: String, path: String) -> PaletteRef {
+    let total = (frame.w as usize) * (frame.h as usize);
+    let step = (total / 30_000).max(1);
+    let mut labs: Vec<[f32; 3]> = Vec::with_capacity(total / step + 1);
+    // histograma 4 bits/canal: soma RGB + contagem por balde
+    let mut bins = vec![[0u64; 4]; 4096];
+    let mut counted = 0u64;
+    for (i, px) in frame.data.chunks_exact(4).enumerate() {
+        if i % step != 0 || px[3] < 16 {
+            continue;
+        }
+        labs.push(srgb_to_lab(px[0] as f32, px[1] as f32, px[2] as f32));
+        let bin = (((px[0] >> 4) as usize) << 8)
+            | (((px[1] >> 4) as usize) << 4)
+            | (px[2] >> 4) as usize;
+        bins[bin][0] += px[0] as u64;
+        bins[bin][1] += px[1] as u64;
+        bins[bin][2] += px[2] as u64;
+        bins[bin][3] += 1;
+        counted += 1;
+    }
+    let (mean, std) = lab_stats(&labs);
+    // baldes por presença; escolhe até 8 cores dominantes sem
+    // repetir cor quase igual (distância Lab mínima, relaxando
+    // se a imagem for quase monocromática)
+    let mut ranked: Vec<([u8; 3], u64)> = bins
+        .iter()
+        .filter(|b| b[3] > 0)
+        .map(|b| {
+            (
+                [
+                    (b[0] / b[3]) as u8,
+                    (b[1] / b[3]) as u8,
+                    (b[2] / b[3]) as u8,
+                ],
+                b[3],
+            )
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut weights: Vec<f32> = Vec::new();
+    for min_dist in [18.0f32, 10.0, 4.0, 0.0] {
+        for (rgb, count) in &ranked {
+            if palette.len() >= 8 || palette.contains(rgb) {
+                continue;
+            }
+            let lab = srgb_to_lab(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32);
+            let far = palette.iter().all(|p| {
+                let pl = srgb_to_lab(p[0] as f32, p[1] as f32, p[2] as f32);
+                ((lab[0] - pl[0]).powi(2)
+                    + (lab[1] - pl[1]).powi(2)
+                    + (lab[2] - pl[2]).powi(2))
+                .sqrt()
+                    >= min_dist
+            });
+            if far {
+                palette.push(*rgb);
+                weights.push(*count as f32 / counted.max(1) as f32);
+            }
+        }
+        if palette.len() >= 8 {
+            break;
+        }
+    }
+    // miniatura: largura 64, altura proporcional (máx. 64)
+    let thumb_w = 64u32.min(frame.w.max(1));
+    let thumb_h = ((frame.h as f32 * thumb_w as f32 / frame.w.max(1) as f32).round() as u32)
+        .clamp(1, 64);
+    let mut thumb = Vec::with_capacity((thumb_w * thumb_h * 3) as usize);
+    for y in 0..thumb_h {
+        for x in 0..thumb_w {
+            let sx = (x as f32 / thumb_w as f32 * frame.w as f32) as i32;
+            let sy = (y as f32 / thumb_h as f32 * frame.h as f32) as i32;
+            let p = frame.px(sx, sy);
+            thumb.extend_from_slice(&p[..3]);
+        }
+    }
+    PaletteRef {
+        name,
+        path,
+        mean,
+        std,
+        palette,
+        weights,
+        thumb_w,
+        thumb_h,
+        thumb_b64: b64_encode(&thumb),
+    }
+}
+
+/// Aplica a coloração da referência no frame. `amt` = intensidade
+/// do efeito (0..1); params: [força da paleta, brilho da
+/// referência, mistura (tratada fora, em apply_effects)].
+fn apply_palette_copy(frame: &mut Frame, amt: f32, params: [f32; 3], reference: &PaletteRef) {
+    if amt <= 0.001 || reference.palette.is_empty() && reference.std.iter().all(|v| *v <= 0.0) {
+        return;
+    }
+    // estatísticas da cena atual (amostrado, igual à extração)
+    let total = (frame.w as usize) * (frame.h as usize);
+    let step = (total / 20_000).max(1);
+    let mut samples: Vec<[f32; 3]> = Vec::with_capacity(total / step + 1);
+    for (i, px) in frame.data.chunks_exact(4).enumerate() {
+        if i % step == 0 && px[3] >= 16 {
+            samples.push(srgb_to_lab(px[0] as f32, px[1] as f32, px[2] as f32));
+        }
+    }
+    if samples.is_empty() {
+        return;
+    }
+    let (src_mean, src_std) = lab_stats(&samples);
+    // Reinhard: razão de desvios limitada pra cena chapada não
+    // explodir nem referência chapada apagar a cor
+    let ratio = [
+        (reference.std[0] / src_std[0].max(1.0)).clamp(0.45, 2.2),
+        (reference.std[1] / src_std[1].max(1.0)).clamp(0.35, 2.6),
+        (reference.std[2] / src_std[2].max(1.0)).clamp(0.35, 2.6),
+    ];
+    let palette_lab: Vec<[f32; 3]> = reference
+        .palette
+        .iter()
+        .map(|p| srgb_to_lab(p[0] as f32, p[1] as f32, p[2] as f32))
+        .collect();
+    let pal_strength = (params[0] / 100.0).clamp(0.0, 1.0) * 0.85;
+    // brilho: 0 mantém a luminância da cena, 100 impõe a da
+    // referência; padrão 50 fica no meio
+    let luma_amt = (params[1] / 100.0).clamp(0.0, 1.0);
+    frame.data.par_chunks_mut(4).for_each(|px| {
+        if px[3] < 16 {
+            return;
+        }
+        let lab = srgb_to_lab(px[0] as f32, px[1] as f32, px[2] as f32);
+        // Reinhard por canal
+        let mut out = [
+            (lab[0] - src_mean[0]) * ratio[0] + reference.mean[0],
+            (lab[1] - src_mean[1]) * ratio[1] + reference.mean[1],
+            (lab[2] - src_mean[2]) * ratio[2] + reference.mean[2],
+        ];
+        // luminância: mistura cena <-> referência (estrutura da
+        // cena sempre fica, é o desvio em volta da média)
+        out[0] = mix(lab[0], out[0], luma_amt);
+        // paleta dominante: puxa a/b pra cor da paleta mais perto
+        // (L pesa menos na busca), sem mexer na luminância
+        if pal_strength > 0.001 && !palette_lab.is_empty() {
+            let mut best = palette_lab[0];
+            let mut best_d = f32::MAX;
+            for p in &palette_lab {
+                let d = ((out[0] - p[0]) * 0.45).powi(2)
+                    + (out[1] - p[1]).powi(2)
+                    + (out[2] - p[2]).powi(2);
+                if d < best_d {
+                    best_d = d;
+                    best = *p;
+                }
+            }
+            out[1] = mix(out[1], best[1], pal_strength);
+            out[2] = mix(out[2], best[2], pal_strength);
+        }
+        let rgb = lab_to_srgb(out[0], out[1], out[2]);
+        for c in 0..3 {
+            px[c] = clamp255(mix(px[c] as f32, rgb[c], amt));
+        }
+    });
+}
+
 pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &mut FxState) {
     use EffectKind::*;
     let (w, h) = (frame.w as f32, frame.h as f32);
@@ -2922,6 +3174,15 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
                 px[3] = (px[3] as f32 * alpha) as u8;
             });
         }
+        PaletteCopyFx => {
+            // Copy Color Grading: sem referência escolhida não
+            // faz nada (o painel avisa pra escolher a imagem)
+            let reference = PALETTE_REF.with(|p| p.borrow().clone());
+            if let Some(reference) = reference {
+                let params = PARAMS.with(|p| p.get());
+                apply_palette_copy(frame, amt, params, &reference);
+            }
+        }
         BlurFx => {
             let passes = (amt * 7.0).round() as usize;
             for _ in 0..passes.max(1) {
@@ -3726,6 +3987,77 @@ mod tests {
         assert!(clip.chroma_bg_clip().is_none());
     }
 
+
+    #[test]
+    fn copy_color_grading_transfere_paleta_quente() {
+        // referência quente estilo print de filme: laranja/rosa/creme
+        let mut reference = Frame::new(64, 36);
+        for (i, px) in reference.data.chunks_exact_mut(4).enumerate() {
+            let rgb = match i % 3 {
+                0 => [242, 165, 84],
+                1 => [232, 120, 110],
+                _ => [250, 226, 190],
+            };
+            px[..3].copy_from_slice(&rgb);
+            px[3] = 255;
+        }
+        let extracted = palette_from_frame(&reference, "filme.png".into(), "/tmp/filme.png".into());
+        assert!(!extracted.palette.is_empty());
+        assert!(extracted.mean[1] > 5.0, "a médio quente: {:?}", extracted.mean);
+        assert_eq!(extracted.thumb_w, 64);
+        // miniatura sobrevive ao base64
+        let thumb = crate::model::b64_decode(&extracted.thumb_b64);
+        assert_eq!(thumb.len(), (extracted.thumb_w * extracted.thumb_h * 3) as usize);
+        // cena fria/cinza-azulada vira quente
+        let scene = || {
+            let mut f = Frame::new(64, 36);
+            for (i, px) in f.data.chunks_exact_mut(4).enumerate() {
+                let v = 70 + (i % 90) as u8;
+                px.copy_from_slice(&[v / 2, v / 2 + 10, v + 60, 255]);
+            }
+            f
+        };
+        let mean_rgb = |f: &Frame| {
+            let mut acc = [0f64; 3];
+            for px in f.data.chunks_exact(4) {
+                for c in 0..3 {
+                    acc[c] += px[c] as f64;
+                }
+            }
+            let n = (f.w * f.h) as f64;
+            [acc[0] / n, acc[1] / n, acc[2] / n]
+        };
+        let before = mean_rgb(&scene());
+        assert!(before[2] > before[0], "cena nasce fria: {before:?}");
+        let mut f = scene();
+        let mut e = EffectInstance::new(EffectKind::PaletteCopyFx, 100.0);
+        e.params = [55.0, 50.0, 100.0];
+        e.palette = Some(extracted.clone());
+        apply_effects(&mut f, &[e], 0.0, &mut FxState::default());
+        let after = mean_rgb(&f);
+        assert!(after[0] > after[2], "depois esquenta: {after:?}");
+        assert!(after[0] > before[0] + 40.0, "R sobe de verdade: {before:?} -> {after:?}");
+        // intensidade 0 (e sem referência) não muda nada
+        let mut f0 = scene();
+        let mut e0 = EffectInstance::new(EffectKind::PaletteCopyFx, 0.0);
+        e0.palette = Some(extracted);
+        apply_effects(&mut f0, &[e0], 0.0, &mut FxState::default());
+        assert_eq!(f0.data, scene().data);
+        let mut f_none = scene();
+        let e_none = EffectInstance::new(EffectKind::PaletteCopyFx, 100.0);
+        apply_effects(&mut f_none, &[e_none], 0.0, &mut FxState::default());
+        assert_eq!(f_none.data, scene().data);
+        // Lab ida e volta
+        let lab = srgb_to_lab(200.0, 120.0, 60.0);
+        let back = lab_to_srgb(lab[0], lab[1], lab[2]);
+        assert!((back[0] - 200.0).abs() < 2.0 && (back[2] - 60.0).abs() < 2.0, "{back:?}");
+        // projeto antigo sem o campo palette abre (serde default)
+        let old: EffectInstance =
+            serde_json::from_str(r#"{"kind":"PaletteCopyFx","intensity":85.0,"enabled":true}"#)
+                .unwrap();
+        assert!(old.palette.is_none());
+    }
+
     #[test]
     fn effect_blend_screen_multiply() {
         // frame sintético uniforme; efeito que clareia (ExposureFx)
@@ -3860,6 +4192,19 @@ mod tests {
             };
             let mut f = base.clone();
             let mut state = FxState::default();
+            if *kind == EffectKind::PaletteCopyFx {
+                // sem referência o efeito não faz nada (de propósito):
+                // aqui injeta uma referência quente pra ele agir
+                let mut warm = Frame::new(32, 18);
+                for px in warm.data.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[240, 160, 60, 255]);
+                }
+                PALETTE_REF.with(|p| {
+                    *p.borrow_mut() =
+                        Some(palette_from_frame(&warm, "quente".into(), String::new()))
+                });
+                PARAMS.with(|p| p.set([55.0, 50.0, 100.0]));
+            }
             apply_one(&mut f, *kind, 0.85, 0.7, &mut state);
             // segundo frame (efeitos temporais precisam do anterior)
             let mut base2 = demo_frame(160, 90, 1.2);
@@ -3874,6 +4219,16 @@ mod tests {
             // alimenta o estado como o pipeline real faz
             let mut warm = base.clone();
             apply_effects(&mut warm, &[EffectInstance::new(*kind, 85.0)], 0.7, &mut state);
+            if *kind == EffectKind::PaletteCopyFx {
+                let mut warm_ref = Frame::new(32, 18);
+                for px in warm_ref.data.chunks_exact_mut(4) {
+                    px.copy_from_slice(&[240, 160, 60, 255]);
+                }
+                PALETTE_REF.with(|p| {
+                    *p.borrow_mut() =
+                        Some(palette_from_frame(&warm_ref, "quente".into(), String::new()))
+                });
+            }
             apply_one(&mut f2, *kind, 0.85, 1.2, &mut state);
             let changed2 = f2.data.iter().zip(&base2.data).filter(|(a, b)| a != b).count();
             let changed = f.data.iter().zip(&base.data).filter(|(a, b)| a != b).count();

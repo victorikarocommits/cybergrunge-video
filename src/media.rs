@@ -2121,6 +2121,95 @@ pub fn detect_beats(path: &Path, start: f64, len: f64) -> Result<(Vec<f64>, f64)
     Ok(beats_from_pcm(&samples, 22050.0))
 }
 
+
+/// Edição Dinâmica: acha pausas/silêncios no áudio do arquivo
+/// (trecho [start, start+len] da fonte). Devolve os intervalos
+/// de silêncio (segundos relativos ao início do trecho) com pelo
+/// menos `min_dur` segundos abaixo de `threshold_db`.
+pub fn detect_silences(
+    path: &Path,
+    start: f64,
+    len: f64,
+    threshold_db: f32,
+    min_dur: f64,
+) -> Result<Vec<(f64, f64)>, String> {
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args(["-v", "error", "-ss", &format!("{start:.3}"), "-t", &format!("{len:.3}"), "-i"])
+        .arg(path)
+        .args(["-vn", "-ac", "1", "-ar", "22050", "-f", "s16le", "-"]);
+    hide_console(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("ffmpeg não rodou: {e}"))?;
+    if !out.status.success() || out.stdout.len() < 4096 {
+        return Err("não consegui ler o áudio desse clipe pra achar as pausas".into());
+    }
+    let samples: Vec<f32> = out
+        .stdout
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    Ok(silences_from_pcm(&samples, 22050.0, threshold_db, min_dur))
+}
+
+/// Núcleo puro da detecção: janelas de 10ms, RMS em dBFS abaixo
+/// do limiar = silêncio; sequências de pelo menos `min_dur`
+/// viram pausa. Respiro curto de ruído (<0,15s) no meio de uma
+/// pausa não quebra ela em duas.
+pub fn silences_from_pcm(
+    samples: &[f32],
+    sr: f64,
+    threshold_db: f32,
+    min_dur: f64,
+) -> Vec<(f64, f64)> {
+    let win = ((sr * 0.01) as usize).max(1);
+    let n_win = samples.len() / win;
+    if n_win == 0 {
+        return Vec::new();
+    }
+    let threshold = 10f32.powf(threshold_db / 20.0);
+    let silent: Vec<bool> = (0..n_win)
+        .map(|i| {
+            let seg = &samples[i * win..(i + 1) * win];
+            let rms = (seg.iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt();
+            rms < threshold
+        })
+        .collect();
+    // sequências de silêncio, fundindo respiros curtos
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < n_win {
+        if !silent[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i;
+        let mut gap = 0usize;
+        while end + 1 < n_win {
+            if silent[end + 1] {
+                end += 1;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap > 15 {
+                    break; // >0,15s de som: a pausa acabou antes
+                }
+                end += 1;
+            }
+        }
+        // volta o respiro final: a pausa termina no último silêncio
+        let mut real_end = end;
+        while real_end > start && !silent[real_end] {
+            real_end -= 1;
+        }
+        runs.push((start, real_end));
+        i = end + 1;
+    }
+    runs.into_iter()
+        .map(|(a, b)| (a as f64 * 0.01, (b + 1) as f64 * 0.01))
+        .filter(|(a, b)| b - a >= min_dur)
+        .collect()
+}
+
 pub fn beats_from_pcm(samples: &[f32], sr: f64) -> (Vec<f64>, f64) {
     let win = 512usize;
     let hop = 256usize;
@@ -2319,6 +2408,32 @@ Error opening input file dummy.\n";
         .unwrap();
         assert!(!ok);
         assert!(stdout.contains("oi"), "{stdout}");
+    }
+
+
+    #[test]
+    fn silences_detect_long_pauses() {
+        let sr = 22050.0;
+        let mut samples = Vec::new();
+        let tone = |secs: f64, amp: f32, out: &mut Vec<f32>| {
+            let n = (secs * sr) as usize;
+            for i in 0..n {
+                out.push((i as f32 * 0.2).sin() * amp);
+            }
+        };
+        tone(2.0, 0.5, &mut samples); // fala
+        tone(4.0, 0.0, &mut samples); // pausa longa
+        tone(2.0, 0.5, &mut samples); // fala
+        tone(1.0, 0.0, &mut samples); // pausa curta (<3s, fica)
+        tone(2.0, 0.5, &mut samples);
+        let found = silences_from_pcm(&samples, sr, -40.0, 3.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0].0 - 2.0).abs() < 0.1, "{found:?}");
+        assert!((found[0].1 - 6.0).abs() < 0.1, "{found:?}");
+        // limiar alto demais: até a fala vira "silêncio"
+        let all = silences_from_pcm(&samples, sr, -3.0, 3.0);
+        assert_eq!(all.len(), 1);
+        assert!(all[0].1 - all[0].0 > 10.0);
     }
 
     #[test]
