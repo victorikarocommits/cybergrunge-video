@@ -6,7 +6,14 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Cozygrade: 0.40.02 — atual
+## Cozygrade: 0.40.03 — atual
+
+[ REPRODUÇÃO ]
+
+- Corrigido preview de áudio repetindo a primeira parte
+  após cortes
+
+### Cozygrade: 0.40.02
 
 [ TIMELINE ]
 

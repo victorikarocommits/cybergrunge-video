@@ -2106,6 +2106,10 @@ impl Project {
         let Some(clip) = self.clips.get(idx).cloned() else {
             return 0;
         };
+        // pedaço novo nunca pode nascer com id de outro clipe:
+        // preview/áudio são chaveados por id e id repetido faz
+        // o trecho novo parecer o antigo (repetindo o começo)
+        *next_id = (*next_id).max(self.clips.iter().map(|c| c.id).max().unwrap_or(0) + 1);
         let start_abs = self.clip_start(idx);
         let abs_cuts: Vec<(f64, f64)> =
             ranges.iter().map(|(a, b)| (start_abs + a, start_abs + b)).collect();
@@ -2133,6 +2137,7 @@ impl Project {
         let Some(target) = self.clips.get(idx).cloned() else {
             return 0;
         };
+        *next_id = (*next_id).max(self.clips.iter().map(|c| c.id).max().unwrap_or(0) + 1);
         let start_abs = self.clip_start(idx);
         let abs_raw: Vec<(f64, f64)> =
             ranges.iter().map(|(a, b)| (start_abs + a, start_abs + b)).collect();
@@ -2633,6 +2638,30 @@ mod tests {
         assert!((piece.start_time - 6.0).abs() < 1e-9);
         assert!((piece.in_sec - 2.0).abs() < 1e-9);
         assert!((piece.duration() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn edicao_dinamica_pedacos_com_ids_unicos() {
+        // next_id atrasado (ex.: projeto recarregado): pedaço
+        // novo não pode repetir o id do primeiro, senão o
+        // preview de áudio acha que é o mesmo trecho e repete
+        // a primeira parte em vez de tocar o pedaço seguinte
+        let mut p = Project::default();
+        let mut a2 = clip(1, 20.0);
+        a2.kind = MediaKind::Audio;
+        a2.track = 3;
+        p.clips = vec![clip(2, 20.0), a2];
+        let mut next_id = 1; // atrasado de propósito
+        assert_eq!(p.remove_ranges_timeline(0, &[(6.0, 10.0), (14.0, 16.0)], &mut next_id), 2);
+        let mut ids: Vec<u64> = p.clips.iter().map(|c| c.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), p.clips.len(), "ids repetidos: {:?}", p.clips.iter().map(|c| c.id).collect::<Vec<_>>());
+        // pedaços da base em ordem, in/out de cada trecho
+        let base: Vec<&Clip> = p.clips.iter().filter(|c| c.track == 0).collect();
+        assert_eq!(base.len(), 3);
+        assert!((base[1].in_sec - 10.0).abs() < 1e-9);
+        assert!((base[2].in_sec - 16.0).abs() < 1e-9);
     }
 
     #[test]

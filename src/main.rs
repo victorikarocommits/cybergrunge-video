@@ -44,11 +44,8 @@ const RELEASE_NAME: &str = "Cozygrade";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "TIMELINE",
-        &[
-            "Corrigida Edição Dinâmica: corta todas as trilhas de áudio e vídeo",
-            "Botão da esquerda renomeado pra Edição Rapida",
-        ],
+        "REPRODUÇÃO",
+        &["Corrigido preview de áudio repetindo a primeira parte após cortes"],
     ),
 ];
 /// Notas da atualização GRANDE da linha atual (Cozygrade 0.40),
@@ -1392,6 +1389,26 @@ fn draw_blade(painter: &egui::Painter, pos: egui::Pos2) {
     );
 }
 
+/// Identidade do trecho tocando no preview de áudio. In/out
+/// entram porque pedaços do mesmo arquivo (Edição Dinâmica)
+/// são trechos diferentes mesmo se o id colidir.
+type AudioSegmentKey = (u64, u64, u64, u64, u64, u64);
+
+fn audio_segment_key(clip: &Clip, play_rate: f64) -> AudioSegmentKey {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    clip.path.hash(&mut h);
+    (
+        clip.id,
+        clip.in_sec.to_bits(),
+        clip.out_sec.to_bits(),
+        (clip.speed * play_rate.max(0.05)).to_bits(),
+        clip.volume.to_bits() as u64,
+        h.finish(),
+    )
+}
+
 struct App {
     project: Project,
     selected: Option<usize>,
@@ -1410,8 +1427,15 @@ struct App {
     audio: AudioPreview,
     audio_on: bool,
     audio_clip: Option<usize>,
+    /// Segmento (pedaço) que o ffplay da base está tocando:
+    /// id + in/out + velocidade/volume + taxa. Trocar de pedaço
+    /// na emenda do corte religa o áudio no trecho certo, sem
+    /// depender do índice da prévia de vídeo.
+    audio_segment: Option<AudioSegmentKey>,
+    audio_started_at: Instant,
     /// ffplay das trilhas extras (A2/A3/V2/V3 com áudio), por id do clipe.
     extra_audio: HashMap<u64, AudioPreview>,
+    extra_audio_segments: HashMap<u64, (AudioSegmentKey, Instant)>,
     thumbs: HashMap<u64, egui::TextureHandle>,
     thumb_tx: Sender<(u64, Frame)>,
     thumb_rx: Receiver<(u64, Frame)>,
@@ -1745,7 +1769,10 @@ impl App {
             audio: AudioPreview::new(),
             audio_on: true,
             audio_clip: None,
+            audio_segment: None,
+            audio_started_at: Instant::now(),
             extra_audio: HashMap::new(),
+            extra_audio_segments: HashMap::new(),
             thumbs: HashMap::new(),
             thumb_tx,
             thumb_rx,
@@ -3186,18 +3213,21 @@ impl App {
     fn stop_all_audio(&mut self) {
         self.audio.stop();
         self.audio_clip = None;
+        self.audio_segment = None;
         for (_, mut a) in self.extra_audio.drain() {
             a.stop();
         }
+        self.extra_audio_segments.clear();
     }
 
     /// Liga os ffplay das trilhas extras ativas no playhead e desliga
     /// os que saíram (clipe que entra no meio começa no ponto certo).
     fn sync_extra_audio(&mut self) {
-        if !self.audio_on || !self.playing || !self.ffplay_ok {
+        if !self.audio_on || !self.playing || !self.ffplay_ok || self.play_rate <= 0.0 {
             for (_, mut a) in self.extra_audio.drain() {
                 a.stop();
             }
+            self.extra_audio_segments.clear();
             return;
         }
         let active = self.project.extra_audio_at(self.playhead);
@@ -3223,19 +3253,42 @@ impl App {
             if let Some(mut a) = self.extra_audio.remove(&id) {
                 a.stop();
             }
+            self.extra_audio_segments.remove(&id);
         }
         for i in active {
             let clip = self.project.clips[i].clone();
-            if self.extra_audio.contains_key(&clip.id) {
-                continue;
-            }
             let local = (self.playhead - clip.start_time).max(0.0);
+            let key = audio_segment_key(&clip, self.play_rate);
+            if let Some(player) = self.extra_audio.get_mut(&clip.id) {
+                let same_segment = self
+                    .extra_audio_segments
+                    .get(&clip.id)
+                    .map(|(k, _)| *k == key)
+                    .unwrap_or(false);
+                // mesmo pedaço tocando: mantém. Pedaço novo na
+                // emenda (ou ffplay que morreu cedo) religa no
+                // ponto atual da timeline, nunca no começo.
+                let remaining = clip.duration() - local;
+                let died_early = !player.is_running()
+                    && remaining > 0.35
+                    && clip.volume > 0.01
+                    && self
+                        .extra_audio_segments
+                        .get(&clip.id)
+                        .map(|(_, at)| at.elapsed() > Duration::from_millis(700))
+                        .unwrap_or(true);
+                if same_segment && !died_early {
+                    continue;
+                }
+                player.stop();
+            }
             let source_start = clip.source_time_at(local);
             let mut player = AudioPreview::new();
             // overlap na mesma trilha: fade cruzado na prévia
             let (fi, fo) = crate::render::same_track_overlap_fades(&self.project, i);
-            let fade_in_left = (fi - local).max(0.0);
-            let fade_out_start = (clip.duration() - fo - local).max(0.0);
+            let rate = self.play_rate.max(0.05);
+            let fade_in_left = (fi - local).max(0.0) / rate;
+            let fade_out_start = (clip.duration() - fo - local).max(0.0) / rate;
             if clip.loop_active() {
                 player.play_looping(
                     &clip.path,
@@ -3243,7 +3296,7 @@ impl App {
                     clip.source_duration,
                     source_start,
                     (clip.duration() - local).max(0.0) * clip.speed,
-                    clip.speed,
+                    clip.speed * rate,
                     clip.volume,
                     clip.pitch_follow,
                 );
@@ -3252,23 +3305,27 @@ impl App {
                     &clip.path,
                     source_start,
                     (clip.out_sec - source_start).max(0.0),
-                    clip.speed,
+                    clip.speed * rate,
                     clip.volume,
                     clip.pitch_follow,
                     fade_in_left,
                     fade_out_start,
-                    if fo > 0.01 { fo } else { 0.0 },
+                    if fo > 0.01 { fo / rate } else { 0.0 },
                 );
             }
             self.extra_audio.insert(clip.id, player);
+            self.extra_audio_segments
+                .insert(clip.id, (key, Instant::now()));
         }
     }
 
     fn start_audio(&mut self) {
         self.stop_all_audio();
-        if !self.audio_on || !self.playing || !self.ffplay_ok {
+        // ré (J) não toca áudio pra frente em pedacinhos
+        if !self.audio_on || !self.playing || !self.ffplay_ok || self.play_rate <= 0.0 {
             return;
         }
+        let rate = self.play_rate.max(0.05);
         if let Some((idx, _start, local)) = self.project.clip_at(self.playhead) {
             // overlap estilo FL: quem entra sobe de volume e quem
             // sai continua tocando descendo (crossfade de verdade)
@@ -3285,12 +3342,12 @@ impl App {
                             &prev.path,
                             prev_source,
                             (prev.out_sec - prev_source).max(0.0),
-                            prev.speed,
+                            prev.speed * rate,
                             prev.volume,
                             prev.pitch_follow,
                             0.0,
                             0.0,
-                            ov - local,
+                            (ov - local) / rate,
                         );
                         self.extra_audio.insert(prev.id, player);
                     }
@@ -3306,7 +3363,7 @@ impl App {
                         clip.source_duration,
                         source_start,
                         (clip.duration() - local).max(0.0) * clip.speed,
-                        clip.speed,
+                        clip.speed * rate,
                         clip.volume,
                         clip.pitch_follow,
                     );
@@ -3315,15 +3372,17 @@ impl App {
                         &clip.path,
                         source_start,
                         clip.out_sec - source_start,
-                        clip.speed,
+                        clip.speed * rate,
                         clip.volume,
                         clip.pitch_follow,
-                        if in_overlap { ov - local } else { 0.0 },
+                        if in_overlap { (ov - local) / rate } else { 0.0 },
                         0.0,
                         0.0,
                     );
                 }
                 self.audio_clip = Some(idx);
+                self.audio_segment = Some(audio_segment_key(clip, self.play_rate));
+                self.audio_started_at = Instant::now();
             }
         }
         // A2/A3 (e V2/V3 com áudio) tocam junto da base
@@ -3413,9 +3472,33 @@ impl App {
                     self.seek(total - 0.04);
                     self.status = "fim — aperta play pra ver de novo".into();
                 }
-            } else if let Some((idx, _, _)) = self.project.clip_at(self.playhead) {
+            } else if let Some((idx, _, local)) = self.project.clip_at(self.playhead) {
+                let clip = &self.project.clips[idx];
+                let want_segment = if clip.has_audio && !clip.reverse && !clip.muted {
+                    Some(audio_segment_key(clip, self.play_rate))
+                } else {
+                    None
+                };
+                // Emenda do corte: o pedaço novo tem in/out novos.
+                // Religar pelo segmento (não só pelo índice da
+                // prévia, que pode ter sido atualizado sem áudio)
+                // garante que cada trecho toca no seu tempo.
+                let segment_changed = self.audio_on
+                    && self.ffplay_ok
+                    && self.play_rate > 0.0
+                    && self.audio_segment != want_segment;
+                let died_early = self.audio_on
+                    && self.ffplay_ok
+                    && self.play_rate > 0.0
+                    && want_segment.is_some()
+                    && clip.volume > 0.01
+                    && clip.duration() - local > 0.35
+                    && !self.audio.is_running()
+                    && self.audio_started_at.elapsed() > Duration::from_millis(700);
                 if self.preview_clip != Some(idx) {
                     self.start_preview();
+                    self.start_audio();
+                } else if segment_changed || died_early {
                     self.start_audio();
                 }
                 // camada que entra no meio: liga o stream dela;
@@ -11379,6 +11462,8 @@ impl App {
             if !self.playing {
                 self.play_start = self.playhead;
                 self.toggle_play();
+            } else {
+                self.start_audio();
             }
             self.status = format!("play {:.0}x (L de novo acelera, K pausa)", self.play_rate);
         }

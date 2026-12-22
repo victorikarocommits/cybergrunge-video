@@ -812,6 +812,14 @@ impl AudioPreview {
             let _ = c.wait();
         }
     }
+    /// ffplay ainda tocando? (processo que já saiu = trecho
+    /// acabou ou morreu cedo; quem chama decide religar)
+    pub fn is_running(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
     pub fn play(&mut self, path: &Path, source_start: f64, source_len: f64, speed: f64, volume: f32, pitch_follow: bool) {
         self.play_with_fades(path, source_start, source_len, speed, volume, pitch_follow, 0.0, 0.0, 0.0);
     }
@@ -834,10 +842,17 @@ impl AudioPreview {
         fade_out_dur: f64,
     ) {
         self.stop();
-        if volume <= 0.01 {
+        if volume <= 0.01 || source_len <= 0.0 {
             return;
         }
-        let mut filters = speed_chain(speed, pitch_follow);
+        // corte exato do trecho no filtro (além do -ss/-t):
+        // o pedaço toca só [source_start, source_start+len) e
+        // para na emenda, sem vazar pro trecho seguinte
+        let mut filters = vec![
+            format!("atrim=end={source_len:.3}"),
+            "asetpts=PTS-STARTPTS".to_string(),
+        ];
+        filters.extend(speed_chain(speed, pitch_follow));
         if fade_in_dur > 0.01 {
             filters.push(format!("afade=t=in:st=0:d={fade_in_dur:.3}"));
         }
