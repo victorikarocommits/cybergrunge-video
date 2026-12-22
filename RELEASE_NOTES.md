@@ -6,7 +6,13 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.11 — atual
+## Keylight: 0.39.12 — atual
+
+[ INTERFACE ]
+
+- Novo ícone do aplicativo
+
+### Keylight: 0.39.11
 
 [ INTERFACE ]
 

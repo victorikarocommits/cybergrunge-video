@@ -43,12 +43,7 @@ const RELEASE_NAME: &str = "Keylight";
 /// Notas da versão por categoria, estilo Counter-Strike:
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
-    (
-        "INTERFACE",
-        &[
-            "Adicionados ícones na toolbar da timeline, ferramentas e lateral",
-        ],
-    ),
+    ("INTERFACE", &["Novo ícone do aplicativo"]),
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
