@@ -28,14 +28,22 @@ fn exe_name(name: &str) -> String {
     }
 }
 
-/// Procura a ferramenta: pasta do app, pasta bin/, variável de ambiente, PATH.
+/// Procura a ferramenta: pasta do app, pasta bin/, pasta de
+/// dados do usuário (onde o FFmpeg baixa quando o app está em
+/// Program Files), variável de ambiente, PATH.
 pub fn tool_path(name: &str) -> PathBuf {
-    if let Ok(dir) = std::env::current_exe() {
-        if let Some(dir) = dir.parent() {
-            for cand in [dir.join(exe_name(name)), dir.join("bin").join(exe_name(name))] {
-                if cand.exists() {
-                    return cand;
-                }
+    let mut dirs = Vec::new();
+    if let Some(dir) = crate::appdata::exe_dir() {
+        dirs.push(dir);
+    }
+    let data = crate::appdata::data_dir();
+    if !dirs.contains(&data) {
+        dirs.push(data);
+    }
+    for dir in dirs {
+        for cand in [dir.join(exe_name(name)), dir.join("bin").join(exe_name(name))] {
+            if cand.exists() {
+                return cand;
             }
         }
     }
@@ -757,11 +765,12 @@ fn export_done_mp3_path() -> Option<PathBuf> {
             return None;
         }
         let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                candidates.push(dir.join(".cgv-export-done.mp3"));
-            }
+        if let Some(dir) = crate::appdata::exe_dir() {
+            candidates.push(dir.join(".cgv-export-done.mp3"));
         }
+        // pasta de dados gravável (Program Files não aceita escrita
+        // do usuário comum — sem precisar rodar como admin)
+        candidates.push(crate::appdata::data_path(".cgv-export-done.mp3"));
         candidates.push(std::env::temp_dir().join("cybergrunge-video-export-done.mp3"));
         for path in candidates {
             let ja_gravado = std::fs::metadata(&path)
@@ -888,10 +897,11 @@ pub fn spawn_ffmpeg_setup(tx: Sender<SetupMsg>) {
 }
 
 fn download_ffmpeg(tx: &Sender<SetupMsg>) -> Result<(), String> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .ok_or("não achei a pasta do app")?;
+    // Baixa pra pasta de dados gravável: ao lado do exe quando dá
+    // (como sempre), senão %LOCALAPPDATA%\cybergrunge-video —
+    // app em Program Files não precisa de admin pra isso.
+    let exe_dir = crate::appdata::data_dir();
+    std::fs::create_dir_all(&exe_dir).map_err(|e| e.to_string())?;
     let (url, archive) = if cfg!(windows) {
         (
             "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",

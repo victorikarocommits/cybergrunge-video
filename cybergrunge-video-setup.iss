@@ -1,8 +1,13 @@
-; cybergrunge video — instalador Windows (Inno Setup, v0.39.04)
+; cybergrunge video — instalador Windows (Inno Setup, v0.39.05)
 ; ======================================================
-; Gera o CybergrungeVideo-Setup-v0.39.04.exe: assistente de instalação,
-; pasta padrão %LOCALAPPDATA%\Programs\cybergrunge-video (sem admin), atalhos no Menu Iniciar
-; e na Área de Trabalho, e desinstalador (Painel de Controle).
+; Gera o CybergrungeVideo-Setup-v0.39.05.exe: assistente de instalação,
+; pasta padrão Program Files\cybergrunge-video, atalhos no Menu Iniciar
+; e na Área de Trabalho (todos os usuários), e desinstalador (Painel de Controle).
+; O instalador pede administrador (UAC) no começo — ninguém precisa
+; clicar com botão direito > "executar como administrador" pra instalar
+; em Program Files ou outro disco. O app roda como usuário comum:
+; prefs/autosave/FFmpeg vão pra %LOCALAPPDATA%\cybergrunge-video e o
+; atualizador pede UAC sozinho pra trocar o .exe.
 ;
 ; COMO GERAR O SETUP.EXE (no Windows):
 ;   1. Instale o Inno Setup 6 (https://jrsoftware.org/isdl.php).
@@ -10,7 +15,7 @@
 ;      (gera target\release\cybergrunge-video.exe e cybergrunge-video-updater.exe).
 ;   3. Abra este arquivo no Inno Setup Compiler e clique em Build >
 ;      Compile (ou rode: iscc cybergrunge-setup.iss).
-;   4. O instalador sai em installer\CybergrungeVideo-Setup-v0.39.04.exe.
+;   4. O instalador sai em installer\CybergrungeVideo-Setup-v0.39.05.exe.
 ;
 ; O instalador é PARA USAR o app (não instala o código-fonte). Para
 ; compilar/desenvolver, use o zip cybergrunge-video-v0.38-windows.zip, que
@@ -21,8 +26,8 @@
 ; (assets\icon.ico) — o mesmo do .exe e da janela.
 
 #define MyAppName "cybergrunge video"
-#define MyAppVersion "0.39.04"
-#define MyAppVersionInfo "0.38.0"
+#define MyAppVersion "0.39.05"
+#define MyAppVersionInfo "0.39.4"
 #define MyAppPublisher "Victor Ícaro"
 #define MyAppURL "https://github.com/victorikarocommits/cybergrunge-video"
 #define MyAppExeName "cybergrunge-video.exe"
@@ -36,7 +41,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-DefaultDirName={localappdata}\Programs\cybergrunge-video
+DefaultDirName={autopf}\cybergrunge-video
 DefaultGroupName=cybergrunge video
 DisableProgramGroupPage=yes
 LicenseFile=README.md
@@ -45,16 +50,16 @@ SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; O instalador sai na pasta installer\ (ao lado do projeto).
 OutputDir=installer
-OutputBaseFilename=CybergrungeVideo-Setup-v0.38
+OutputBaseFilename=CybergrungeVideo-Setup-v0.39.05
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
 ; 64 bits (o .exe é x86_64).
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 ; Mostra a versão na tela do assistente.
-VersionInfoDescription=cybergrunge video v0.38 — editor de vídeo cyber grunge
+VersionInfoDescription=cybergrunge video v0.39.05 — editor de vídeo cyber grunge
 
 [Languages]
 Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
@@ -79,10 +84,12 @@ Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\bin"
 Type: files; Name: "{app}\cybergrunge-video.exe.bak"
 Type: files; Name: "{app}\cybergrunge-video-updater.exe.new"
+Type: files; Name: "{app}\cybergrunge-video-updater.exe.old"
+Type: filesandordirs; Name: "{app}\.cgv-update-cache"
 

@@ -16,7 +16,7 @@
 /// nova sobe o meio (2.1.0), correção de bug sobe o fim (2.0.01...).
 /// Subir junto com o arquivo VERSION.
 pub(crate) type Version = (u32, u32, u32);
-pub(crate) const APP_VERSION: Version = (0, 39, 4);
+pub(crate) const APP_VERSION: Version = (0, 39, 5);
 
 /// "2.0.01" — correção sempre com dois dígitos.
 pub(crate) fn fmt_version(v: Version) -> String {
@@ -132,7 +132,19 @@ pub(crate) fn swap_pending_updater() {
             dir.join("cybergrunge-video-updater.new"),
         )
     };
+    // Limpa o atualizador antigo renomeado pela atualização
+    // anterior (ele se renomeia pra .old pra conseguir se trocar
+    // mesmo rodando, inclusive em Program Files elevado).
+    let old = if cfg!(windows) {
+        dir.join("cybergrunge-video-updater.exe.old")
+    } else {
+        dir.join("cybergrunge-video-updater.old")
+    };
+    let _ = std::fs::remove_file(&old);
     if new.is_file() {
+        // Em pasta protegida isso falha sem admin — tudo bem: o
+        // atualizador atual continua funcionando e se eleva
+        // sozinho na próxima atualização (e lá se troca).
         let _ = std::fs::remove_file(&cur);
         let _ = std::fs::rename(&new, &cur);
     }

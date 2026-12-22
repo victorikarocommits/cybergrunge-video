@@ -5,6 +5,7 @@
 // dele, igual ao cybergrunge.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod appdata;
 mod effects;
 mod export_done_sound;
 mod icon_top;
@@ -40,26 +41,19 @@ const RELEASE_NAME: &str = "Keylight";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "TEXTO",
+        "GERAL",
         &[
-            "Corrigido texto gerado indo pra V1: agora nasce na V2, ou V3 se ocupada, sem vínculo com a base",
-            "Preview do gerador só no hover, sutil; clique cria uma vez",
-        ],
-    ),
-    (
-        "TIMELINE",
-        &[
-            "Adicionada grade de BPM opcional estilo playlist do FL Studio, com compassos na régua",
-            "Faquinha do S, trim e arrastar grudam na grade de tempo",
-            "Corrigida rolagem da lista do Gross Beat rolando a barra lateral junto",
-            "Corrigido texto de ajuda sobrepondo botões da timeline",
+            "Instalador pede administrador sozinho e instala no Program Files ou outro disco",
+            "Corrigida atualização travando em 5% sem administrador: agora pede elevação na hora",
+            "App roda normal sem administrador; dados vão pra pasta do usuário se a pasta for protegida",
         ],
     ),
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
 /// tema, cor de destaque, zoom e painel direito recolhido,
-/// em .cgv-prefs.json ao lado do exe.
+/// em .cgv-prefs.json na pasta de dados (ao lado do exe se
+/// gravável, senão %LOCALAPPDATA%\cybergrunge-video).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Prefs {
     #[serde(default)]
@@ -312,8 +306,7 @@ fn zoom_after(current: f32, delta_factor: f32) -> f32 {
     clamp_ui_zoom(current * delta_factor)
 }
 fn load_prefs() -> f32 {
-    let prefs: Prefs = exe_dir()
-        .and_then(|d| std::fs::read_to_string(d.join(".cgv-prefs.json")).ok())
+    let prefs: Prefs = appdata::read_data_file(".cgv-prefs.json")
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     THEME.store(prefs.theme.min((THEME_NAMES.len() - 1) as u8), Ordering::Relaxed);
@@ -369,8 +362,8 @@ fn save_prefs(zoom: f32) {
         grid_on: GRID_ON.load(Ordering::Relaxed),
         grid_div: GRID_DIV.load(Ordering::Relaxed),
     };
-    if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
-        let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
+    if let Ok(text) = serde_json::to_string_pretty(&prefs) {
+        let _ = appdata::write_data_file(".cgv-prefs.json", &text);
     }
 }
 /// Zoom da interface + persistência (todo caminho de zoom passa aqui).
@@ -494,10 +487,8 @@ fn forced_theme_for_line(
 /// força o tema da linha nova se for o caso e guarda a linha atual.
 /// Devolve true se o tema mudou (quem chama salva as prefs).
 fn apply_line_theme_if_new() -> bool {
-    let Some(dir) = exe_dir() else { return false };
-    let seen_line = std::fs::read_to_string(dir.join(".cgv-last-line")).ok();
-    let seen_version = std::fs::read_to_string(dir.join(".cgv-last-version"))
-        .ok()
+    let seen_line = appdata::read_data_file(".cgv-last-line");
+    let seen_version = appdata::read_data_file(".cgv-last-version")
         .and_then(|t| update::parse_remote_version(&t));
     let forced = forced_theme_for_line(
         seen_line.as_deref(),
@@ -505,7 +496,7 @@ fn apply_line_theme_if_new() -> bool {
         RELEASE_NAME,
         update::APP_VERSION,
     );
-    let _ = std::fs::write(dir.join(".cgv-last-line"), RELEASE_NAME);
+    let _ = appdata::write_data_file(".cgv-last-line", RELEASE_NAME);
     match forced {
         Some(idx) => {
             THEME.store(idx, Ordering::Relaxed);
@@ -1187,22 +1178,15 @@ impl App {
             update_available: None,
             update_dialog: false,
             show_release_notes: {
-                let seen = std::env::current_exe()
-                    .ok()
-                    .and_then(|e| e.parent().map(|d| d.join(".cgv-last-version")))
-                    .and_then(|p| std::fs::read_to_string(p).ok());
+                let seen = appdata::read_data_file(".cgv-last-version");
                 match seen {
                     Some(v) => v.trim() != update::fmt_version(update::APP_VERSION),
                     None => {
                         // primeira abertura: guarda a versão sem mostrar nada
-                        if let Ok(exe) = std::env::current_exe() {
-                            if let Some(dir) = exe.parent() {
-                                let _ = std::fs::write(
-                                    dir.join(".cgv-last-version"),
-                                    update::fmt_version(update::APP_VERSION),
-                                );
-                            }
-                        }
+                        let _ = appdata::write_data_file(
+                            ".cgv-last-version",
+                            &update::fmt_version(update::APP_VERSION),
+                        );
                         false
                     }
                 }
@@ -1555,14 +1539,10 @@ impl App {
 
     fn dismiss_release_notes(&mut self) {
         self.show_release_notes = false;
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let _ = std::fs::write(
-                    dir.join(".cgv-last-version"),
-                    update::fmt_version(update::APP_VERSION),
-                );
-            }
-        }
+        let _ = appdata::write_data_file(
+            ".cgv-last-version",
+            &update::fmt_version(update::APP_VERSION),
+        );
     }
 
 
@@ -1864,10 +1844,8 @@ impl App {
         }
         self.autosave_last = Instant::now();
         if let Ok(text) = serde_json::to_string(&self.project) {
-            if let Some(dir) = exe_dir() {
-                let _ = std::fs::write(dir.join(".cgv-autosave.json"), &text);
-                save_version_snapshot(&text);
-            }
+            let _ = appdata::write_data_file(".cgv-autosave.json", &text);
+            save_version_snapshot(&text);
         }
     }
 
@@ -1906,9 +1884,7 @@ impl App {
                     }
                     if ui.button("Descartar").clicked() {
                         self.autosave_offer = None;
-                        if let Some(dir) = exe_dir() {
-                            let _ = std::fs::remove_file(dir.join(".cgv-autosave.json"));
-                        }
+                        appdata::remove_data_file(".cgv-autosave.json");
                     }
                 });
             });
@@ -6276,7 +6252,7 @@ impl App {
             }
             return;
         }
-        let dir = exe_dir().unwrap_or_else(std::env::temp_dir);
+        let dir = appdata::data_dir();
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -9203,33 +9179,27 @@ impl App {
 }
 
 
-fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf()))
-}
-
 fn load_user_presets() -> Vec<UserPreset> {
-    exe_dir()
-        .and_then(|d| std::fs::read_to_string(d.join("user-presets.json")).ok())
+    appdata::read_data_file("user-presets.json")
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }
 
 fn save_user_presets(presets: &[UserPreset]) {
-    if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(presets)) {
-        let _ = std::fs::write(dir.join("user-presets.json"), text);
+    if let Ok(text) = serde_json::to_string_pretty(presets) {
+        let _ = appdata::write_data_file("user-presets.json", &text);
     }
 }
 
 fn load_autosave_offer() -> Option<Project> {
-    let text = exe_dir().and_then(|d| std::fs::read_to_string(d.join(".cgv-autosave.json")).ok())?;
+    let text = appdata::read_data_file(".cgv-autosave.json")?;
     let project: Project = serde_json::from_str(&text).ok()?;
     if project.clips.is_empty() { None } else { Some(project) }
 }
 
 /// Guarda cópia com timestamp em .cgv-versions (últimas 10).
 fn save_version_snapshot(text: &str) {
-    let Some(dir) = exe_dir() else { return };
-    let vdir = dir.join(".cgv-versions");
+    let vdir = appdata::data_path(".cgv-versions");
     let _ = std::fs::create_dir_all(&vdir);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -9247,10 +9217,28 @@ fn save_version_snapshot(text: &str) {
 }
 
 fn list_versions() -> Vec<(String, PathBuf)> {
-    let Some(dir) = exe_dir() else { return Vec::new() };
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join(".cgv-versions"))
-        .map(|rd| rd.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+    // Pasta de dados + legado ao lado do exe (versões guardadas
+    // antes, ou com o app rodando como admin), sem duplicar.
+    let mut dirs = vec![appdata::data_path(".cgv-versions")];
+    if let Some(dir) = appdata::exe_dir() {
+        let legacy = dir.join(".cgv-versions");
+        if legacy != dirs[0] {
+            dirs.push(legacy);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+                if seen.insert(name) {
+                    files.push(p);
+                }
+            }
+        }
+    }
     files.sort();
     files.reverse();
     files

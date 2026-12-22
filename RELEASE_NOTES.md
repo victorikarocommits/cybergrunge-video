@@ -6,7 +6,18 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.04 — atual
+## Keylight: 0.39.05 — atual
+
+[ GERAL ]
+
+- Instalador pede administrador sozinho e instala no Program
+  Files ou outro disco
+- Corrigida atualização travando em 5% sem administrador: agora
+  pede elevação na hora
+- App roda normal sem administrador; dados vão pra pasta do
+  usuário se a pasta for protegida
+
+### Keylight: 0.39.04
 
 [ TEXTO ]
 
