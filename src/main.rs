@@ -40,9 +40,10 @@ const RELEASE_NAME: &str = "Keylight";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "INTERFACE",
+        "EFEITOS",
         &[
-            "Corrigido painel esquerdo vazio sem botões",
+            "Adicionados 20 presets extremos no Gross Beat, mexendo com passado e futuro",
+            "Os mesmos 20 presets adicionados na aba Presets",
         ],
     ),
 ];
@@ -5601,15 +5602,24 @@ impl App {
                                         );
                                     });
                                     if clip.effects[i].kind == EffectKind::GrossBeatFx {
-                                        ui.label(egui::RichText::new("PRESETS").small().strong().color(muted()));
-                                        ui.horizontal_wrapped(|ui| {
-                                            for (pi, name) in effects::GROSS_BEAT_PRESETS.iter().enumerate() {
-                                                let active = ((clip.effects[i].params[0] / 100.0) * 29.0).round() as usize == pi;
-                                                if ui.selectable_label(active, *name).clicked() {
-                                                    clip.effects[i].params[0] = pi as f32 / 29.0 * 100.0;
-                                                }
-                                            }
-                                        });
+                                        ui.label(egui::RichText::new("PRESETS (50)").small().strong().color(muted()));
+                                        // grade rolável: 50 presets sem estourar o painel
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(format!("gross-beat-presets-{sel}-{i}"))
+                                            .max_height(150.0)
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (pi, name) in effects::GROSS_BEAT_PRESETS.iter().enumerate() {
+                                                        if pi == 30 {
+                                                            ui.label(egui::RichText::new("EXTREMOS:").small().strong().color(muted()));
+                                                        }
+                                                        let active = effects::gross_beat_index(clip.effects[i].params[0]) == pi;
+                                                        if ui.selectable_label(active, *name).clicked() {
+                                                            clip.effects[i].params[0] = effects::gross_beat_param(pi);
+                                                        }
+                                                    }
+                                                });
+                                            });
                                     }
                                     if clip.effects[i].kind == EffectKind::RecolorFx
                                         || clip.effects[i].kind == EffectKind::ChromaKey
@@ -5628,8 +5638,15 @@ impl App {
                                     for p in 0..3 {
                                         ui.horizontal(|ui| {
                                             ui.label(names[p]);
+                                            // preset do Gross Beat vai até 200
+                                            // (extremos); resto continua 0..100
+                                            let max = if clip.effects[i].kind == EffectKind::GrossBeatFx && p == 0 {
+                                                200.0
+                                            } else {
+                                                100.0
+                                            };
                                             ui.add(
-                                                egui::Slider::new(&mut clip.effects[i].params[p], 0.0..=100.0)
+                                                egui::Slider::new(&mut clip.effects[i].params[p], 0.0..=max)
                                                     .suffix("%"),
                                             );
                                         });

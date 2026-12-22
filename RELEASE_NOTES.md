@@ -6,7 +6,15 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.02 — atual
+## Keylight: 0.39.03 — atual
+
+[ EFEITOS ]
+
+- Adicionados 20 presets extremos no Gross Beat, mexendo com
+  passado e futuro
+- Os mesmos 20 presets adicionados na aba Presets
+
+### Keylight: 0.39.02
 
 [ INTERFACE ]
 

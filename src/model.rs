@@ -1937,6 +1937,28 @@ pub fn presets() -> Vec<Preset> {
         Preset { name: "Gate Roxo", desc: "corta pra preto no ritmo, recoloração roxa", effects: &[(GrossBeatFx, 100.0), (RecolorFx, 70.0), (Vignette, 40.0)], params: &[(0, [27.59, 45.0, 100.0]), (1, [75.0, 70.0, 100.0])] },
         Preset { name: "Scratch CRT", desc: "arranhando o tempo no tubo", effects: &[(GrossBeatFx, 100.0), (Crt, 70.0), (Scanlines, 40.0), (RgbSplit, 30.0)], params: &[(0, [24.14, 50.0, 100.0])] },
         Preset { name: "Caos no Tempo", desc: "gross beat caos + glitch total", effects: &[(GrossBeatFx, 100.0), (Glitch, 70.0), (RgbSplit, 55.0), (Grain, 45.0)], params: &[(0, [100.0, 40.0, 100.0])] },
+        // --- extremos Keylight: mesmos 20 do Gross Beat, pilha reforçada ---
+        // params[0] = 105..200 (preset interno 30..49), ciclo no params[1]
+        Preset { name: "Início ↔ Fim", desc: "início e final do vídeo ao mesmo tempo", effects: &[(GrossBeatFx, 100.0), (GhostBlend, 65.0), (Echo, 55.0), (RgbSplit, 40.0)], params: &[(0, [105.0, 70.0, 100.0])] },
+        Preset { name: "Viagem no Tempo", desc: "atravessa 5 ciclos num ciclo só", effects: &[(GrossBeatFx, 100.0), (FeedbackZoom, 60.0), (MotionBlur, 55.0), (HueRotate, 35.0)], params: &[(0, [110.0, 80.0, 100.0])] },
+        Preset { name: "Paradoxo", desc: "reverso gigante com fantasma", effects: &[(GrossBeatFx, 100.0), (GhostBlend, 70.0), (Datamosh, 50.0), (Grain, 40.0)], params: &[(0, [115.0, 75.0, 100.0])] },
+        Preset { name: "Futuro Atrasado", desc: "começa no futuro e despenca", effects: &[(GrossBeatFx, 100.0), (Echo, 60.0), (VhsJitter, 55.0), (RgbSplit, 35.0)], params: &[(0, [120.0, 65.0, 100.0])] },
+        Preset { name: "Passado Acelerado", desc: "flashback acelerando pro futuro", effects: &[(GrossBeatFx, 100.0), (ZoomBlur, 55.0), (Echo, 50.0), (FilmGrain, 40.0)], params: &[(0, [125.0, 70.0, 100.0])] },
+        Preset { name: "Ping-Pong Violento", desc: "vai e volta entre tempos distantes", effects: &[(GrossBeatFx, 100.0), (Glitch, 65.0), (Shake, 45.0), (Neon, 45.0)], params: &[(0, [130.0, 55.0, 100.0])] },
+        Preset { name: "Reverse Warp", desc: "fatias reversas fora do tempo", effects: &[(GrossBeatFx, 100.0), (Datamosh, 60.0), (TemporalSlitscan, 55.0), (RgbSplit, 40.0)], params: &[(0, [135.0, 60.0, 100.0])] },
+        Preset { name: "Salto Quântico", desc: "teleporta entre passado e futuro", effects: &[(GrossBeatFx, 100.0), (Glitch, 70.0), (ChannelSwap, 45.0), (Strobe, 35.0)], params: &[(0, [140.0, 50.0, 100.0])] },
+        Preset { name: "Déjà Vu Extremo", desc: "o mesmo trecho de novo, depois o futuro", effects: &[(GrossBeatFx, 100.0), (Echo, 70.0), (GhostBlend, 55.0), (Vignette, 45.0)], params: &[(0, [145.0, 75.0, 100.0])] },
+        Preset { name: "Linha do Tempo Quebrada", desc: "fatias do vídeo fora de ordem", effects: &[(GrossBeatFx, 100.0), (Interlace, 55.0), (Glitch, 55.0), (Grain, 45.0)], params: &[(0, [150.0, 60.0, 100.0])] },
+        Preset { name: "Espaço-Tempo", desc: "o tempo oscila como onda", effects: &[(GrossBeatFx, 100.0), (Wave, 50.0), (FeedbackZoom, 55.0), (HueRotate, 40.0)], params: &[(0, [155.0, 85.0, 100.0])] },
+        Preset { name: "Teleporte Temporal", desc: "freeze pulando de tempo em tempo", effects: &[(GrossBeatFx, 100.0), (Strobe, 45.0), (RgbSplit, 50.0), (Glitch, 45.0)], params: &[(0, [160.0, 55.0, 100.0])] },
+        Preset { name: "Eco do Futuro", desc: "o futuro ecoando no passado", effects: &[(GrossBeatFx, 100.0), (Echo, 75.0), (DuotonePurple, 50.0), (FilmGrain, 35.0)], params: &[(0, [165.0, 70.0, 100.0])] },
+        Preset { name: "Flashback Stutter", desc: "stutter no passado e no futuro", effects: &[(GrossBeatFx, 100.0), (Vhs, 60.0), (VhsJitter, 50.0), (Grain, 40.0)], params: &[(0, [170.0, 45.0, 100.0])] },
+        Preset { name: "Buraco de Minhoca", desc: "lançado do passado pro futuro", effects: &[(GrossBeatFx, 100.0), (FeedbackZoom, 70.0), (Kaleidoscope, 40.0), (ZoomPulse, 45.0)], params: &[(0, [175.0, 80.0, 100.0])] },
+        Preset { name: "Relógio Quebrado", desc: "freezes em tempos irregulares", effects: &[(GrossBeatFx, 100.0), (Flicker, 50.0), (Sepia, 45.0), (DustScratches, 45.0)], params: &[(0, [180.0, 60.0, 100.0])] },
+        Preset { name: "Dois Tempos", desc: "início e fim piscando juntos", effects: &[(GrossBeatFx, 100.0), (GhostBlend, 75.0), (Strobe, 40.0), (RgbSplit, 45.0)], params: &[(0, [185.0, 65.0, 100.0])] },
+        Preset { name: "Vai-Vem Insano", desc: "ping-pong rápido demais", effects: &[(GrossBeatFx, 100.0), (Shake, 55.0), (Glitch, 60.0), (EdgeNeon, 45.0)], params: &[(0, [190.0, 50.0, 100.0])] },
+        Preset { name: "Freeze Warp", desc: "congela, atravessa o tempo, congela", effects: &[(GrossBeatFx, 100.0), (TemporalSlitscan, 60.0), (MotionBlur, 50.0), (Vignette, 40.0)], params: &[(0, [195.0, 75.0, 100.0])] },
+        Preset { name: "Fim do Mundo", desc: "caos total no espaço-tempo", effects: &[(GrossBeatFx, 100.0), (Glitch, 85.0), (Datamosh, 65.0), (RgbSplit, 60.0), (Grain, 50.0)], params: &[(0, [200.0, 45.0, 100.0])] },
     ]
 }
 
@@ -2081,14 +2103,14 @@ mod tests {
             .into_iter()
             .filter(|p| p.effects.iter().any(|(k, _)| *k == EffectKind::GrossBeatFx))
             .collect();
-        assert!(gb.len() >= 6, "só {} presets com Gross Beat", gb.len());
+        assert!(gb.len() >= 28, "só {} presets com Gross Beat", gb.len());
         // cada um escolhe um preset interno diferente via params[0]
         let mut internos: Vec<i32> = gb
             .iter()
             .map(|p| {
                 let idx = p.effects.iter().position(|(k, _)| *k == EffectKind::GrossBeatFx).unwrap();
                 let params = p.params.iter().find(|(i, _)| *i == idx).unwrap().1;
-                ((params[0] / 100.0) * 29.0).round() as i32
+                crate::effects::gross_beat_index(params[0]) as i32
             })
             .collect();
         internos.sort_unstable();

@@ -69,6 +69,10 @@ pub struct FxState {
     pub raw_history: VecDeque<Frame>,
     pub count: u64,
     pub held: Option<Frame>,
+    /// Último t visto e dt entre frames (p/ converter segundos de
+    /// atraso do Gross Beat em frames na fps real, não fixa em 30).
+    pub last_t: Option<f64>,
+    pub frame_dt: f64,
 }
 
 impl FxState {
@@ -78,14 +82,28 @@ impl FxState {
         self.raw_history.clear();
         self.count = 0;
         self.held = None;
+        self.last_t = None;
+        self.frame_dt = 0.0;
     }
 }
 
 /// Aplica uma lista de efeitos na ordem da pilha (usado no clipe e na demo).
 pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, state: &mut FxState) {
+    if let Some(prev_t) = state.last_t {
+        let dt = t - prev_t;
+        if dt > 0.0001 && dt < 1.0 {
+            state.frame_dt = dt;
+        }
+    }
+    state.last_t = Some(t);
+    let gross_extreme = effects
+        .iter()
+        .any(|e| e.enabled && e.kind == EffectKind::GrossBeatFx && gross_beat_extreme(e.params[0]));
     if effects.iter().any(|e| e.enabled && e.kind == EffectKind::GrossBeatFx) {
         state.raw_history.push_back(frame.clone());
-        while state.raw_history.len() > 90 {
+        // extremos alcançam até 6 ciclos atrás: histórico maior
+        let cap = if gross_extreme { 300 } else { 90 };
+        while state.raw_history.len() > cap {
             state.raw_history.pop_front();
         }
     }
@@ -93,7 +111,13 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
         if e.enabled && e.intensity > 0.5 {
             // ajustes próprios: velocidade (tempo), detalhe (fator
             // guardado p/ efeitos de tamanho), mistura com o original
-            let speed = 0.25 + (e.params[0] / 100.0) * 2.75;
+            // Gross Beat extremo: params[0] é o preset (105..200),
+            // não velocidade — tempo real, ciclo manda no params[1]
+            let speed = if e.kind == EffectKind::GrossBeatFx && gross_beat_extreme(e.params[0]) {
+                1.0
+            } else {
+                0.25 + (e.params[0] / 100.0) * 2.75
+            };
             let detail = 0.3 + (e.params[1] / 100.0) * 1.7;
             let mix_amt = (e.params[2] / 100.0).clamp(0.0, 1.0);
             DETAIL.with(|d| d.set(detail));
@@ -136,7 +160,9 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
     if effects.iter().any(|e| e.enabled && e.kind.is_stateful()) {
         state.prev = Some(frame.clone());
         state.history.push_back(frame.clone());
-        let cap = if effects.iter().any(|e| e.enabled && e.kind == EffectKind::GrossBeatFx) {
+        let cap = if gross_extreme {
+            300
+        } else if effects.iter().any(|e| e.enabled && e.kind == EffectKind::GrossBeatFx) {
             90
         } else {
             16
@@ -1480,18 +1506,55 @@ where
         });
 }
 
-pub const GROSS_BEAT_PRESETS: [&str; 30] = [
+pub const GROSS_BEAT_PRESETS: [&str; 50] = [
     "Normal", "Half-Time", "Double-Time", "Stutter 4", "Stutter 8", "Reverse",
     "Reverse Fatiado", "Scratch", "Gate", "Freeze Steps", "Ping-Pong", "Tape Stop",
     "Tape Start", "Stutter 2", "Stutter 16", "Gate 8", "Gate Suave", "Reverse 2x",
     "Scratch Rápido", "Half + Reverse", "Freeze Longo", "Steps 8", "Steps 16",
     "Bounce", "Elástico", "Degrau", "Loop Curto", "Loop Metade", "Atraso Eco",
     "Caos",
+    // --- extremos Keylight: idas e vindas futuras/passadas ---
+    "Início ↔ Fim", "Viagem no Tempo", "Paradoxo", "Futuro Atrasado",
+    "Passado Acelerado", "Ping-Pong Violento", "Reverse Warp", "Salto Quântico",
+    "Déjà Vu Extremo", "Linha do Tempo Quebrada", "Espaço-Tempo",
+    "Teleporte Temporal", "Eco do Futuro", "Flashback Stutter",
+    "Buraco de Minhoca", "Relógio Quebrado", "Dois Tempos", "Vai-Vem Insano",
+    "Freeze Warp", "Fim do Mundo",
 ];
+
+/// Codifica o índice do preset em params[0] SEM quebrar projetos
+/// antigos: 0..=29 continuam índice/29*100 (0..=100, como sempre);
+/// os extremos 30..=49 vão de 105 a 200, de 5 em 5.
+pub fn gross_beat_param(idx: usize) -> f32 {
+    if idx <= 29 {
+        idx as f32 / 29.0 * 100.0
+    } else {
+        100.0 + (idx.min(49) - 29) as f32 * 5.0
+    }
+}
+
+/// Inverso de `gross_beat_param` (params antigos decodificam igual).
+pub fn gross_beat_index(param: f32) -> usize {
+    if param <= 100.0 {
+        ((param / 100.0) * 29.0).round().clamp(0.0, 29.0) as usize
+    } else {
+        (29 + ((param - 100.0) / 5.0).round() as i32).clamp(30, 49) as usize
+    }
+}
+
+/// Preset extremo (30..=49): usa buffer de atraso de 3 ciclos e
+/// histórico maior, pra alcançar passado/futuro distantes.
+pub fn gross_beat_extreme(param: f32) -> bool {
+    gross_beat_index(param) >= 30
+}
 
 /// Gross Beat de vídeo: remapeia a fase dentro do ciclo (0..1),
 /// igual aos envelopes de tempo do Gross Beat do FL Studio.
 /// Retorna None no Gate fechado (frame preto).
+/// Nos extremos (30..=49) o retorno sai do 0..1 de propósito:
+/// é a posição da fonte em ciclos relativos ao início do ciclo
+/// atual (-2 = dois ciclos atrás, +2,5 = futuro distante dentro
+/// do buffer de atraso de 3 ciclos). Corte seco sempre.
 pub fn gross_beat_phase(preset: usize, phase: f32) -> Option<f32> {
     let p = phase.rem_euclid(1.0);
     let tri = |x: f32| {
@@ -1502,6 +1565,8 @@ pub fn gross_beat_phase(preset: usize, phase: f32) -> Option<f32> {
         let slice = (p * n).floor() / n;
         slice + (1.0 / n - (p - slice))
     };
+    // fatia atual e posição dentro dela, p/ os extremos
+    let seg = |n: f32| ((p * n).floor() as usize, p - (p * n).floor() / n);
     Some(match preset {
         1 => p * 0.5,
         2 => (p * 2.0) % 1.0,
@@ -1547,6 +1612,90 @@ pub fn gross_beat_phase(preset: usize, phase: f32) -> Option<f32> {
         29 => {
             let steps = [0.7, 0.1, 0.9, 0.3, 0.5, 0.0, 0.8, 0.2];
             steps[((p * 8.0) as usize).min(7)] + (p % 0.125)
+        }
+        // --- extremos: fonte entre -2 e +3 ciclos ---
+        30 => {
+            // Início ↔ Fim: alterna trecho do passado distante com
+            // trecho do futuro distante, corte seco a cada quarto
+            let (s, local) = seg(4.0);
+            if s % 2 == 0 { -2.0 + local * 2.0 } else { 2.5 + local * 2.0 }
+        }
+        31 => -2.0 + p * 5.0, // Viagem no Tempo: 5 ciclos em 1
+        32 => 2.5 - p * 4.5,  // Paradoxo: reverso de 5 ciclos
+        33 => {
+            // Futuro Atrasado: começa no futuro, cai pro passado
+            if p < 0.5 { 2.0 + p } else { -2.0 + (p - 0.5) * 2.0 }
+        }
+        34 => -2.0 + p * p * 5.0, // Passado Acelerado
+        35 => tri(p * 8.0) * 4.5 - 2.0, // Ping-Pong Violento
+        36 => {
+            // Reverse Warp: fatias reversas em tempos distantes
+            let (s, local) = seg(8.0);
+            let base = [2.0, -2.0, 1.0, -1.0, 2.5, -1.5, 0.5, -2.0][s.min(7)];
+            base + (0.125 - local) * 4.0
+        }
+        37 => {
+            // Salto Quântico: 16 saltos pseudo-aleatórios distantes
+            let (s, local) = seg(16.0);
+            let off = [-2.0, 2.5, -1.5, 2.0, 0.0, -2.0, 1.5, -1.0,
+                       2.5, -2.0, 1.0, -0.5, 2.0, -1.5, 0.5, 2.5][s.min(15)];
+            off + local * 2.0
+        }
+        38 => {
+            // Déjà Vu Extremo: mesmo trecho passado 3x, depois futuro
+            if p < 0.75 { -1.5 + (p % 0.25) * 2.0 } else { 2.0 + (p - 0.75) * 2.0 }
+        }
+        39 => {
+            // Linha do Tempo Quebrada: 8 fatias fora de ordem
+            let (s, local) = seg(8.0);
+            let off = [-2.0, 2.0, -0.5, 1.5, -1.5, 2.5, 0.0, 1.0][s.min(7)];
+            off + local
+        }
+        40 => p + (p * std::f32::consts::TAU * 2.0).sin() * 2.2, // Espaço-Tempo
+        41 => {
+            // Teleporte Temporal: freeze pulando entre tempos
+            let (s, _) = seg(8.0);
+            [-2.0, 2.5, -1.0, 2.0, -2.0, 1.5, 0.0, 2.5][s.min(7)]
+        }
+        42 => {
+            // Eco do Futuro: desce do futuro e despenca pro passado
+            if p < 0.75 { 2.5 - p } else { -2.0 + (p - 0.75) * 4.0 }
+        }
+        43 => {
+            // Flashback Stutter: stutter no passado, depois no futuro
+            let (s, local) = seg(8.0);
+            if s < 4 { -2.0 + (local % 0.0625) * 4.0 } else { 2.0 + (local % 0.0625) * 4.0 }
+        }
+        44 => -2.0 + (1.0 - (1.0 - p).powi(3)) * 4.5, // Buraco de Minhoca
+        45 => {
+            // Relógio Quebrado: 12 freezes em tempos irregulares
+            let (s, _) = seg(12.0);
+            [-2.0, 0.5, 2.5, -1.0, 1.5, -2.0, 2.0, 0.0, -1.5, 2.5, 1.0, -0.5][s.min(11)]
+        }
+        46 => {
+            // Dois Tempos: pisca início/fim a cada 1/16
+            let (s, _) = seg(16.0);
+            if s % 2 == 0 { p - 2.0 } else { p + 2.0 }
+        }
+        47 => tri(p * 12.0) * 4.5 - 2.0, // Vai-Vem Insano
+        48 => {
+            // Freeze Warp: congela, atravessa o tempo, congela
+            if p < 0.25 {
+                -2.0
+            } else if p < 0.5 {
+                -2.0 + (p - 0.25) * 18.0
+            } else if p < 0.75 {
+                2.5
+            } else {
+                2.5 - (p - 0.75) * 18.0
+            }
+        }
+        49 => {
+            // Fim do Mundo: caos extremo entre passado e futuro
+            let (s, local) = seg(16.0);
+            let off = [2.5, -2.0, 1.5, -1.5, 2.0, -2.0, 0.5, 2.5,
+                       -1.0, 2.0, -2.0, 1.0, 2.5, -0.5, -2.0, 2.0][s.min(15)];
+            off + local * 3.0
         }
         _ => p,
     })
@@ -2232,7 +2381,7 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
             // tempo remapeado por preset, com buffer de atraso de
             // 1 ciclo p/ qualquer padrão (inclusive "futuro") sair exato
             let params = PARAMS.with(|p| p.get());
-            let preset = ((params[0] / 100.0) * 29.0).round().clamp(0.0, 29.0) as usize;
+            let preset = gross_beat_index(params[0]);
             let cycle = 0.25 + (params[1] / 100.0) * 0.75; // 0,25s–1s
             let phase = ((t / cycle as f64) % 1.0) as f32;
             match gross_beat_phase(preset, phase) {
@@ -2244,8 +2393,16 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
                     }
                 }
                 Some(src) => {
-                    let back_secs = (phase - src + 1.0) * cycle;
-                    let back = (back_secs * 30.0).round() as usize;
+                    // clássicos: buffer de 1 ciclo; extremos: 3
+                    // ciclos, pra fonte -2..+3 sair exata do buffer
+                    let delay = if preset >= 30 { 3.0 } else { 1.0 };
+                    let back_secs = ((phase - src + delay) * cycle).max(0.0);
+                    let fps = if state.frame_dt > 0.0 {
+                        1.0 / state.frame_dt
+                    } else {
+                        30.0
+                    };
+                    let back = (back_secs as f64 * fps).round() as usize;
                     // CORTE SECO: substitui o frame inteiro pelo frame
                     // limpo da fonte, sem misturar com o atual (nada de
                     // fantasma/overlapping, igual ao Gross Beat de verdade)
@@ -3485,6 +3642,52 @@ mod tests {
         assert_eq!(gross_beat_phase(5, 0.25), Some(0.75));
         assert_eq!(gross_beat_phase(8, 0.2), None);
         assert!(gross_beat_phase(3, 0.9).unwrap() < 0.25);
+        // extremos: fonte dentro de -2..=3 ciclos, sem panic
+        for preset in 30..50 {
+            for i in 0..100 {
+                let src = gross_beat_phase(preset, i as f32 / 100.0).unwrap();
+                assert!((-2.01..=3.01).contains(&src), "preset {preset} fase {i}: {src}");
+            }
+        }
+        // Início ↔ Fim salta de verdade entre passado e futuro
+        assert!(gross_beat_phase(30, 0.1).unwrap() < -1.5);
+        assert!(gross_beat_phase(30, 0.35).unwrap() > 2.5);
+        // codificação preserva os 30 antigos e cobre os 20 novos
+        for idx in 0..50 {
+            assert_eq!(gross_beat_index(gross_beat_param(idx)), idx);
+        }
+        assert_eq!(gross_beat_param(29), 100.0);
+        assert_eq!(gross_beat_index(100.0), 29);
+        assert_eq!(gross_beat_index(3.45), 1);
+    }
+
+    #[test]
+    fn gross_beat_extremo_salta_entre_passado_e_futuro() {
+        // frames sólidos com o índice no canal R; preset 30
+        // (Início ↔ Fim) tem que alternar trechos distantes
+        let mut e = EffectInstance::new(EffectKind::GrossBeatFx, 100.0);
+        e.params = [gross_beat_param(30), 70.0, 100.0];
+        let mut state = FxState::default();
+        let mut outs = Vec::new();
+        for i in 0..240u32 {
+            let mut f = Frame::new(4, 4);
+            for px in f.data.chunks_exact_mut(4) {
+                px[0] = i as u8;
+                px[3] = 255;
+            }
+            apply_effects(&mut f, &[e.clone()], i as f64 / 30.0, &mut state);
+            outs.push(f.data[0] as i32);
+        }
+        // depois do buffer encher, há saltos grandes entre frames
+        // vizinhos (corte seco passado <-> futuro, sem mistura)
+        let max_jump = outs[120..]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .max()
+            .unwrap();
+        assert!(max_jump > 30, "maior salto foi só {max_jump} frames");
+        // e volta pra trás de verdade em algum ponto
+        assert!(outs[120..].windows(2).any(|w| w[1] < w[0] - 30));
     }
 
     #[test]
