@@ -42,10 +42,17 @@ const RELEASE_NAME: &str = "Keylight";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "GERAL",
+        "INTERFACE",
         &[
-            "Corrigida atualização travando em 5% pedindo um UAC que nunca aparecia",
-            "Atualizador agora pede elevação sozinho quando falta permissão, em qualquer passo",
+            "Corrigido texto de ajuda sobrepondo o seletor de formato no zoom baixo",
+            "Painéis laterais agora encolhem bem mais sem encavalar",
+        ],
+    ),
+    (
+        "TIMELINE",
+        &[
+            "Adicionado tamanho personalizado no seletor de formato, largura x altura",
+            "Grade de BPM ligada esconde os segundos da régua: ou BPM ou segundos",
         ],
     ),
 ];
@@ -200,8 +207,16 @@ const RAIL_WIDTH: f32 = 84.0;
 /// Faixa do painel esquerdo recolhido: larga o bastante pro botão
 /// de reabrir caber inteiro (antes 36 com margem 10 cortava o botão).
 const LEFT_COLLAPSED_WIDTH: f32 = 52.0;
+/// Mínimos bem menores que os antigos (180/260): o Victor quer
+/// encolher os painéis de verdade; o conteúdo rola (ScrollArea
+/// nos dois eixos) em vez de encavalar.
+const LEFT_PANEL_MIN: f32 = 110.0;
+const RIGHT_PANEL_MIN: f32 = 150.0;
 fn left_panel_target_width(collapsed: bool, panel_w: f32) -> f32 {
-    if collapsed { LEFT_COLLAPSED_WIDTH } else { panel_w.clamp(180.0, 520.0) }
+    if collapsed { LEFT_COLLAPSED_WIDTH } else { panel_w.clamp(LEFT_PANEL_MIN, 520.0) }
+}
+fn right_panel_target_width(collapsed: bool, panel_w: f32) -> f32 {
+    if collapsed { 36.0 } else { panel_w.clamp(RIGHT_PANEL_MIN, 600.0) }
 }
 /// Espelho do modo Overlapar das prefs.
 static OVERLAP_MODE: AtomicBool = AtomicBool::new(false);
@@ -1651,7 +1666,7 @@ impl App {
             return;
         }
         let (project, opts) = self.export_queue.remove(0);
-        let label = project.format.label();
+        let label = project.canvas_label();
         let (tx, rx) = std::sync::mpsc::channel();
         self.export_cancel = Arc::new(AtomicBool::new(false));
         render::spawn_export(project, opts, tx, self.export_cancel.clone());
@@ -1671,7 +1686,7 @@ impl App {
             self.status = "já estou gerando um clipe, espera aí".into();
             return;
         }
-        let (w, h) = self.project.format.export_size(false);
+        let (w, h) = self.project.canvas_export_size(false);
         let text = self.gen_text.trim().to_string();
         let gen_visual = self.gen_visual;
         let audio_path = self
@@ -2456,7 +2471,7 @@ impl App {
             return;
         };
         let clip = self.project.clips[idx].clone();
-        let (w, h) = self.project.format.preview_size();
+        let (w, h) = self.project.canvas_preview_size();
         self.preview_clip = Some(idx);
         self.preview_gen += 1;
         let gen = self.preview_gen;
@@ -3267,7 +3282,7 @@ impl App {
             return;
         };
         let clip = self.project.clips[idx].clone();
-        let (w, h) = self.project.format.export_size(false);
+        let (w, h) = self.project.canvas_export_size(false);
         let source_t = clip.source_time_at(local);
         let dir = std::env::temp_dir().join("cybergrunge-video-frames");
         let _ = std::fs::create_dir_all(&dir);
@@ -4108,7 +4123,7 @@ impl App {
         let width = if self.left_collapsed || !slide_settled {
             slide_w
         } else if anim_sidebar_on() {
-            slide_width((self.left_panel_w - LEFT_COLLAPSED_WIDTH).max(120.0), self.left_panel_w, progress)
+            slide_width((self.left_panel_w - LEFT_COLLAPSED_WIDTH).max(LEFT_PANEL_MIN), self.left_panel_w, progress)
         } else {
             self.left_panel_w
         };
@@ -4125,13 +4140,14 @@ impl App {
             panel
                 .resizable(true)
                 .default_width(self.left_panel_w)
-                .width_range(180.0..=520.0)
+                .width_range(LEFT_PANEL_MIN..=520.0)
         } else {
             panel.resizable(false).exact_width(width)
         };
         let resp = panel.show(ctx, |ui| {
-              if width < 120.0 {
-                  // faixa fina: só o botão de mostrar
+              if width < LEFT_COLLAPSED_WIDTH + 8.0 {
+                  // faixa fina (recolhido): só o botão de mostrar.
+                  // Expandido no mínimo novo (110) mostra o conteúdo.
                   let btn = egui::Button::new(
                       egui::RichText::new(">>").size(16.0).strong().color(on_accent()),
                   )
@@ -4169,7 +4185,8 @@ impl App {
                   }
               });
               ui.set_opacity(opacity);
-              egui::ScrollArea::vertical().id_salt("left-scroll").show(ui, |ui| {
+              egui::ScrollArea::both().id_salt("left-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 90.0).clamp(50.0, 190.0);
                 if self.left_mode == 5 {
                     section(ui, "TEXTO");
                     let sel = self.selected.filter(|&i| i < self.project.clips.len());
@@ -4891,7 +4908,7 @@ impl App {
               });
             });
         if settled && !self.left_collapsed {
-            self.left_panel_w = resp.response.rect.width().clamp(180.0, 520.0);
+            self.left_panel_w = resp.response.rect.width().clamp(LEFT_PANEL_MIN, 520.0);
         }
     }
 
@@ -4959,11 +4976,7 @@ impl App {
         };
         // recolher/expandir desliza a largura entre a faixa fina
         // (36) e a largura expandida que o usuário deixou
-        let target = if self.right_collapsed {
-            36.0
-        } else {
-            self.right_panel_w
-        };
+        let target = right_panel_target_width(self.right_collapsed, self.right_panel_w);
         let (width, settled) = match self.right_slide {
             Some((from, at)) if anim_sidebar_on() => {
                 let k = at.elapsed().as_secs_f32() / 0.22;
@@ -4986,13 +4999,14 @@ impl App {
             panel
                 .resizable(true)
                 .default_width(self.right_panel_w)
-                .width_range(260.0..=600.0)
+                .width_range(RIGHT_PANEL_MIN..=600.0)
         } else {
             panel.resizable(false).exact_width(width)
         };
         let resp = panel.show(ctx, |ui| {
-            if width < 120.0 {
-                // faixa fina (recolhido ou deslizando): só o botão
+            if width < 80.0 {
+                // faixa fina (recolhido ou deslizando): só o botão.
+                // Expandido no mínimo novo (150) mostra o conteúdo.
                 // de mostrar, sempre alcançável
                 let btn = egui::Button::new(
                     egui::RichText::new("◀").strong().color(text()),
@@ -5011,7 +5025,7 @@ impl App {
             }
             ui.set_opacity(tab_opacity);
                 // abas INSPECTOR / EFFECTS / AUDIO (referência NOISE)
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (i, label) in ["CLIPE", "EFEITOS", "ÁUDIO"].iter().enumerate() {
                         let active = self.right_tab == i as u8;
                         // aba ativa: fundo accent (selection do egui),
@@ -5025,24 +5039,24 @@ impl App {
                         }
                     }
                     // recolher o painel: a prévia ganha a largura
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            egui::RichText::new("▶").strong().color(muted()),
-                        )
-                        .fill(panel2())
-                        .corner_radius(egui::CornerRadius::ZERO)
-                        .min_size(egui::vec2(28.0, 26.0));
-                        if ui
-                            .add(btn)
-                            .on_hover_text("Recolher painel do clipe — a prévia ganha largura")
-                            .clicked()
-                        {
-                            self.set_right_collapsed(ctx, true);
-                        }
-                    });
+                    // (inline, sem layout right_to_left que sobrepunha)
+                    let btn = egui::Button::new(
+                        egui::RichText::new("▶").strong().color(muted()),
+                    )
+                    .fill(panel2())
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .min_size(egui::vec2(28.0, 26.0));
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Recolher painel do clipe — a prévia ganha largura")
+                        .clicked()
+                    {
+                        self.set_right_collapsed(ctx, true);
+                    }
                 });
                 ui.separator();
-                egui::ScrollArea::vertical().id_salt("right-scroll").show(ui, |ui| {
+                egui::ScrollArea::both().id_salt("right-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().slider_width = (ui.available_width() - 90.0).clamp(50.0, 190.0);
                     let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) else {
                         section(ui, "SEM CLIPE AINDA");
                         ui.label(
@@ -5192,7 +5206,7 @@ impl App {
                         // ---------- TRANSFORM (referência)
                         section(ui, "TRANSFORMAR");
                         {
-                            let (ew, eh) = self.project.format.export_size(true);
+                            let (ew, eh) = self.project.canvas_export_size(true);
                             let clip = &mut self.project.clips[sel];
                             let mut px = ew as f32 / 2.0 + clip.transform_x * ew as f32;
                             let mut py = eh as f32 / 2.0 + clip.transform_y * eh as f32;
@@ -6098,7 +6112,7 @@ impl App {
                 });
             });
         if settled && !self.right_collapsed {
-            self.right_panel_w = resp.response.rect.width().clamp(260.0, 600.0);
+            self.right_panel_w = resp.response.rect.width().clamp(RIGHT_PANEL_MIN, 600.0);
             self.right_current_w = self.right_panel_w;
         }
     }
@@ -6108,7 +6122,7 @@ impl App {
             let avail = ui.available_size();
             let transport_h = 74.0;
             let preview_area = egui::vec2(avail.x, (avail.y - transport_h).max(120.0));
-            let (pw, ph) = self.project.format.preview_size();
+            let (pw, ph) = self.project.canvas_preview_size();
             let aspect = pw as f32 / ph as f32;
             let mut size = preview_area;
             if size.x / size.y > aspect {
@@ -6618,7 +6632,8 @@ impl App {
                 // barra quebra pra segunda linha em janela estreita/
                 // zoom alto: nada desenha por cima de botão/seletor
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("TIMELINE").strong().color(accent_light()));
+                    ui.label(egui::RichText::new("TIMELINE").strong().color(accent_light()))
+                        .on_hover_text("arrasta pra reordenar · bordas cortam");
                     ui.separator();
                     let blade_btn = egui::Button::new(
                         egui::RichText::new("Cortar (S)").strong().color(if self.tool == 1 {
@@ -6698,7 +6713,7 @@ impl App {
                     ui.separator();
                     ui.label("zoom");
                     ui.add(egui::Slider::new(&mut self.zoom, 8.0..=240.0).show_value(false));
-                    if ui.button("ajustar").clicked() {
+                    if ui.button("ajustar").on_hover_text("ajustar zoom à timeline · arrasta pra reordenar · bordas cortam").clicked() {
                         let total = self.project.total_duration().max(1.0);
                         self.zoom = ((ui.available_width() - 40.0) / total as f32).clamp(8.0, 240.0);
                     }
@@ -6706,38 +6721,60 @@ impl App {
                     // formato do canvas (veio da segunda linha do topo)
                     let mut format = self.project.format;
                     egui::ComboBox::from_id_salt("format")
-                        .selected_text(format.label())
+                        .selected_text(self.project.canvas_label())
                         .show_ui(ui, |ui| {
                             for f in CanvasFormat::all() {
                                 ui.selectable_value(&mut format, f, f.label());
                             }
                         });
                     if format != self.project.format {
+                        // entrando no personalizado: começa do tamanho
+                        // do formato anterior, não de um número solto
+                        if format == CanvasFormat::Custom {
+                            let (w, h) = self.project.canvas_export_size(true);
+                            self.project.custom_width = w;
+                            self.project.custom_height = h;
+                        }
                         self.project.format = format;
                         self.texture = None;
                         self.last_sig.clear();
                         self.start_preview();
                     }
-                    // texto de ajuda só se couber sem encostar no
-                    // seletor de formato: em largura pequena ele
-                    // some em vez de desenhar por cima dos controles
-                    let show_help = ui.available_width() > 360.0;
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            egui::RichText::new("EXPORT").strong().color(on_accent()),
-                        )
-                        .fill(accent());
-                        if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
-                            self.export_open = true;
+                    // tamanho personalizado: largura x altura digitadas,
+                    // valem pra prévia e exportação (salvo no projeto)
+                    if self.project.format == CanvasFormat::Custom {
+                        let rw = ui
+                            .add(
+                                egui::DragValue::new(&mut self.project.custom_width)
+                                    .range(16..=7680)
+                                    .speed(1.0),
+                            )
+                            .on_hover_text("largura do vídeo (px) — ímpar arredonda pra par na exportação");
+                        ui.label("×");
+                        let rh = ui
+                            .add(
+                                egui::DragValue::new(&mut self.project.custom_height)
+                                    .range(16..=7680)
+                                    .speed(1.0),
+                            )
+                            .on_hover_text("altura do vídeo (px) — ímpar arredonda pra par na exportação");
+                        if rw.drag_stopped() || rh.drag_stopped() || rw.lost_focus() || rh.lost_focus() {
+                            self.texture = None;
+                            self.last_sig.clear();
+                            self.start_preview();
                         }
-                        if show_help {
-                            ui.label(
-                                egui::RichText::new("arrasta pra reordenar · bordas cortam")
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                    });
+                    }
+                    // EXPORT inline na barra que quebra de linha: sem
+                    // texto de ajuda nem layout right_to_left, nada
+                    // desenha por cima de botão/seletor em zoom nenhum
+                    // (a ajuda virou tooltip do TIMELINE/ajustar)
+                    let btn = egui::Button::new(
+                        egui::RichText::new("EXPORT").strong().color(on_accent()),
+                    )
+                    .fill(accent());
+                    if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
+                        self.export_open = true;
+                    }
                 });
                 self.timeline_canvas(ui);
             });
@@ -6801,12 +6838,14 @@ impl App {
             painter.rect_filled(rect, 0.0, bg());
             let ruler = egui::Rect::from_min_size(origin, egui::vec2(content_w, 24.0));
             painter.rect_filled(ruler, 0.0, panel());
+            // régua: ou segundos ou compassos do BPM, nunca os dois
+            // (grade ligada esconde a marcação de segundos)
             let step = [0.5f64, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
                 .into_iter()
                 .find(|s| *s as f32 * self.zoom >= 56.0)
                 .unwrap_or(60.0);
             let mut tt = 0.0;
-            while tt <= total + step {
+            while !self.grid_on && tt <= total + step {
                 let x = x_of(tt);
                 painter.line_segment(
                     [egui::pos2(x, origin.y + 14.0), egui::pos2(x, origin.y + 24.0)],
@@ -8315,7 +8354,7 @@ impl App {
             .show(ctx, |ui| {
                 let profiled =
                     matches!(self.export_format, ExportFormat::Mp4 | ExportFormat::WebM);
-                let (w, h) = self.project.format.export_size(
+                let (w, h) = self.project.canvas_export_size(
                     self.export_hd || (profiled && render::quality_force_hd(self.export_quality)),
                 );
                 let (w, h) = if profiled {
@@ -8325,7 +8364,7 @@ impl App {
                 };
                 ui.label(format!(
                     "{} · {}x{} · {} clipe(s) · {}",
-                    self.project.format.label(),
+                    self.project.canvas_label(),
                     w,
                     h,
                     self.project.clips.len(),
@@ -8338,10 +8377,16 @@ impl App {
                     }
                 });
                 section(ui, "RESOLUTION");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.export_hd, false, "720p");
-                    ui.selectable_value(&mut self.export_hd, true, "1080p");
-                });
+                if self.project.format == CanvasFormat::Custom {
+                    // personalizado manda no tamanho; 720/1080 não se aplica
+                    // (qualidade com caixa própria ainda limita por cima)
+                    ui.label(self.project.canvas_label());
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.export_hd, false, "720p");
+                        ui.selectable_value(&mut self.export_hd, true, "1080p");
+                    });
+                }
                 section(ui, "FRAME RATE");
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.export_fps60, false, "30");
@@ -10299,8 +10344,18 @@ mod prefs_tests {
         assert_eq!(super::left_panel_target_width(true, 252.0), super::LEFT_COLLAPSED_WIDTH);
         // expandido: largura do usuário, limitada à faixa sã
         assert_eq!(super::left_panel_target_width(false, 252.0), 252.0);
-        assert_eq!(super::left_panel_target_width(false, 10.0), 180.0);
+        assert_eq!(super::left_panel_target_width(false, 10.0), super::LEFT_PANEL_MIN);
         assert_eq!(super::left_panel_target_width(false, 9999.0), 520.0);
+        // mínimos novos bem menores que os antigos (180/260)
+        assert!(super::LEFT_PANEL_MIN < 180.0);
+        assert!(super::RIGHT_PANEL_MIN < 260.0);
+        assert_eq!(super::right_panel_target_width(true, 320.0), 36.0);
+        assert_eq!(super::right_panel_target_width(false, 320.0), 320.0);
+        assert_eq!(super::right_panel_target_width(false, 10.0), super::RIGHT_PANEL_MIN);
+        assert_eq!(super::right_panel_target_width(false, 9999.0), 600.0);
+        // expandido no mínimo mostra conteúdo (não cai na faixa fina)
+        assert!(super::LEFT_PANEL_MIN > super::LEFT_COLLAPSED_WIDTH + 8.0);
+        assert!(super::RIGHT_PANEL_MIN > 80.0);
         // rail sempre visível e mais largo que os botões (70px)
         assert!(super::RAIL_WIDTH >= 70.0 + 12.0);
     }

@@ -6,7 +6,22 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.08 — atual
+## Keylight: 0.39.09 — atual
+
+[ INTERFACE ]
+
+- Corrigido texto de ajuda sobrepondo o seletor de formato no
+  zoom baixo
+- Painéis laterais agora encolhem bem mais sem encavalar
+
+[ TIMELINE ]
+
+- Adicionado tamanho personalizado no seletor de formato,
+  largura x altura
+- Grade de BPM ligada esconde os segundos da régua: ou BPM ou
+  segundos
+
+### Keylight: 0.39.08
 
 [ GERAL ]
 

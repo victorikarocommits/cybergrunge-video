@@ -351,9 +351,10 @@ pub fn export(
     // qualidade só mexe em MP4/WebM; GIF e MP3 saem como sempre
     let profiled = matches!(opts.format, ExportFormat::Mp4 | ExportFormat::WebM);
     let profile = quality_profile(opts.quality);
+    // personalizado sai exato; qualidade com caixa (2007/WhatsApp/
+    // 144p...) continua limitando por cima no quality_size abaixo
     let (w, h) = project
-        .format
-        .export_size((opts.hd || (profiled && profile.force_hd)) && opts.format != ExportFormat::Gif);
+        .canvas_export_size((opts.hd || (profiled && profile.force_hd)) && opts.format != ExportFormat::Gif);
     let (w, h) = if profiled { quality_size(w, h, opts.quality) } else { (w, h) };
     let fps = if opts.format == ExportFormat::Gif {
         24

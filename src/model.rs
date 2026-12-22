@@ -11,6 +11,8 @@ pub enum CanvasFormat {
     SpotifyCanvas,
     Square,
     Portrait,
+    /// Largura x altura digitadas pelo usuário (Project::custom_width/height).
+    Custom,
 }
 
 impl CanvasFormat {
@@ -21,15 +23,17 @@ impl CanvasFormat {
             Self::SpotifyCanvas => "Spotify Canvas 1080×1920",
             Self::Square => "1:1 Quadrado",
             Self::Portrait => "4:5 Feed",
+            Self::Custom => "Tamanho personalizado",
         }
     }
-    pub fn all() -> [Self; 5] {
+    pub fn all() -> [Self; 6] {
         [
             Self::Wide,
             Self::Vertical,
             Self::SpotifyCanvas,
             Self::Square,
             Self::Portrait,
+            Self::Custom,
         ]
     }
     pub fn export_size(self, hd: bool) -> (u32, u32) {
@@ -46,6 +50,9 @@ impl CanvasFormat {
             (Self::Square, false) => (720, 720),
             (Self::Portrait, true) => (1080, 1350),
             (Self::Portrait, false) => (720, 900),
+            // Personalizado de verdade sai do Project (custom_width/height);
+            // aqui é só o fallback de quem não tem o projeto na mão.
+            (Self::Custom, _) => (1920, 1080),
         }
     }
     pub fn preview_size(self) -> (u32, u32) {
@@ -55,8 +62,19 @@ impl CanvasFormat {
             Self::SpotifyCanvas => (270, 480),
             Self::Square => (400, 400),
             Self::Portrait => (324, 405),
+            Self::Custom => (480, 270),
         }
     }
+}
+
+/// Normaliza o tamanho personalizado: 16..=7680 por lado e sempre
+/// par (H.264/yuv420 recusa dimensão ímpar na exportação).
+pub fn normalize_custom_size(w: u32, h: u32) -> (u32, u32) {
+    let even = |v: u32| {
+        let v = v.clamp(16, 7680);
+        if v % 2 == 0 { v } else { v - 1 }
+    };
+    (even(w), even(h))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
@@ -1428,12 +1446,27 @@ impl Clip {
 pub struct Project {
     pub version: u32,
     pub format: CanvasFormat,
+    /// Tamanho personalizado (só vale com format == Custom).
+    /// Salvo no projeto (.cgv/autosave); projeto antigo abre no padrão.
+    #[serde(default = "default_custom_width")]
+    pub custom_width: u32,
+    #[serde(default = "default_custom_height")]
+    pub custom_height: u32,
     pub clips: Vec<Clip>,
 }
 
+fn default_custom_width() -> u32 { 1920 }
+fn default_custom_height() -> u32 { 1080 }
+
 impl Default for Project {
     fn default() -> Self {
-        Self { version: 1, format: CanvasFormat::Wide, clips: Vec::new() }
+        Self {
+            version: 1,
+            format: CanvasFormat::Wide,
+            custom_width: default_custom_width(),
+            custom_height: default_custom_height(),
+            clips: Vec::new(),
+        }
     }
 }
 
@@ -1447,6 +1480,36 @@ pub fn crossfade_gains(k: f64) -> (f64, f64) {
 }
 
 impl Project {
+    /// Tamanho de exportação do canvas: personalizado sai exato
+    /// (normalizado pra par), independente do HD/720p — qualidade
+    /// com caixa própria (2007, WhatsApp, 144p...) continua
+    /// limitando por cima em render::quality_size.
+    pub fn canvas_export_size(&self, hd: bool) -> (u32, u32) {
+        if self.format == CanvasFormat::Custom {
+            normalize_custom_size(self.custom_width, self.custom_height)
+        } else {
+            self.format.export_size(hd)
+        }
+    }
+    /// Prévia proporcional ao personalizado, maior lado <= 480.
+    pub fn canvas_preview_size(&self) -> (u32, u32) {
+        if self.format != CanvasFormat::Custom {
+            return self.format.preview_size();
+        }
+        let (w, h) = normalize_custom_size(self.custom_width, self.custom_height);
+        let scale = (480.0 / w.max(h) as f32).min(1.0);
+        let pw = ((w as f32 * scale).round() as u32).max(16);
+        let ph = ((h as f32 * scale).round() as u32).max(16);
+        (pw - pw % 2, ph - ph % 2)
+    }
+    pub fn canvas_label(&self) -> String {
+        if self.format == CanvasFormat::Custom {
+            let (w, h) = normalize_custom_size(self.custom_width, self.custom_height);
+            format!("Personalizado {w}×{h}")
+        } else {
+            self.format.label().to_string()
+        }
+    }
     /// Overlap efetivo do clipe `idx` da V1 com o anterior:
     /// o `overlap_prev` dele limitado pra nunca engolir um dos
     /// dois clipes (no máximo 95% do menor). 0 fora da V1 ou
@@ -2004,6 +2067,33 @@ mod tests {
         assert_eq!(CanvasFormat::SpotifyCanvas.export_size(true), (1080, 1920));
         assert_eq!(CanvasFormat::SpotifyCanvas.export_size(false), (720, 1280));
         assert!(CanvasFormat::all().contains(&CanvasFormat::SpotifyCanvas));
+    }
+
+    #[test]
+    fn tamanho_personalizado_exporta_exato_e_preve_proporcional() {
+        let mut p = Project::default();
+        p.format = CanvasFormat::Custom;
+        p.custom_width = 1000;
+        p.custom_height = 500;
+        // exato, HD ou não
+        assert_eq!(p.canvas_export_size(true), (1000, 500));
+        assert_eq!(p.canvas_export_size(false), (1000, 500));
+        assert_eq!(p.canvas_preview_size(), (480, 240));
+        assert_eq!(p.canvas_label(), "Personalizado 1000×500");
+        // ímpar arredonda pra par (H.264), extremos limitam
+        p.custom_width = 1001;
+        p.custom_height = 8;
+        assert_eq!(p.canvas_export_size(true), (1000, 16));
+        assert_eq!(normalize_custom_size(99999, 17), (7680, 16));
+        // projeto antigo sem os campos abre no padrão
+        let old: Project =
+            serde_json::from_str(r#"{"version":1,"format":"Wide","clips":[]}"#).unwrap();
+        assert_eq!((old.custom_width, old.custom_height), (1920, 1080));
+        // roundtrip preserva
+        let back: Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.format, CanvasFormat::Custom);
+        assert_eq!((back.custom_width, back.custom_height), (1001, 8));
+        assert!(CanvasFormat::all().contains(&CanvasFormat::Custom));
     }
 
     #[test]
