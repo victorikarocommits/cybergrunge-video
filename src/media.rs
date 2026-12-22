@@ -671,7 +671,7 @@ fn run_preview_stream(
         let remaining_timeline = (clip.duration() - local_now).max(0.0);
         let source_len = match clip.kind {
             MediaKind::Image => None,
-            _ if clip.is_looping() || clip.kind == MediaKind::Gif => {
+            _ if clip.loop_active() || clip.kind == MediaKind::Gif => {
                 // só até o fim deste ciclo; o próximo reabre no in
                 let seg = clip.loop_segment_len().unwrap_or(clip.source_duration);
                 let phase = (clip.loop_phase + local_now * clip.speed.max(0.05)).rem_euclid(seg);
@@ -766,7 +766,7 @@ fn run_preview_stream(
         }
         // fim do ciclo: repete o trecho se ainda falta clipe
         let local_now = local_start + i as f64 / 30.0;
-        let repeats = clip.is_looping() || clip.kind == MediaKind::Gif;
+        let repeats = clip.loop_active() || clip.kind == MediaKind::Gif;
         if playing && repeats && frames_in_cycle > 0 && local_now < clip.duration() - 0.02 {
             cycle_start = clip.in_sec;
             continue 'cycles;

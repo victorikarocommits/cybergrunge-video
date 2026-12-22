@@ -46,8 +46,8 @@ const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
         "TIMELINE",
         &[
-            "Corrigida Edição Dinâmica cortando só o vídeo: áudio corta junto",
-            "Limiar do silêncio Auto e folga zero por padrão na Edição Dinâmica",
+            "Corrigida Edição Dinâmica: corta todas as trilhas de áudio e vídeo",
+            "Botão da esquerda renomeado pra Edição Rapida",
         ],
     ),
 ];
@@ -1523,6 +1523,9 @@ struct App {
     beat_markers: Vec<f64>,
     beat_bpm: f64,
     beat_rx: Option<Receiver<Result<(Vec<f64>, f64, f64), String>>>,
+    /// Ferramenta ativa da área Edição Rapida (0 = Edição
+    /// Dinâmica; a lista cresce igual à do GERAR).
+    rapid_tool: u8,
     /// Edição Dinâmica: limiar de silêncio (dB), pausa mínima (s)
     /// e folga mantida nas pontas de cada corte (s).
     dyn_threshold_db: f32,
@@ -1844,6 +1847,7 @@ impl App {
             beat_markers: Vec::new(),
             beat_bpm: 0.0,
             beat_rx: None,
+            rapid_tool: 0,
             dyn_threshold_db: -40.0,
             dyn_auto_threshold: true,
             dyn_auto_value: None,
@@ -3232,7 +3236,7 @@ impl App {
             let (fi, fo) = crate::render::same_track_overlap_fades(&self.project, i);
             let fade_in_left = (fi - local).max(0.0);
             let fade_out_start = (clip.duration() - fo - local).max(0.0);
-            if clip.is_looping() {
+            if clip.loop_active() {
                 player.play_looping(
                     &clip.path,
                     clip.in_sec,
@@ -3295,7 +3299,7 @@ impl App {
             let clip = &self.project.clips[idx];
             if clip.has_audio && !clip.reverse && !clip.muted {
                 let source_start = clip.source_time_at(local);
-                if clip.is_looping() {
+                if clip.loop_active() {
                     self.audio.play_looping(
                         &clip.path,
                         clip.in_sec,
@@ -4727,7 +4731,7 @@ impl App {
                         (LIcon::ArrowLeftRight, "TRANSIÇ."),
                         (LIcon::Wrench, "FERRAM."),
                         (LIcon::Type, "TEXTO"),
-                        (LIcon::Scissors, "DINÂMICA"),
+                        (LIcon::Scissors, "EDIÇÃO RAPIDA"),
                         (LIcon::Settings, "CONFIG"),
                     ];
                     for (i, (icon, tip)) in items.iter().enumerate() {
@@ -4738,7 +4742,7 @@ impl App {
                             3 => !self.left_collapsed && self.left_mode == 4,
                             4 => !self.left_collapsed && self.left_mode == 2,
                             // recolhido, nenhuma aba está "acesa":
-                            // clicar em TEXTO/DINÂMICA reabre o painel
+                            // clicar em TEXTO/EDIÇÃO RAPIDA reabre o painel
                             5 => !self.left_collapsed && self.left_mode == 5,
                             6 => !self.left_collapsed && self.left_mode == 6,
                             _ => self.settings_open,
@@ -4779,7 +4783,7 @@ impl App {
                             egui::pos2(rect.center().x, rect.bottom() - 11.0),
                             egui::Align2::CENTER_CENTER,
                             *tip,
-                            egui::FontId::proportional(10.0),
+                            egui::FontId::proportional(if tip.chars().count() > 9 { 8.5 } else { 10.0 }),
                             fg,
                         );
                         if resp.on_hover_text(*tip).clicked() {
@@ -5289,6 +5293,32 @@ impl App {
                 }
 
                 if self.left_mode == 6 {
+                    section(ui, "EDIÇÃO RAPIDA");
+                    ui.label(egui::RichText::new("ferramentas pra editar rápido, sem montar na mão").small().color(muted()));
+                    ui.add_space(6.0);
+                    // lista de ferramentas da área, igual ao GERAR:
+                    // novas ferramentas entram aqui como itens
+                    for (kind, name, desc) in [
+                        (0u8, "Edição Dinâmica", "corta pausas/silêncios longos, vídeo e áudio juntos"),
+                    ] {
+                        let active = self.rapid_tool == kind;
+                        let (fill, fg) = if active {
+                            (accent(), on_accent())
+                        } else {
+                            (panel2(), text())
+                        };
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("{name}\n{desc}")).size(12.0).color(fg),
+                        )
+                        .fill(fill)
+                        .min_size(egui::vec2(ui.available_width(), 46.0));
+                        if ui.add(btn).clicked() {
+                            self.rapid_tool = kind;
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(4.0);
+                    if self.rapid_tool == 0 {
                     section(ui, "EDIÇÃO DINÂMICA");
                     ui.label("analisa o áudio e corta as pausas/silêncios longos, vídeo e áudio juntos — os pedaços encostam na timeline");
                     ui.add_space(6.0);
@@ -5403,6 +5433,7 @@ impl App {
                             }
                             ui.label(egui::RichText::new("dá pra desfazer com Ctrl+Z").small().color(muted()));
                         }
+                    }
                     }
                     return;
                 }

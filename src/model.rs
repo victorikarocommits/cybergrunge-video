@@ -1380,6 +1380,15 @@ impl Clip {
         self.loop_segment_len().is_some() && self.out_sec > self.source_duration + 0.001
     }
 
+    /// O trecho [in_sec, fim da fonte) repete a partir de
+    /// loop_phase — vale também pro pedaço cortado de um clipe
+    /// em loop que ficou mais curto que o trecho (out_sec já
+    /// não passa do fim da fonte, mas a fase continua mandando
+    /// onde na fonte o pedaço começa e onde ele dá wrap).
+    pub fn loop_active(&self) -> bool {
+        self.loop_segment_len().is_some() && (self.is_looping() || self.loop_phase > 0.001)
+    }
+
     /// Maior out_sec permitido ao esticar (borda/slider): bem além
     /// da fonte, pro loop poder repetir muitas vezes.
     pub fn max_out_sec(&self) -> f64 {
@@ -1391,7 +1400,7 @@ impl Clip {
     /// in_sec e repete. Reverso em loop inverte cada repetição.
     pub fn source_time_at(&self, local_t: f64) -> f64 {
         let elapsed = self.source_elapsed_at(local_t);
-        if self.is_looping() {
+        if self.loop_active() {
             let seg = self.loop_segment_len().unwrap();
             let phase = (self.loop_phase + elapsed).rem_euclid(seg);
             if self.reverse {
@@ -2087,7 +2096,7 @@ impl Project {
     /// em segundos de timeline) cortando vídeo e áudio juntos —
     /// o clipe vira os pedaços que sobram, encostados um no
     /// outro (a timeline compacta). Devolve quantos trechos
-    /// saíram. Reverso/loop não entra (a fonte não é linear).
+    /// saíram.
     pub fn remove_ranges_from_clip(
         &mut self,
         idx: usize,
@@ -2097,78 +2106,24 @@ impl Project {
         let Some(clip) = self.clips.get(idx).cloned() else {
             return 0;
         };
-        if clip.reverse || clip.is_looping() || ranges.is_empty() {
-            return 0;
-        }
-        let dur = clip.duration();
-        // normaliza: clamp, ordena, funde sobrepostos
-        let mut cuts: Vec<(f64, f64)> = ranges
-            .iter()
-            .map(|(a, b)| (a.clamp(0.0, dur), b.clamp(0.0, dur)))
-            .filter(|(a, b)| b - a > 0.05)
-            .collect();
-        cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut merged: Vec<(f64, f64)> = Vec::new();
-        for c in cuts {
-            if let Some(last) = merged.last_mut() {
-                if c.0 <= last.1 + 0.01 {
-                    last.1 = last.1.max(c.1);
-                    continue;
-                }
-            }
-            merged.push(c);
-        }
-        if merged.is_empty() {
-            return 0;
-        }
-        // pedaços que ficam (complemento), mínimo de 0,1s cada
-        let mut keeps: Vec<(f64, f64)> = Vec::new();
-        let mut cursor = 0.0;
-        for (a, b) in &merged {
-            if a - cursor >= 0.1 {
-                keeps.push((cursor, *a));
-            }
-            cursor = cursor.max(*b);
-        }
-        if dur - cursor >= 0.1 {
-            keeps.push((cursor, dur));
-        }
-        if keeps.is_empty() {
-            return 0; // não apaga o clipe inteiro
-        }
         let start_abs = self.clip_start(idx);
-        let mut pieces: Vec<Clip> = Vec::with_capacity(keeps.len());
-        let mut kept_before = 0.0f64;
-        for (n, (a, b)) in keeps.iter().enumerate() {
-            let mut piece = clip.clone();
-            if n > 0 {
-                piece.id = *next_id;
-                *next_id += 1;
-                piece.fade_in = 0.0;
-                piece.transition = Transition::None;
-                piece.join_transition = Transition::None;
-                piece.overlap_prev = 0.0;
-            }
-            if n + 1 < keeps.len() {
-                piece.fade_out = 0.0;
-            }
-            piece.in_sec = clip.in_sec + a * clip.speed;
-            piece.out_sec = clip.in_sec + b * clip.speed;
-            if piece.track > 0 {
-                piece.start_time = start_abs + kept_before;
-            }
-            kept_before += b - a;
-            pieces.push(piece);
-        }
-        let removed = merged.len();
+        let abs_cuts: Vec<(f64, f64)> =
+            ranges.iter().map(|(a, b)| (start_abs + a, start_abs + b)).collect();
+        let Some(pieces) = cut_clip_pieces(&clip, ranges, start_abs, &abs_cuts, next_id) else {
+            return 0;
+        };
+        let removed = merged_ranges(ranges, clip.duration()).len();
         self.clips.splice(idx..idx + 1, pieces);
         removed
     }
 
-    /// Edição Dinâmica completa: corta o clipe alvo E o áudio
-    /// desvinculado dele (mesmo arquivo, trilha extra, mesmo
-    /// trecho) nos mesmos pontos, e compacta as trilhas extras
-    /// que vêm depois — vídeo e áudio saem sincronizados.
+    /// Edição Dinâmica completa: corta TODAS as trilhas nos
+    /// mesmos pontos da timeline (V1/A1 com áudio embutido,
+    /// V2, V3, A2 e A3, qualquer arquivo — vinculado ou
+    /// desvinculado) e compacta tudo: clipe sobreposto que
+    /// cruza a pausa é cortado nela, clipe inteiro dentro da
+    /// pausa sai, e quem vem depois puxa pra trás o tanto
+    /// removido. Vídeo e áudio saem sincronizados.
     pub fn remove_ranges_timeline(
         &mut self,
         idx: usize,
@@ -2179,65 +2134,60 @@ impl Project {
             return 0;
         };
         let start_abs = self.clip_start(idx);
-        let end_abs = start_abs + target.duration();
-        let pre_ids: Vec<u64> = self.clips.iter().map(|c| c.id).collect();
-        // companheiros: mesmo arquivo em trilha extra cobrindo o
-        // trecho (áudio desvinculado) ou alvo de áudio com vídeo
-        // companheiro na base
-        let companions: Vec<u64> = self
+        let abs_raw: Vec<(f64, f64)> =
+            ranges.iter().map(|(a, b)| (start_abs + a, start_abs + b)).collect();
+        let abs_cuts = merged_ranges(&abs_raw, f64::INFINITY);
+        if abs_cuts.is_empty() {
+            return 0;
+        }
+        // o alvo não pode sumir inteiro: confere antes de mexer
+        // em qualquer trilha
+        let target_local: Vec<(f64, f64)> =
+            abs_cuts.iter().map(|(a, b)| (a - start_abs, b - start_abs)).collect();
+        let mut probe_id = *next_id;
+        if cut_clip_pieces(&target, &target_local, start_abs, &abs_cuts, &mut probe_id).is_none() {
+            return 0;
+        }
+        // posições absolutas de todo mundo ANTES de cortar: cortar
+        // a base muda o clip_start de quem vem depois, então o
+        // mapa de corte é o da timeline original
+        let layout: Vec<(u64, u8, f64, f64)> = self
             .clips
             .iter()
             .enumerate()
-            .filter(|(i, c)| {
-                *i != idx
-                    && c.path == target.path
-                    && !c.reverse
-                    && !c.is_looping()
-                    && (c.has_audio || c.kind == MediaKind::Audio || target.kind == MediaKind::Audio)
-            })
-            .filter(|(i, c)| {
-                let cs = self.clip_start(*i);
-                let ce = cs + c.duration();
-                cs < end_abs - 0.05 && ce > start_abs + 0.05
-            })
-            .map(|(_, c)| c.id)
+            .map(|(i, c)| (c.id, c.track, self.clip_start(i), c.duration()))
             .collect();
-        let mut cut_ids: Vec<u64> = vec![target.id];
-        for cid in &companions {
-            if let Some(ci) = self.clips.iter().position(|c| c.id == *cid) {
-                let offset = start_abs - self.clip_start(ci);
-                let local: Vec<(f64, f64)> =
-                    ranges.iter().map(|(a, b)| (a + offset, b + offset)).collect();
-                if self.remove_ranges_from_clip(ci, &local, next_id) > 0 {
-                    cut_ids.push(*cid);
+        for (id, track, cstart, cdur) in layout {
+            let cend = cstart + cdur;
+            let intersects = abs_cuts.iter().any(|(a, b)| *a < cend - 0.001 && *b > cstart + 0.001);
+            let Some(ci) = self.clips.iter().position(|c| c.id == id) else {
+                continue;
+            };
+            if !intersects {
+                // fora do corte: trilha extra depois da pausa
+                // compacta pra trás; base compacta sozinha
+                if track > 0 {
+                    self.clips[ci].start_time = ripple_map(cstart, &abs_cuts);
                 }
-            }
-        }
-        let Some(ti) = self.clips.iter().position(|c| c.id == target.id) else {
-            return 0;
-        };
-        let removed = self.remove_ranges_from_clip(ti, ranges, next_id);
-        if removed == 0 {
-            return 0;
-        }
-        // compacta trilhas extras pré-existentes não cortadas
-        let abs_cuts: Vec<(f64, f64)> =
-            ranges.iter().map(|(a, b)| (start_abs + a, start_abs + b)).collect();
-        for c in self.clips.iter_mut() {
-            if c.track == 0 || !pre_ids.contains(&c.id) || cut_ids.contains(&c.id) {
                 continue;
             }
-            let mut shift = 0.0;
-            for (a, b) in &abs_cuts {
-                if c.start_time >= *b {
-                    shift += b - a;
-                } else if c.start_time > *a {
-                    shift += c.start_time - a;
+            let clip = self.clips[ci].clone();
+            let local: Vec<(f64, f64)> =
+                abs_cuts.iter().map(|(a, b)| (a - cstart, b - cstart)).collect();
+            match cut_clip_pieces(&clip, &local, cstart, &abs_cuts, next_id) {
+                Some(pieces) => {
+                    self.clips.splice(ci..ci + 1, pieces);
+                }
+                None => {
+                    // inteiro dentro da pausa (ou só sobrou
+                    // farelo <0,1s): sai da timeline junto
+                    if id != target.id {
+                        self.clips.remove(ci);
+                    }
                 }
             }
-            c.start_time = (c.start_time - shift).max(0.0);
         }
-        removed
+        abs_cuts.len()
     }
 
     pub fn split_at(&mut self, t: f64, new_id: u64) -> Option<usize> {
@@ -2369,6 +2319,134 @@ pub fn presets() -> Vec<Preset> {
     ]
 }
 
+
+/// Normaliza trechos de corte: clamp em [0, dur], ordena e
+/// funde sobrepostos. Trecho menor que 0,05s não corta.
+fn merged_ranges(ranges: &[(f64, f64)], dur: f64) -> Vec<(f64, f64)> {
+    let mut cuts: Vec<(f64, f64)> = ranges
+        .iter()
+        .map(|(a, b)| (a.clamp(0.0, dur), b.clamp(0.0, dur)))
+        .filter(|(a, b)| b - a > 0.05)
+        .collect();
+    cuts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for c in cuts {
+        if let Some(last) = merged.last_mut() {
+            if c.0 <= last.1 + 0.01 {
+                last.1 = last.1.max(c.1);
+                continue;
+            }
+        }
+        merged.push(c);
+    }
+    merged
+}
+
+/// Onde um tempo absoluto da timeline cai depois de remover os
+/// trechos (ripple): desconta o que foi cortado antes dele;
+/// tempo dentro do corte cai no começo do corte já compactado.
+fn ripple_map(t: f64, abs_cuts: &[(f64, f64)]) -> f64 {
+    let mut removed = 0.0;
+    for (a, b) in abs_cuts {
+        removed += (t.min(*b) - a).clamp(0.0, b - a);
+    }
+    (t - removed).max(0.0)
+}
+
+/// Pedaços de um clipe depois de remover os trechos locais
+/// (segundos de timeline do clipe). None se não há corte ou se
+/// não sobra pedaço de pelo menos 0,1s. Áudio embutido corta
+/// junto porque in/out de cada pedaço é o trecho exato da
+/// fonte; reverso e loop mantêm a fase de cada pedaço.
+/// `start_abs`/`abs_cuts` posicionam os pedaços de trilha
+/// extra já compactados na timeline nova.
+fn cut_clip_pieces(
+    clip: &Clip,
+    ranges: &[(f64, f64)],
+    start_abs: f64,
+    abs_cuts: &[(f64, f64)],
+    next_id: &mut u64,
+) -> Option<Vec<Clip>> {
+    let dur = clip.duration();
+    let merged = merged_ranges(ranges, dur);
+    if merged.is_empty() {
+        return None;
+    }
+    // pedaços que ficam (complemento), mínimo de 0,1s cada
+    let mut keeps: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = 0.0;
+    for (a, b) in &merged {
+        if a - cursor >= 0.1 {
+            keeps.push((cursor, *a));
+        }
+        cursor = cursor.max(*b);
+    }
+    if dur - cursor >= 0.1 {
+        keeps.push((cursor, dur));
+    }
+    if keeps.is_empty() {
+        return None;
+    }
+    let seg = clip.loop_segment_len();
+    let mut pieces: Vec<Clip> = Vec::with_capacity(keeps.len());
+    for (n, (a, b)) in keeps.iter().enumerate() {
+        let mut piece = clip.clone();
+        if n > 0 {
+            piece.id = *next_id;
+            *next_id += 1;
+        }
+        // começo cortado: nada de fade/transição/overlap do
+        // começo original no meio da frase
+        if *a > 0.01 {
+            piece.fade_in = 0.0;
+            piece.transition = Transition::None;
+            piece.join_transition = Transition::None;
+            piece.overlap_prev = 0.0;
+        }
+        if *b < dur - 0.01 {
+            piece.fade_out = 0.0;
+        }
+        // trecho da fonte deste pedaço (curva de velocidade
+        // vira a velocidade média do pedaço, sem curva)
+        let ea = clip.source_elapsed_at(*a);
+        let eb = clip.source_elapsed_at(*b);
+        let src_len = (eb - ea).max(0.01);
+        piece.speed = (src_len / (b - a)).max(0.05);
+        piece.speed_curve.clear();
+        if clip.loop_active() {
+            // mesmo trecho repetindo, fase deslocada pro ponto
+            // onde este pedaço começa
+            piece.in_sec = clip.in_sec;
+            piece.out_sec = clip.in_sec + src_len;
+            piece.loop_phase = (clip.loop_phase + ea).rem_euclid(seg.unwrap());
+        } else if clip.reverse {
+            piece.in_sec = clip.out_sec - eb;
+            piece.out_sec = clip.out_sec - ea;
+            piece.loop_phase = 0.0;
+        } else {
+            piece.in_sec = clip.in_sec + ea;
+            piece.out_sec = clip.in_sec + eb;
+            piece.loop_phase = 0.0;
+        }
+        // keyframes do pedaço, tempos locais dele
+        piece.keyframes = clip
+            .keyframes
+            .iter()
+            .filter(|kf| kf.t >= *a - 0.001 && kf.t <= *b + 0.001)
+            .map(|kf| {
+                let mut kf = kf.clone();
+                kf.t = (kf.t - a).clamp(0.0, b - a);
+                kf
+            })
+            .collect();
+        if piece.track > 0 {
+            piece.start_time = ripple_map(start_abs + a, abs_cuts);
+        }
+        pieces.push(piece);
+    }
+    Some(pieces)
+}
+
 pub fn fmt_time(sec: f64) -> String {
     let sec = sec.max(0.0);
     let m = (sec / 60.0) as u64;
@@ -2487,6 +2565,74 @@ mod tests {
         p3.clips = vec![clip(1, 10.0)];
         assert_eq!(p3.remove_ranges_from_clip(0, &[(0.0, 10.0)], &mut next_id), 0);
         assert_eq!(p3.clips.len(), 1);
+    }
+
+    #[test]
+    fn edicao_dinamica_corta_todas_as_trilhas() {
+        // V1 com áudio EMBUTIDO (sem clipe A separado), V2 de
+        // outro arquivo, A2 de outro arquivo, A3 inteiro dentro
+        // da pausa e clipe depois compactando
+        let mut p = Project::default();
+        let vid = clip(1, 20.0); // has_audio = true
+        let mut v2 = clip(2, 20.0);
+        v2.path = PathBuf::from("overlay.mp4");
+        v2.track = 1;
+        let mut a2 = clip(3, 12.0);
+        a2.path = PathBuf::from("musica.mp3");
+        a2.kind = MediaKind::Audio;
+        a2.track = 3;
+        a2.start_time = 4.0; // 4..16, cruza a pausa 6..10
+        let mut a3 = clip(4, 2.0);
+        a3.path = PathBuf::from("efeito.wav");
+        a3.kind = MediaKind::Audio;
+        a3.track = 4;
+        a3.start_time = 7.0; // inteiro dentro da pausa
+        let mut later = clip(5, 5.0);
+        later.track = 3;
+        later.start_time = 20.0;
+        p.clips = vec![vid, v2, a2, a3, later];
+        let mut next_id = 100;
+        assert_eq!(p.remove_ranges_timeline(0, &[(6.0, 10.0)], &mut next_id), 1);
+        // base: 2 pedaços, áudio embutido nos dois, in/out exatos
+        let base: Vec<&Clip> = p.clips.iter().filter(|c| c.track == 0).collect();
+        assert_eq!(base.len(), 2);
+        assert!(base.iter().all(|c| c.has_audio));
+        assert!((base[0].out_sec - 6.0).abs() < 1e-9);
+        assert!((base[1].in_sec - 10.0).abs() < 1e-9);
+        assert!((p.base_duration() - 16.0).abs() < 1e-9);
+        // V2 outro arquivo: cortou nos mesmos pontos
+        let v2p: Vec<&Clip> = p.clips.iter().filter(|c| c.track == 1).collect();
+        assert_eq!(v2p.len(), 2);
+        assert!((v2p[1].in_sec - 10.0).abs() < 1e-9);
+        assert!((v2p[1].start_time - 6.0).abs() < 1e-9);
+        // A2 outro arquivo começando antes: 4..6 e 10..16 -> 4..6, 6..12
+        let a2p: Vec<&Clip> = p
+            .clips
+            .iter()
+            .filter(|c| c.track == 3 && c.path.ends_with("musica.mp3"))
+            .collect();
+        assert_eq!(a2p.len(), 2);
+        assert!((a2p[0].start_time - 4.0).abs() < 1e-9);
+        assert!((a2p[0].duration() - 2.0).abs() < 1e-9);
+        assert!((a2p[1].in_sec - 6.0).abs() < 1e-9); // fonte 4+2.. pula a pausa
+        assert!((a2p[1].start_time - 6.0).abs() < 1e-9);
+        assert!((a2p[1].duration() - 6.0).abs() < 1e-9);
+        // A3 inteiro na pausa saiu; depois compactou 20 -> 16
+        assert!(p.clips.iter().all(|c| c.id != 4));
+        assert!((p.clips.iter().find(|c| c.id == 5).unwrap().start_time - 16.0).abs() < 1e-9);
+        // clipe começando DENTRO da pausa: sobra a parte de
+        // depois, já compactada pra emenda
+        let mut p2 = Project::default();
+        let mut a = clip(1, 4.0);
+        a.kind = MediaKind::Audio;
+        a.track = 3;
+        a.start_time = 8.0; // 8..12, pausa 6..10
+        p2.clips = vec![clip(2, 20.0), a];
+        assert_eq!(p2.remove_ranges_timeline(0, &[(6.0, 10.0)], &mut next_id), 1);
+        let piece = p2.clips.iter().find(|c| c.track == 3).unwrap();
+        assert!((piece.start_time - 6.0).abs() < 1e-9);
+        assert!((piece.in_sec - 2.0).abs() < 1e-9);
+        assert!((piece.duration() - 2.0).abs() < 1e-9);
     }
 
     #[test]

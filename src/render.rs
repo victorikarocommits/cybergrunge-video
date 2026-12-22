@@ -188,7 +188,7 @@ pub fn spawn_export(
 fn audio_chain(clip: &crate::model::Clip) -> Vec<String> {
     // esticado além da fonte: corta o trecho [in, fim da fonte),
     // repete com aloop e apara no tamanho total do clipe
-    let seg_end = if clip.is_looping() {
+    let seg_end = if clip.loop_active() {
         clip.source_duration
     } else {
         clip.out_sec
@@ -200,7 +200,7 @@ fn audio_chain(clip: &crate::model::Clip) -> Vec<String> {
     if clip.reverse {
         chain.push("areverse".to_string());
     }
-    if clip.is_looping() {
+    if clip.loop_active() {
         chain.push("aloop=loop=-1:size=2147483647".to_string());
         chain.push(format!(
             "atrim=start={:.3}:end={:.3}",
@@ -510,7 +510,7 @@ pub fn export(
     ) -> std::io::Result<std::process::Child> {
         let seg = clip
             .loop_segment_len()
-            .filter(|_| clip.is_looping() || clip.kind == MediaKind::Gif);
+            .filter(|_| clip.loop_active() || clip.kind == MediaKind::Gif);
         // primeiro ciclo pode começar no meio do trecho (fase do
         // corte); os seguintes repetem o trecho inteiro do in
         let (source_start, source_len) = match seg {
@@ -608,7 +608,7 @@ pub fn export(
                         }
                         Err(_) => {
                             let repeats =
-                                clip.is_looping() || clip.kind == MediaKind::Gif;
+                                clip.loop_active() || clip.kind == MediaKind::Gif;
                             if repeats && last.is_some() && restarts < 3 {
                                 restarts += 1;
                                 let _ = decoder.kill();
@@ -1003,7 +1003,7 @@ impl OverlayStreams {
             if !self.streams.contains_key(&clip.id) {
                 let seg = clip
                     .loop_segment_len()
-                    .filter(|_| clip.is_looping() || clip.kind == MediaKind::Gif);
+                    .filter(|_| clip.loop_active() || clip.kind == MediaKind::Gif);
                 let (source_start, source_len) = match seg {
                     Some(seg) if clip.loop_phase > 0.001 => {
                         (clip.source_time_at(0.0), seg - clip.loop_phase.rem_euclid(seg))
@@ -1049,7 +1049,7 @@ impl OverlayStreams {
                     }
                     Err(_) => {
                         // fim do trecho com loop: reabre no in e repete
-                        let repeats = clip.is_looping() || clip.kind == MediaKind::Gif;
+                        let repeats = clip.loop_active() || clip.kind == MediaKind::Gif;
                         if !repeats
                             || stream.last.is_none()
                             || restarts >= 3
