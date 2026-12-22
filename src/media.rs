@@ -1292,85 +1292,348 @@ pub fn spawn_track(
     });
 }
 
-/// Lista dispositivos de entrada (microfones): dshow no
-/// Windows (ffmpeg -list_devices), pactl/arecord no Linux.
-/// Vazio = não deu pra listar (UI mostra só o padrão).
-pub fn list_audio_inputs() -> Vec<String> {
-    list_audio_devices(true)
+/// Resultado de uma varredura de dispositivos de áudio.
+/// `*_error` é motivo curto pra UI mostrar quando a lista vem
+/// vazia — nunca trava nem inventa dispositivo.
+#[derive(Clone, Debug, Default)]
+pub struct AudioDeviceScan {
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
+    pub input_error: Option<String>,
+    pub output_error: Option<String>,
 }
-/// Lista dispositivos de reprodução (saídas), mesmo caminho.
-pub fn list_audio_outputs() -> Vec<String> {
-    list_audio_devices(false)
+
+/// Varre microfones/saídas em thread separada e manda o
+/// resultado pelo canal. A UI NUNCA chama a listagem direto:
+/// ffmpeg/pactl/PowerShell podem demorar segundos (ou travar),
+/// e isso congelava o botão direito da timeline e a aba Áudio
+/// das Configurações antes mesmo do menu desenhar.
+pub fn spawn_audio_device_scan(tx: Sender<AudioDeviceScan>) {
+    std::thread::spawn(move || {
+        let _ = tx.send(scan_audio_devices());
+    });
 }
-fn list_audio_devices(input: bool) -> Vec<String> {
-    if cfg!(windows) {
-        // dshow lista entrada e saída; parse da seção certa
-        let out = Command::new(tool_path("ffmpeg"))
-            .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
-            .output();
-        let Ok(out) = out else { return Vec::new() };
-        let text = String::from_utf8_lossy(&out.stderr);
-        return parse_dshow_devices(&text, input);
+
+fn scan_audio_devices() -> AudioDeviceScan {
+    let (inputs, outputs) = if cfg!(windows) {
+        // Uma chamada só de ffmpeg pros microfones (antes eram
+        // duas: a de saída rodava o ffmpeg de novo à toa, já que
+        // o dshow nem lista saída) + registro do Windows pras
+        // saídas, cada um com timeout próprio.
+        (windows_audio_inputs(), windows_audio_outputs())
+    } else {
+        (linux_audio_devices(true), linux_audio_devices(false))
+    };
+    let (inputs, input_error) = match inputs {
+        Ok(v) => (v, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let (outputs, output_error) = match outputs {
+        Ok(v) => (v, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    AudioDeviceScan { inputs, outputs, input_error, output_error }
+}
+
+/// Roda um comando capturando stdout+stderr com prazo: passou
+/// do timeout, mata o processo e devolve erro curto. Sem isso
+/// um ffmpeg/pactl travado prendia a listagem pra sempre.
+/// Devolve (sucesso, stdout, stderr) mesmo com código != 0 —
+/// o `ffmpeg -list_devices` lista no stderr e sai com erro.
+fn run_command_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<(bool, String, String), String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{label} não encontrado")
+        } else {
+            format!("não consegui rodar {label}")
+        }
+    })?;
+    // Leitores em thread: sem eles, saída grande enche o pipe
+    // e o processo trava esperando alguém ler.
+    let mut out_pipe = child.stdout.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut err_pipe = child.stderr.take();
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(format!("{label} demorou demais e foi cancelado"));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(format!("não consegui rodar {label}"));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok((
+        status.success(),
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    ))
+}
+
+fn windows_audio_inputs() -> Result<Vec<String>, String> {
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]);
+    let (_, stdout, stderr) =
+        run_command_timeout(cmd, Duration::from_secs(3), "FFmpeg")?;
+    // A lista vai pro stderr; junta os dois por segurança
+    // (builds diferentes já mandaram pra stdout).
+    let text = format!("{stdout}\n{stderr}");
+    let devices = parse_dshow_devices(&text, true);
+    if devices.is_empty() {
+        Err(dshow_error_reason(&text))
+    } else {
+        Ok(devices)
     }
-    // Linux: PulseAudio/PipeWire via pactl
-    let kind = if input { "sources" } else { "sinks" };
-    if let Ok(out) = Command::new("pactl").args(["list", "short", kind]).output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let names: Vec<String> = text
-                .lines()
-                .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
-                .filter(|n| !n.ends_with(".monitor"))
-                .collect();
-            if !names.is_empty() {
-                return names;
+}
+
+/// Motivo curto quando o dshow não devolve microfone nenhum.
+fn dshow_error_reason(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.contains("directshow audio devices") {
+        return "nenhum microfone apareceu na lista do FFmpeg".into();
+    }
+    for line in text.lines().rev() {
+        let l = line.to_lowercase();
+        if l.contains("could not")
+            || l.contains("unknown")
+            || l.contains("not found")
+            || l.contains("no such")
+            || l.contains("error")
+        {
+            let clean = strip_log_prefix(line).trim();
+            let clean: String = clean.chars().take(110).collect();
+            if !clean.is_empty() {
+                return format!("FFmpeg não listou os microfones: {clean}");
             }
         }
     }
-    // ALSA: arecord/aplay -L (nome na primeira coluna, sem indentação)
-    let tool = if input { "arecord" } else { "aplay" };
-    if let Ok(out) = Command::new(tool).arg("-L").output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            return text
-                .lines()
-                .filter(|l| !l.starts_with(char::is_whitespace) && !l.trim().is_empty())
-                .map(|l| l.trim().to_string())
-                .filter(|n| n != "null")
-                .collect();
+    "FFmpeg não devolveu a lista de microfones".into()
+}
+
+/// Saídas no Windows: o dshow não lista reprodução, então lê
+/// os endpoints ativos do registro (MMDevices\Audio\Render,
+/// DeviceState 1 = ativo) via PowerShell, com timeout. Nome
+/// amigável é a propriedade {a45c254e-...},2 de cada endpoint.
+/// Atenção honesta: listar não quer dizer aplicar — o ffplay
+/// da prévia toca na saída padrão do sistema no Windows (a UI
+/// avisa); a escolha fica salva pras outras plataformas.
+fn windows_audio_outputs() -> Result<Vec<String>, String> {
+    const SCRIPT: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+$base='HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render'; \
+Get-ChildItem $base -ErrorAction SilentlyContinue | ForEach-Object { \
+$state=(Get-ItemProperty $_.PsPath -Name DeviceState -ErrorAction SilentlyContinue).DeviceState; \
+if ($state -eq 1) { \
+$props=Join-Path $_.PsPath 'Properties'; \
+$name=(Get-ItemProperty $props -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -ErrorAction SilentlyContinue).'{a45c254e-df1c-4efd-8020-67d146a850e0},2'; \
+if ($name) { Write-Output $name } } }";
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        SCRIPT,
+    ]);
+    let (_, stdout, _) =
+        run_command_timeout(cmd, Duration::from_secs(3), "PowerShell")?;
+    let devices = parse_output_lines(&stdout);
+    if devices.is_empty() {
+        Err("não consegui listar as saídas pelo registro do Windows".into())
+    } else {
+        Ok(devices)
+    }
+}
+
+/// Uma saída por linha (PowerShell): limpa, sem duplicar.
+fn parse_output_lines(text: &str) -> Vec<String> {
+    let mut devices: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let name = line.trim().trim_matches('"').trim();
+        if !name.is_empty()
+            && !name.starts_with('@')
+            && !devices.iter().any(|d: &String| d == name)
+        {
+            devices.push(name.to_string());
         }
     }
-    Vec::new()
+    devices
 }
+
+fn linux_audio_devices(input: bool) -> Result<Vec<String>, String> {
+    // PulseAudio/PipeWire via pactl, com timeout
+    let kind = if input { "sources" } else { "sinks" };
+    let mut cmd = Command::new("pactl");
+    cmd.args(["list", "short", kind]);
+    if let Ok((true, stdout, _)) =
+        run_command_timeout(cmd, Duration::from_secs(2), "pactl")
+    {
+        let names: Vec<String> = stdout
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+            .filter(|n| !n.ends_with(".monitor"))
+            .collect();
+        if !names.is_empty() {
+            return Ok(names);
+        }
+    }
+    // ALSA: arecord/aplay -L (nome na primeira coluna)
+    let tool = if input { "arecord" } else { "aplay" };
+    let mut cmd = Command::new(tool);
+    cmd.arg("-L");
+    if let Ok((true, stdout, _)) =
+        run_command_timeout(cmd, Duration::from_secs(2), tool)
+    {
+        let names: Vec<String> = stdout
+            .lines()
+            .filter(|l| !l.starts_with(char::is_whitespace) && !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+            .filter(|n| n != "null")
+            .collect();
+        if !names.is_empty() {
+            return Ok(names);
+        }
+    }
+    Err(if input {
+        "não consegui listar os microfones (pactl/ALSA sem resposta)".into()
+    } else {
+        "não consegui listar as saídas (pactl/ALSA sem resposta)".into()
+    })
+}
+
+/// Tira o prefixo de log do ffmpeg ("[dshow @ 0000] ").
+fn strip_log_prefix(line: &str) -> &str {
+    let line = line.trim_start();
+    if line.starts_with('[') {
+        if let Some(end) = line.find("] ") {
+            return &line[end + 2..];
+        }
+    }
+    line
+}
+
+/// Nome entre aspas no começo da linha + o resto depois das
+/// aspas. Respeita aspa escapada dentro do nome.
+fn quoted_name(line: &str) -> Option<(String, &str)> {
+    let quote = line.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut name = String::new();
+    let mut chars = line[quote.len_utf8()..].char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            if let Some((_, next)) = chars.next() {
+                name.push(next);
+            }
+        } else if c == quote {
+            let rest = &line[quote.len_utf8() + i + c.len_utf8()..];
+            return Some((name, rest));
+        } else {
+            name.push(c);
+        }
+    }
+    None
+}
+
 /// Parse da saída do `ffmpeg -list_devices true -f dshow`:
-/// nomes entre aspas dentro da seção de áudio (entrada) ou de
-/// vídeo não conta; "Alternative name" é ignorado. Saída de
-/// áudio não vem no dshow — devolve vazio (UI avisa).
+/// nomes entre aspas dentro da seção de áudio; seção de vídeo
+/// não conta; "Alternative name" é ignorado. Builds novas
+/// marcam cada item com "(audio)"/"(video)" depois do nome —
+/// isso também decide, mesmo sem cabeçalho de seção. Saída de
+/// áudio não vem no dshow — devolve vazio (UI avisa e a lista
+/// de saídas vem do registro do Windows).
 pub fn parse_dshow_devices(text: &str, input: bool) -> Vec<String> {
     if !input {
         return Vec::new();
     }
-    let mut devices = Vec::new();
+    let mut devices: Vec<String> = Vec::new();
     let mut in_audio = false;
-    for line in text.lines() {
-        if line.contains("DirectShow audio devices") {
+    for raw in text.lines() {
+        let line = strip_log_prefix(raw).trim();
+        let lower = line.to_lowercase();
+        if lower.contains("directshow audio devices") {
             in_audio = true;
             continue;
         }
-        if line.contains("DirectShow video devices") {
+        if lower.contains("directshow video devices") {
             in_audio = false;
             continue;
         }
-        if in_audio && !line.contains("Alternative name") {
-            if let Some(start) = line.find('"') {
-                if let Some(end) = line[start + 1..].find('"') {
-                    let name = &line[start + 1..start + 1 + end];
-                    if !name.is_empty() && !devices.iter().any(|d: &String| d == name) {
-                        devices.push(name.to_string());
-                    }
-                }
-            }
+        if lower.starts_with("alternative name") {
+            continue;
         }
+        let (name, rest) = match quoted_name(line) {
+            Some((name, rest)) => (name, rest.trim().to_lowercase()),
+            None => {
+                // Linha sem aspas dentro da seção: só aceita se
+                // não parecer mensagem de erro/log.
+                if !in_audio
+                    || line.is_empty()
+                    || line.contains(':')
+                    || lower.starts_with("error")
+                    || lower.starts_with("could")
+                    || lower.starts_with("unknown")
+                    || lower.starts_with("immediate")
+                {
+                    continue;
+                }
+                (line.to_string(), String::new())
+            }
+        };
+        let name = name.trim().to_string();
+        // "(video)" depois do nome manda mais que a seção;
+        // "(audio)" aceita mesmo fora da seção.
+        if rest.starts_with("(video)") {
+            continue;
+        }
+        if !in_audio && !rest.starts_with("(audio)") {
+            continue;
+        }
+        if name.is_empty()
+            || name == "(none)"
+            || name.starts_with('@')
+            || devices.iter().any(|d: &String| d == &name)
+        {
+            continue;
+        }
+        devices.push(name);
     }
     devices
 }
@@ -1967,6 +2230,95 @@ mod tests {
         // saída não vem no dshow: vazio, sem inventar
         assert!(parse_dshow_devices(text, false).is_empty());
         assert!(parse_dshow_devices("", true).is_empty());
+    }
+
+    #[test]
+    fn parse_dshow_variacoes() {
+        // build nova: sufixo (audio)/(video), CRLF, duplicado
+        let text = "[dshow @ 1] DirectShow video devices\r\n\
+[dshow @ 1]  \"Webcam\" (video)\r\n\
+[dshow @ 1]     Alternative name \"@device_pnp_x\"\r\n\
+[dshow @ 1] DirectShow audio devices\r\n\
+[dshow @ 1]  \"Microfone (Realtek(R) Audio)\" (audio)\r\n\
+[dshow @ 1]     Alternative name \"@device_cm_{1}\"\r\n\
+[dshow @ 1]  \"Microfone (Realtek(R) Audio)\" (audio)\r\n\
+[dshow @ 1]  \"Headset (USB)\" (audio)\r\n\
+dummy: Immediate exit requested\r\n";
+        assert_eq!(
+            parse_dshow_devices(text, true),
+            vec!["Microfone (Realtek(R) Audio)", "Headset (USB)"]
+        );
+        // áudio antes do vídeo, sem prefixo de log
+        let text = "DirectShow audio devices (some may be both video and audio devices)\n\
+  \"Mic A\"\n\
+     Alternative name \"@device_cm_{2}\"\n\
+DirectShow video devices\n\
+  \"Camera\"\n";
+        assert_eq!(parse_dshow_devices(text, true), vec!["Mic A"]);
+        // sem cabeçalho: sufixo (audio) decide, (video) fora
+        let text = "[dshow @ 2]  \"Camera\" (video)\n[dshow @ 2]  \"Mic B\" (audio)\n";
+        assert_eq!(parse_dshow_devices(text, true), vec!["Mic B"]);
+        // nome com aspa escapada e nome sem aspas na seção
+        let text = "DirectShow audio devices\n  \"Mic \\\"Pro\\\"\"\n  Microfone simples\n";
+        assert_eq!(
+            parse_dshow_devices(text, true),
+            vec!["Mic \"Pro\"", "Microfone simples"]
+        );
+        // erro sem seção: nada inventado + motivo curto
+        let text = "[dshow @ 3] Could not find video device with name [dummy]\n\
+Error opening input file dummy.\n";
+        assert!(parse_dshow_devices(text, true).is_empty());
+        assert!(dshow_error_reason(text).contains("não listou"));
+        // seção vazia: motivo próprio
+        assert!(dshow_error_reason("DirectShow audio devices\n")
+            .contains("nenhum microfone"));
+        // saídas do PowerShell: limpa e deduplica
+        assert_eq!(
+            parse_output_lines("Alto-falantes (Realtek)\r\n\r\nFone USB\nFone USB\n"),
+            vec!["Alto-falantes (Realtek)", "Fone USB"]
+        );
+        assert!(parse_output_lines("").is_empty());
+    }
+
+    #[test]
+    fn comando_com_timeout_mata_e_avisa() {
+        // comando que dorme além do prazo: erro curto, sem travar
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("10");
+            c
+        };
+        let t0 = Instant::now();
+        let err = run_command_timeout(
+            std::mem::replace(&mut cmd, Command::new("true")),
+            Duration::from_millis(300),
+            "teste",
+        )
+        .unwrap_err();
+        assert!(err.contains("demorou demais"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        // comando rápido devolve stdout mesmo saindo com erro
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("powershell");
+            c.args(["-NoProfile", "-Command", "Write-Output oi; exit 1"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo oi; echo erro >&2; exit 1"]);
+            c
+        };
+        let (ok, stdout, _stderr) = run_command_timeout(
+            std::mem::replace(&mut cmd, Command::new("true")),
+            Duration::from_secs(5),
+            "teste",
+        )
+        .unwrap();
+        assert!(!ok);
+        assert!(stdout.contains("oi"), "{stdout}");
     }
 
     #[test]

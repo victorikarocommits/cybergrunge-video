@@ -6,7 +6,38 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.09 — atual
+## Keylight: 0.39.10 — atual
+
+[ TIMELINE ]
+
+- Navegação igual FL Studio: Alt/Ctrl+roda zoom no cursor,
+  botão do meio pan, Alt sem ímã
+- Ferramentas FL: P desenhar, B pintar, C cortar, D apagar,
+  E selecionar, S slip, T mute, Y playback, Z zoom
+
+[ TIMELINE ]
+
+- Corrigido botão direito demorando pra abrir o menu
+
+[ EXPORTAÇÃO ]
+
+- Janela limpa: qualidade Cinema/Alta/Média/Baixa/Super
+  Low Res
+- Resoluções 4K até 144p e 32bits, Fast Export
+  WhatsApp/X/Stories/TikTok
+
+[ INTERFACE ]
+
+- Adicionada aba Atalhos nas Configurações pra mudar as
+  teclas
+- Temas removidos do Misc: só nas Configurações
+
+[ ÁUDIO ]
+
+- Corrigida lista de microfone/saída travando e não
+  aparecendo
+
+### Keylight: 0.39.09
 
 [ INTERFACE ]
 

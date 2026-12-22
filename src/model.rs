@@ -1491,6 +1491,18 @@ impl Project {
             self.format.export_size(hd)
         }
     }
+    /// Tamanho pela resolução escolhida (índice em
+    /// render::RESOLUTION_NAMES): o lado menor do formato vira
+    /// o alvo (1080p em 9:16 = 1080x1920, em 16:9 = 1920x1080,
+    /// 32bits = lado menor com 32px). Personalizado manda e
+    /// ignora a resolução.
+    pub fn canvas_resolution_size(&self, resolution: usize) -> (u32, u32) {
+        if self.format == CanvasFormat::Custom {
+            return normalize_custom_size(self.custom_width, self.custom_height);
+        }
+        let (bw, bh) = self.format.export_size(true);
+        crate::render::resolution_size(bw, bh, resolution)
+    }
     /// Prévia proporcional ao personalizado, maior lado <= 480.
     pub fn canvas_preview_size(&self) -> (u32, u32) {
         if self.format != CanvasFormat::Custom {

@@ -44,12 +44,14 @@ impl ExportFormat {
 pub struct ExportOpts {
     pub output: PathBuf,
     pub format: ExportFormat,
-    pub hd: bool,
+    /// Índice em RESOLUTION_NAMES (0=4K ... 7=32bits).
+    pub resolution: usize,
     pub fps: u32,
     pub crf: u32,
-    /// Índice da qualidade: 0 alta, 1 normal, 2 leve,
-    /// 3 = 2007 (super péssima), 4 cinema, 5 YouTube,
-    /// 6 Reels/TikTok, 7 WhatsApp, 8 = 144p (extrema).
+    /// Índice interno da qualidade. Na janela só aparecem
+    /// Cinema(4), Alta(0), Média(1), Baixa(2) e Super Low
+    /// Res(8); 3/5/6/7 são legados/presets internos (CLI
+    /// antiga e Fast Export WhatsApp).
     pub quality: usize,
 }
 
@@ -58,6 +60,29 @@ pub struct ExportOpts {
 /// vira 180×320, quadrado 320×320...), dimensões pares.
 pub fn potato_size(w: u32, h: u32) -> (u32, u32) {
     fit_size(w, h, 426, 320)
+}
+
+/// Resoluções da janela de exportação, da maior pra menor.
+/// 32bits é estética: lado menor com 32px, proporção mantida.
+pub const RESOLUTION_NAMES: [&str; 8] =
+    ["4K", "1080p", "720p", "480p", "360p", "240p", "144p", "32bits"];
+/// Lado menor alvo de cada resolução.
+pub const RESOLUTION_SHORT_SIDE: [u32; 8] = [2160, 1080, 720, 480, 360, 240, 144, 32];
+
+/// Escala (w,h) pra o lado menor virar o alvo da resolução,
+/// mantendo a proporção e dimensões pares (mínimo 2).
+pub fn resolution_size(w: u32, h: u32, resolution: usize) -> (u32, u32) {
+    let target = RESOLUTION_SHORT_SIDE[resolution.min(7)] as f64;
+    let scale = target / w.min(h).max(1) as f64;
+    let even = |v: f64| (((v.round() as u32) / 2) * 2).max(2);
+    (even(w as f64 * scale), even(h as f64 * scale))
+}
+
+/// Tamanho final da exportação: resolução (ou personalizado,
+/// que manda) já com a caixa da qualidade aplicada.
+pub fn export_dimensions(project: &Project, resolution: usize, quality: usize) -> (u32, u32) {
+    let (w, h) = project.canvas_resolution_size(resolution);
+    quality_size(w, h, quality)
 }
 
 /// Cabe numa caixa mantendo a proporção, dimensões pares, sem crescer.
@@ -72,7 +97,6 @@ pub fn fit_size(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 /// Perfil de cada qualidade de exportação (índices 0..=8).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityProfile {
-    pub force_hd: bool,
     pub fit_box: Option<(u32, u32)>,
     pub fps_cap: Option<u32>,
     pub crf: u32,
@@ -85,24 +109,22 @@ pub struct QualityProfile {
 pub fn quality_profile(quality: usize) -> QualityProfile {
     match quality {
         // 2007: degradado de propósito, áudio cheio
-        3 => QualityProfile { force_hd: false, fit_box: Some((426, 320)), fps_cap: Some(15), crf: 42, webm_crf: 48, bitrate_kbps: Some(80), audio_kbps: 160, preset: "veryfast" },
+        3 => QualityProfile { fit_box: Some((426, 320)), fps_cap: Some(15), crf: 42, webm_crf: 48, bitrate_kbps: Some(80), audio_kbps: 160, preset: "veryfast" },
         // Cinema: máxima, HD forçado, CRF baixíssimo, áudio 256k
-        4 => QualityProfile { force_hd: true, fit_box: None, fps_cap: None, crf: 14, webm_crf: 18, bitrate_kbps: Some(40000), audio_kbps: 256, preset: "medium" },
+        4 => QualityProfile { fit_box: None, fps_cap: None, crf: 14, webm_crf: 18, bitrate_kbps: Some(40000), audio_kbps: 256, preset: "medium" },
         // YouTube: HD, bitrate recomendado da plataforma, áudio 192k
-        5 => QualityProfile { force_hd: true, fit_box: None, fps_cap: None, crf: 18, webm_crf: 24, bitrate_kbps: Some(12000), audio_kbps: 192, preset: "medium" },
+        5 => QualityProfile { fit_box: None, fps_cap: None, crf: 18, webm_crf: 24, bitrate_kbps: Some(12000), audio_kbps: 192, preset: "medium" },
         // Reels/TikTok: até 1080x1920, 30 fps, nítida e leve
-        6 => QualityProfile { force_hd: false, fit_box: Some((1080, 1920)), fps_cap: Some(30), crf: 20, webm_crf: 28, bitrate_kbps: Some(6000), audio_kbps: 160, preset: "veryfast" },
+        6 => QualityProfile { fit_box: Some((1080, 1920)), fps_cap: Some(30), crf: 20, webm_crf: 28, bitrate_kbps: Some(6000), audio_kbps: 160, preset: "veryfast" },
         // WhatsApp: arquivo pequeno pra mandar no zap
-        7 => QualityProfile { force_hd: false, fit_box: Some((854, 854)), fps_cap: Some(30), crf: 28, webm_crf: 36, bitrate_kbps: Some(1000), audio_kbps: 96, preset: "veryfast" },
-        // 144p: pior que 2007, estética extrema, áudio cheio
-        8 => QualityProfile { force_hd: false, fit_box: Some((256, 192)), fps_cap: Some(12), crf: 46, webm_crf: 52, bitrate_kbps: Some(40), audio_kbps: 160, preset: "veryfast" },
+        7 => QualityProfile { fit_box: Some((854, 854)), fps_cap: Some(30), crf: 28, webm_crf: 36, bitrate_kbps: Some(1000), audio_kbps: 96, preset: "veryfast" },
+        // Super Low Res: degradação extrema (CRF/bitrate/fps),
+        // áudio em qualidade cheia; o tamanho quem manda é a
+        // resolução escolhida (144p/32bits combinam com ela)
+        8 => QualityProfile { fit_box: None, fps_cap: Some(12), crf: 46, webm_crf: 52, bitrate_kbps: Some(40), audio_kbps: 160, preset: "veryfast" },
         // alta / normal / leve (crf vem do chamador p/ 0..=2)
-        q => QualityProfile { force_hd: false, fit_box: None, fps_cap: None, crf: [18, 21, 26][q.min(2)], webm_crf: [26, 29, 34][q.min(2)], bitrate_kbps: None, audio_kbps: 160, preset: "veryfast" },
+        q => QualityProfile { fit_box: None, fps_cap: None, crf: [18, 21, 26][q.min(2)], webm_crf: [26, 29, 34][q.min(2)], bitrate_kbps: None, audio_kbps: 160, preset: "veryfast" },
     }
-}
-
-pub fn quality_force_hd(quality: usize) -> bool {
-    quality_profile(quality).force_hd
 }
 
 /// Tamanho final já com a caixa da qualidade aplicada.
@@ -353,8 +375,7 @@ pub fn export(
     let profile = quality_profile(opts.quality);
     // personalizado sai exato; qualidade com caixa (2007/WhatsApp/
     // 144p...) continua limitando por cima no quality_size abaixo
-    let (w, h) = project
-        .canvas_export_size((opts.hd || (profiled && profile.force_hd)) && opts.format != ExportFormat::Gif);
+    let (w, h) = project.canvas_resolution_size(opts.resolution);
     let (w, h) = if profiled { quality_size(w, h, opts.quality) } else { (w, h) };
     let fps = if opts.format == ExportFormat::Gif {
         24
@@ -940,7 +961,7 @@ fn export_mp3(project: &Project, opts: &ExportOpts, tx: &Sender<ExportMsg>) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_filter, potato_size, quality_profile, quality_size, same_track_overlap_fades};
+    use super::{audio_filter, export_dimensions, potato_size, quality_profile, quality_size, resolution_size, same_track_overlap_fades};
     use crate::model::{Clip, MediaKind, Project};
     use std::path::PathBuf;
 
@@ -959,12 +980,13 @@ mod tests {
 
     #[test]
     fn perfis_das_qualidades_novas() {
-        // Cinema: HD forçado, CRF baixo, áudio 256k
+        // Cinema: CRF baixo, áudio 256k, sem forçar tamanho
+        // (quem manda é a resolução escolhida)
         let c = quality_profile(4);
-        assert!(c.force_hd && c.crf == 14 && c.audio_kbps == 256 && c.fit_box.is_none());
-        // YouTube: HD + teto de bitrate da plataforma
+        assert!(c.crf == 14 && c.audio_kbps == 256 && c.fit_box.is_none());
+        // YouTube (legado CLI): teto de bitrate da plataforma
         let y = quality_profile(5);
-        assert!(y.force_hd && y.bitrate_kbps == Some(12000) && y.audio_kbps == 192);
+        assert!(y.bitrate_kbps == Some(12000) && y.audio_kbps == 192);
         // Reels/TikTok: vertical cabe em 1080x1920, 30 fps
         assert_eq!(quality_size(1080, 1920, 6), (1080, 1920));
         assert_eq!(quality_profile(6).fps_cap, Some(30));
@@ -972,13 +994,41 @@ mod tests {
         assert_eq!(quality_size(1920, 1080, 7), (854, 480));
         assert_eq!(quality_size(1080, 1920, 7), (480, 854));
         assert_eq!(quality_profile(7).bitrate_kbps, Some(1000));
-        // 144p: menor que o 2007, áudio continua cheio
-        assert_eq!(quality_size(1920, 1080, 8), (256, 144));
+        // Super Low Res: degrada sem mexer no tamanho, áudio cheio
+        assert_eq!(quality_size(1920, 1080, 8), (1920, 1080));
         assert_eq!(quality_profile(8).audio_kbps, 160);
+        assert_eq!(quality_profile(8).bitrate_kbps, Some(40));
         assert_eq!(quality_profile(8).fps_cap, Some(12));
         // antigas intactas
         assert_eq!(quality_size(1920, 1080, 3), (426, 240));
         assert_eq!(quality_size(1920, 1080, 1), (1920, 1080));
+    }
+
+    #[test]
+    fn resolucoes_escalam_pelo_lado_menor_em_qualquer_formato() {
+        // 16:9
+        assert_eq!(resolution_size(1920, 1080, 0), (3840, 2160)); // 4K
+        assert_eq!(resolution_size(1920, 1080, 1), (1920, 1080));
+        assert_eq!(resolution_size(1920, 1080, 2), (1280, 720));
+        assert_eq!(resolution_size(1920, 1080, 6), (256, 144)); // 144p
+        assert_eq!(resolution_size(1920, 1080, 7), (56, 32)); // 32bits
+        // 9:16: 1080p = 1080x1920, 32bits = 32 de largura
+        assert_eq!(resolution_size(1080, 1920, 0), (2160, 3840));
+        assert_eq!(resolution_size(1080, 1920, 1), (1080, 1920));
+        assert_eq!(resolution_size(1080, 1920, 7), (32, 56));
+        // quadrado e 4:5
+        assert_eq!(resolution_size(1080, 1080, 3), (480, 480));
+        assert_eq!(resolution_size(1080, 1350, 1), (1080, 1350));
+        assert_eq!(resolution_size(1080, 1350, 7), (32, 40));
+        // índice inválido cai no 32bits, não quebra
+        assert_eq!(resolution_size(1920, 1080, 99), (56, 32));
+        // personalizado manda sobre a resolução
+        let mut p = Project::default();
+        p.format = crate::model::CanvasFormat::Custom;
+        p.custom_width = 1000;
+        p.custom_height = 500;
+        assert_eq!(export_dimensions(&p, 0, 1), (1000, 500));
+        assert_eq!(export_dimensions(&p, 7, 1), (1000, 500));
     }
 
     #[test]
