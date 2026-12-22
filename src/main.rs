@@ -23,7 +23,7 @@ use model::{
 };
 use render::{ExportFormat, ExportMsg, ExportOpts};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
@@ -41,11 +41,11 @@ const RELEASE_NAME: &str = "Keylight";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "GERAL",
+        "TIMELINE",
         &[
-            "Instalador pede administrador sozinho e instala no Program Files ou outro disco",
-            "Corrigida atualização travando em 5% sem administrador: agora pede elevação na hora",
-            "App roda normal sem administrador; dados vão pra pasta do usuário se a pasta for protegida",
+            "Corrigido arrastar arquivo pra timeline funcionando só às vezes",
+            "Arquivo que não entra agora avisa o motivo em vez de sumir",
+            "Soltar na timeline cai na trilha e no tempo onde soltou; pasta solta importa as mídias de dentro",
         ],
     ),
 ];
@@ -119,6 +119,60 @@ struct Prefs {
     #[serde(default = "default_grid_div")]
     grid_div: u8,
 }
+
+/// Mídias dentro de uma pasta solta na janela (recursivo até a
+/// profundidade dada, ordenado pelo nome pra ordem previsível).
+/// Só extensão conhecida entra da pasta — arquivo solto direto
+/// continua valendo por conteúdo, qualquer extensão.
+fn collect_media_files(dir: &Path, depth: u8) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            if depth > 0 {
+                out.extend(collect_media_files(&path, depth - 1));
+            }
+        } else {
+            let ext = media::normalized_ext(&path);
+            if ext == "gif"
+                || VIDEO_EXTS.contains(&ext.as_str())
+                || IMAGE_EXTS.contains(&ext.as_str())
+                || AUDIO_EXTS.contains(&ext.as_str())
+            {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Nome seguro pra arquivo que chegou sem caminho (bytes do
+/// arrastar do navegador): só o nome, sem pasta nem caractere
+/// que o Windows recusa.
+fn sanitize_import_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("arquivo");
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || (c as u32) < 32 {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim().trim_end_matches('.').to_string();
+    if clean.is_empty() {
+        "arquivo".into()
+    } else {
+        clean
+    }
+}
+
 fn default_grid_bpm() -> f64 { 120.0 }
 fn default_grid_div() -> u8 { 1 }
 /// Passo da grade em segundos: beat = 60/BPM.
@@ -1084,6 +1138,41 @@ struct App {
     chroma_pick: bool,
     /// Última cópia pintada (tempo, trilha) p/ não duplicar no arrasto.
     last_paint: Option<(f64, u8)>,
+    /// Aviso visível de arquivo que não entrou (arrastar/soltar,
+    /// importação): motivo por arquivo, com botão pra fechar.
+    /// Nada solto na janela some em silêncio.
+    drop_alert: Option<String>,
+    /// Geometria da timeline no último frame desenhado, pra
+    /// arquivo solto EM CIMA dela cair na trilha/tempo do mouse.
+    timeline_geom: Option<TimelineGeom>,
+}
+
+/// Onde a timeline estava no último frame: área visível, origem
+/// do conteúdo (com scroll), zoom e faixas (y, altura, trilha).
+#[derive(Clone)]
+struct TimelineGeom {
+    visible: egui::Rect,
+    origin: egui::Pos2,
+    pad: f32,
+    zoom: f32,
+    lanes: Vec<(f32, f32, u8)>,
+}
+
+impl TimelineGeom {
+    /// (tempo, trilha) do ponto, se ele está sobre a timeline.
+    fn at(&self, pos: egui::Pos2) -> Option<(f64, u8)> {
+        if !self.visible.contains(pos) {
+            return None;
+        }
+        let rel_y = pos.y - self.origin.y;
+        let track = self
+            .lanes
+            .iter()
+            .find(|(y, h, _)| rel_y >= *y && rel_y < y + h + 1.0)
+            .map(|(_, _, t)| *t)?;
+        let t = ((pos.x - self.origin.x - self.pad) / self.zoom) as f64;
+        Some((t.max(0.0), track))
+    }
 }
 
 /// Foto das configurações ao abrir a janela (Cancelar reverte).
@@ -1291,6 +1380,8 @@ impl App {
             track_clip: None,
             chroma_pick: false,
             last_paint: None,
+            drop_alert: None,
+            timeline_geom: None,
         };
         // Toggle ligado nas Configurações: abre direto no autosave
         // recuperado, sem a janela Restaurar/Descartar. Não apaga o
@@ -1948,25 +2039,118 @@ impl App {
         self.add_files_at(paths, None);
     }
 
+    /// Aviso visível (janela) + status: arquivo que não entrou
+    /// nunca some em silêncio, sempre com o motivo.
+    fn alert_import(&mut self, msg: String) {
+        self.status = msg.lines().next().unwrap_or("").to_string();
+        self.drop_alert = Some(msg);
+    }
+
+    /// Abre um projeto .cgv solto na janela (em vez de tentar
+    /// importar como mídia e falhar).
+    fn open_project_file(&mut self, path: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "não consegui abrir o projeto {}: {e}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )
+        })?;
+        let project: Project = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "{} não é um projeto .cgv válido: {e}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )
+        })?;
+        self.snapshot();
+        self.project = project;
+        self.next_id = self.project.clips.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        self.selected = if self.project.clips.is_empty() { None } else { Some(0) };
+        self.extra_selected.clear();
+        let clips = self.project.clips.clone();
+        for c in &clips {
+            self.spawn_thumb(c);
+        }
+        self.show_start = false;
+        self.seek(0.0);
+        self.status = format!(
+            "projeto aberto: {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        Ok(())
+    }
+
     /// Adiciona mídia; com `at = (tempo, trilha)` (botão direito
-    /// na timeline), o clipe nasce naquele ponto/trilha: V2/V3/
-    /// A2/A3 no tempo clicado, V1 inserido na sequência naquele
-    /// tempo. Sem `at`, comportamento de sempre (fim da V1).
+    /// ou soltar arquivo em cima da timeline), o clipe nasce
+    /// naquele ponto/trilha: V2/V3/A2/A3 no tempo soltado, V1
+    /// inserido na sequência naquele tempo. Sem `at` (soltou em
+    /// qualquer outro lugar da janela), fim da V1 — previsível.
+    /// Pasta solta expande pras mídias de dentro; .cgv abre o
+    /// projeto; o que não entrar vira aviso visível com motivo.
     fn add_files_at(&mut self, paths: Vec<PathBuf>, at: Option<(f64, u8)>) {
         if paths.is_empty() {
+            self.alert_import("nenhum arquivo chegou — arrasta de novo, da pasta do arquivo".into());
+            return;
+        }
+        // projeto .cgv solto sozinho abre o projeto
+        if paths.len() == 1 && media::normalized_ext(&paths[0]) == "cgv" {
+            if let Err(e) = self.open_project_file(&paths[0]) {
+                self.alert_import(e);
+            }
+            return;
+        }
+        // expande pastas (ordenado, profundidade limitada) e
+        // tira duplicado exato do mesmo drop (navegador às vezes
+        // entrega o mesmo arquivo duas vezes)
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                let found = collect_media_files(&path, 3);
+                if found.is_empty() {
+                    errors.push(format!(
+                        "a pasta {} não tem vídeo, imagem, GIF nem áudio dentro",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                } else {
+                    files.extend(found);
+                }
+            } else if media::normalized_ext(&path) == "cgv" {
+                errors.push(format!(
+                    "{} é projeto: solta ele sozinho pra abrir",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            } else if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        if files.is_empty() {
+            if !errors.is_empty() {
+                self.alert_import(errors.join("\n"));
+            }
             return;
         }
         if !self.ffmpeg_ok {
-            self.status = "sem FFmpeg não dá pra importar — clica em Baixar FFmpeg ali em cima".into();
+            // pode ter baixado o FFmpeg depois de abrir: confere
+            // de novo antes de recusar a importação
+            self.ffmpeg_ok =
+                media::tool_available("ffmpeg") && media::tool_available("ffprobe");
+        }
+        if !self.ffmpeg_ok {
+            self.alert_import(
+                "sem FFmpeg não dá pra importar — clica em Baixar FFmpeg ali em cima e arrasta de novo"
+                    .into(),
+            );
             return;
         }
-        self.snapshot();
         let mut first_new: Option<usize> = None;
         let mut added = 0;
         let mut insert_at = at.map(|(t, _)| t.max(0.0)).unwrap_or(0.0);
-        for path in paths {
+        for path in files {
             match media::probe(&path) {
                 Ok(info) => {
+                    if added == 0 {
+                        self.snapshot();
+                    }
                     let mut clip = Clip::new(
                         self.next_id,
                         path,
@@ -1981,6 +2165,15 @@ impl App {
                         clip.effects = self.demo_effects.clone();
                     }
                     self.spawn_thumb(&clip);
+                    // vídeo/imagem solto numa faixa de áudio cai
+                    // na V1 naquele tempo (na A2 ele sumiria);
+                    // áudio em faixa V vira visualizer, como sempre
+                    let at = match at {
+                        Some((t, track)) if track >= 3 && info.kind != MediaKind::Audio => {
+                            Some((t, 0))
+                        }
+                        other => other,
+                    };
                     let idx = match at {
                         Some((_, track)) if track > 0 => {
                             clip.track = track;
@@ -1993,7 +2186,7 @@ impl App {
                         }
                         Some((t, _)) => {
                             // V1: insere na sequência no tempo
-                            // clicado (antes do primeiro clipe da
+                            // soltado (antes do primeiro clipe da
                             // base que começa depois dele)
                             let mut pos = self.project.clips.len();
                             for (i, c) in self.project.clips.iter().enumerate() {
@@ -2018,15 +2211,24 @@ impl App {
                     }
                     added += 1;
                 }
-                Err(e) => self.status = e,
+                Err(e) => errors.push(e),
             }
         }
         if added > 0 {
             let first_new = first_new.unwrap_or(0);
             self.selected = Some(first_new);
+            self.show_start = false;
             let start = self.project.clip_start(first_new);
             self.seek(start);
             self.status = format!("{added} clipe(s) na timeline — escolhe um preset ou empilha efeito →");
+        }
+        if !errors.is_empty() {
+            let head = if added > 0 {
+                format!("{added} clipe(s) entraram, mas {} não:\n", errors.len())
+            } else {
+                String::new()
+            };
+            self.alert_import(format!("{head}{}", errors.join("\n")));
         }
     }
 
@@ -6519,6 +6721,19 @@ impl App {
         egui::ScrollArea::horizontal().id_salt("tl-scroll").show(ui, |ui| {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(content_w, height), egui::Sense::click_and_drag());
+            // geometria pro drop externo: arquivo solto em cima
+            // da timeline cai na trilha/tempo onde o mouse soltou
+            self.timeline_geom = Some(TimelineGeom {
+                visible: ui.clip_rect().intersect(rect),
+                origin: rect.min,
+                pad,
+                zoom: self.zoom,
+                lanes: lanes
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (_, y, h))| (*y, *h, [2u8, 1, 0, 3, 3, 4][n]))
+                    .collect(),
+            });
             let painter = ui.painter_at(rect);
             let origin = rect.min;
             let zoom = self.zoom;
@@ -9497,20 +9712,87 @@ impl eframe::App for App {
             let files = std::mem::take(&mut self.initial_files);
             self.add_files(files);
         }
-        // arquivos arrastados pra janela
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
+        // arquivos arrastados pra janela: NENHUM some em
+        // silêncio. Com caminho, importa; só com bytes (arrastar
+        // de dentro do navegador), salva na pasta de dados e
+        // importa; sem caminho nem bytes, aviso visível com o
+        // motivo. Soltou em cima da timeline: cai na trilha/
+        // tempo do mouse; soltou em outro lugar: fim da V1.
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            let drop_pos = ctx.input(|i| i.pointer.latest_pos());
+            let at = drop_pos.and_then(|pos| {
+                self.timeline_geom.as_ref().and_then(|g| g.at(pos))
+            });
+            let mut paths: Vec<PathBuf> = Vec::new();
+            let mut problems: Vec<String> = Vec::new();
+            for file in dropped {
+                if let Some(path) = file.path {
+                    paths.push(path);
+                } else if let Some(bytes) = file.bytes {
+                    let name = sanitize_import_name(&file.name);
+                    let dir = appdata::data_dir().join("importados");
+                    let _ = std::fs::create_dir_all(&dir);
+                    let mut dest = dir.join(&name);
+                    let mut n = 1;
+                    while dest.exists() {
+                        let stem = Path::new(&name)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "arquivo".into());
+                        let ext = media::normalized_ext(Path::new(&name));
+                        dest = dir.join(if ext.is_empty() {
+                            format!("{stem} ({n})")
+                        } else {
+                            format!("{stem} ({n}).{ext}")
+                        });
+                        n += 1;
+                    }
+                    match std::fs::write(&dest, &bytes) {
+                        Ok(()) => paths.push(dest),
+                        Err(e) => problems.push(format!("não consegui salvar {name}: {e}")),
+                    }
+                } else {
+                    let name = if file.name.trim().is_empty() {
+                        "arquivo".to_string()
+                    } else {
+                        file.name.clone()
+                    };
+                    problems.push(format!(
+                        "o navegador não entregou o arquivo {name} — abre a pasta Downloads e arrasta ele de lá"
+                    ));
+                }
+            }
+            if !paths.is_empty() {
+                self.add_files_at(paths, at);
+            }
+            if !problems.is_empty() {
+                let msg = problems.join("\n");
+                // se a importação já abriu um aviso, junta os dois
+                self.drop_alert = Some(match self.drop_alert.take() {
+                    Some(prev) => format!("{prev}\n{msg}"),
+                    None => msg.clone(),
+                });
+                self.status = msg.lines().next().unwrap_or("").to_string();
+            }
+        }
+        // arquivo pairando sobre a janela: mostra que pode soltar,
+        // o que é, e onde vai cair
+        let hovered: Vec<String> = ctx.input(|i| {
             i.raw
-                .dropped_files
+                .hovered_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| {
+                    f.path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "arquivo".into())
+                })
                 .collect()
         });
-        if !dropped.is_empty() {
-            self.add_files(dropped);
-        }
-        // arquivo pairando sobre a janela: mostra que pode soltar
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        if hovering {
+        if !hovered.is_empty() {
+            ctx.request_repaint();
             let rect = ctx.screen_rect();
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
@@ -9523,13 +9805,52 @@ impl eframe::App for App {
                 egui::Stroke::new(2.5_f32, accent()),
                 egui::StrokeKind::Inside,
             );
+            let over_timeline = ctx
+                .input(|i| i.pointer.latest_pos())
+                .and_then(|pos| self.timeline_geom.as_ref().and_then(|g| g.at(pos)))
+                .is_some();
+            let names = if hovered.len() == 1 {
+                hovered[0].clone()
+            } else {
+                format!("{} arquivos", hovered.len())
+            };
             painter.text(
-                rect.center(),
+                rect.center() - egui::vec2(0.0, 18.0),
                 egui::Align2::CENTER_CENTER,
-                "solta pra adicionar na timeline",
+                format!("solta pra adicionar: {names}"),
                 egui::FontId::proportional(26.0),
                 egui::Color32::WHITE,
             );
+            painter.text(
+                rect.center() + egui::vec2(0.0, 18.0),
+                egui::Align2::CENTER_CENTER,
+                if over_timeline {
+                    "cai na trilha e no tempo onde você soltar"
+                } else {
+                    "fora da timeline vai pro fim dela"
+                },
+                egui::FontId::proportional(15.0),
+                egui::Color32::from_white_alpha(200),
+            );
+        }
+        // aviso visível de importação (arquivo que não entrou)
+        if let Some(msg) = self.drop_alert.clone() {
+            let mut close = false;
+            egui::Window::new("Não entrou na timeline")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_max_width(520.0);
+                    ui.label(&msg);
+                    ui.add_space(8.0);
+                    if ui.button("Entendi").clicked() {
+                        close = true;
+                    }
+                });
+            if close {
+                self.drop_alert = None;
+            }
         }
 
         if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
@@ -9840,9 +10161,44 @@ mod prefs_tests {
     use super::{
         anim_effective, autosave_open_decision, clamp_ui_zoom, ease_out, fit_window_size,
         forced_theme_for_line, loop_wrap, on_accent_for, palette_for, slide_width,
-        grid_step, snap_blade_time, snap_blade_time_on, snap_to_grid, zoom_after, AutosaveOpen, Prefs, THEME_ACCENTS, THEME_NAMES,
+        collect_media_files, grid_step, sanitize_import_name, snap_blade_time, snap_blade_time_on, snap_to_grid, zoom_after, AutosaveOpen, Prefs, TimelineGeom, THEME_ACCENTS, THEME_NAMES,
     };
     use crate::model::{Clip, MediaKind, Project};
+
+    #[test]
+    fn drop_pasta_nome_e_posicao_na_timeline() {
+        // nome vindo do navegador sem caminho vira nome seguro
+        assert_eq!(sanitize_import_name("video.mp4"), "video.mp4");
+        assert_eq!(sanitize_import_name("../../video:final?.mp4"), "video_final_.mp4");
+        assert_eq!(sanitize_import_name(""), "arquivo");
+        // pasta solta: só mídia conhecida, maiúscula entra, ordenado
+        let dir = std::env::temp_dir().join("cgv-drop-pasta-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["b.MP3", "a.mp4", "leia.txt", "sub/c.WAV"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found: Vec<String> = collect_media_files(&dir, 3)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(found, vec!["a.mp4", "b.MP3", "c.WAV"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        // posição do drop: dentro da timeline dá tempo+trilha,
+        // fora dela é None (vai pro fim, previsível)
+        let geom = TimelineGeom {
+            visible: egui::Rect::from_min_max(egui::pos2(0.0, 600.0), egui::pos2(1000.0, 800.0)),
+            origin: egui::pos2(0.0, 600.0),
+            pad: 68.0,
+            zoom: 60.0,
+            lanes: vec![(26.0, 24.0, 2), (52.0, 24.0, 1), (78.0, 62.0, 0), (142.0, 30.0, 3)],
+        };
+        let (t, track) = geom.at(egui::pos2(68.0 + 120.0, 600.0 + 90.0)).unwrap();
+        assert!((t - 2.0).abs() < 0.001 && track == 0);
+        let (_, track) = geom.at(egui::pos2(200.0, 600.0 + 60.0)).unwrap();
+        assert_eq!(track, 1); // V2
+        assert!(geom.at(egui::pos2(200.0, 300.0)).is_none());
+    }
 
     #[test]
     fn prefs_antigas_sem_painel_recolhido_abrem_expandidas() {

@@ -1977,7 +1977,8 @@ pub fn fmt_time(sec: f64) -> String {
 /// Extensões aceitas na importação (o FFmpeg lê praticamente tudo).
 pub const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "mov", "webm", "avi", "wmv", "flv", "m4v", "mpg", "mpeg", "ts", "m2ts", "mts",
-    "3gp", "3g2", "ogv", "vob", "f4v", "rmvb", "rm", "asf", "divx", "mxf", "y4m",
+    "3gp", "3gpp", "3g2", "ogv", "ogx", "vob", "f4v", "rmvb", "rm", "asf", "divx", "mxf", "y4m",
+    "m2v", "mp2", "mpv", "m4p", "qt", "wtv", "av1", "ivf", "h264", "h265", "hevc", "vp9", "swf",
 ];
 pub const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "tga", "avif", "heic", "heif", "jfif",
@@ -1986,7 +1987,8 @@ pub const IMAGE_EXTS: &[&str] = &[
 ];
 pub const AUDIO_EXTS: &[&str] = &[
     "mp3", "wav", "ogg", "oga", "flac", "m4a", "aac", "opus", "wma", "aiff", "aif", "ape",
-    "mka", "amr", "ac3", "dts", "mpc", "shn", "tta", "wv", "mid", "midi", "caf", "ra",
+    "mka", "amr", "ac3", "dts", "mpc", "shn", "tta", "wv", "mid", "midi", "caf", "ra", "m4b",
+    "3ga", "aa", "aax", "w64", "au", "snd", "voc", "gsm", "mp1", "eac3", "mlp", "thd",
 ];
 
 #[cfg(test)]

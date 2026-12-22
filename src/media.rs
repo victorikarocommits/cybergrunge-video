@@ -69,25 +69,146 @@ pub struct MediaInfo {
     pub has_audio: bool,
 }
 
+/// Extensão normalizada (minúscula, sem ponto): "VIDEO.MP4" e
+/// "musica.Mp3" entram igual aos minúsculos.
+pub fn normalized_ext(path: &Path) -> String {
+    path.extension()
+        .map(|e| e.to_string_lossy().trim().to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Arquivo ainda baixando no navegador: Chrome usa .crdownload,
+/// Firefox .part, Edge/Safari .download. Importar esse caminho é
+/// armadilha: quando o download termina o navegador RENOMEIA o
+/// arquivo e o clipe fica apontando pra um caminho que sumiu —
+/// era parte do "às vezes vai, às vezes não". Recusa com aviso
+/// claro pra arrastar de novo quando terminar.
+pub fn is_temp_download(path: &Path) -> bool {
+    matches!(
+        normalized_ext(path).as_str(),
+        "crdownload" | "part" | "download" | "partial" | "opdownload" | "tmpdownload"
+    )
+}
+
+/// Classificação por CONTEÚDO (streams/codec), não pela extensão:
+/// áudio de pasta normal entra mesmo com extensão estranha ou
+/// maiúscula, e vídeo baixado sem extensão certa também. A
+/// extensão só ajuda a reconhecer imagem parada.
+pub fn classify_media(
+    ext: &str,
+    codec: &str,
+    has_video: bool,
+    has_audio: bool,
+    nb_frames: u64,
+    duration: f64,
+) -> Option<MediaKind> {
+    const IMAGE_CODECS: &[&str] = &[
+        "png", "mjpeg", "bmp", "webp", "tiff", "targa", "avif", "heic", "heif", "jpegxl",
+        "qoi", "ppm", "pgm", "pbm", "pam", "dds", "pcx", "xbm", "xpm", "svg", "jpeg2000",
+        "exr", "hdr", "ico",
+    ];
+    if ext == "gif" || codec == "gif" {
+        Some(MediaKind::Gif)
+    } else if has_audio && !has_video {
+        Some(MediaKind::Audio)
+    } else if has_video
+        && (IMAGE_EXTS.contains(&ext)
+            || IMAGE_CODECS.contains(&codec)
+            || nb_frames == 1
+            || (duration > 0.0 && duration <= 0.05))
+    {
+        Some(MediaKind::Image)
+    } else if has_video {
+        Some(MediaKind::Video)
+    } else {
+        None
+    }
+}
+
+/// Duração da tag DURATION do Matroska ("00:01:23.456000000"),
+/// quando o formato não traz duration numérica (webm/mkv de
+/// download às vezes vêm assim e o vídeo era recusado).
+pub fn parse_duration_tag(tag: &str) -> Option<f64> {
+    let parts: Vec<&str> = tag.trim().split(':').collect();
+    let secs = |t: &str| t.parse::<f64>().ok().filter(|v| *v >= 0.0);
+    match parts.len() {
+        3 => Some(secs(parts[0])? * 3600.0 + secs(parts[1])? * 60.0 + secs(parts[2])?),
+        2 => Some(secs(parts[0])? * 60.0 + secs(parts[1])?),
+        1 => secs(parts[0]),
+        _ => None,
+    }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
 pub fn probe(path: &Path) -> Result<MediaInfo, String> {
+    // Recusas claras ANTES do ffprobe: nada some em silêncio.
+    if is_temp_download(path) {
+        return Err(format!(
+            "{} ainda está baixando no navegador — espera terminar e arrasta de novo",
+            file_label(path)
+        ));
+    }
+    match std::fs::metadata(path) {
+        Err(_) => {
+            return Err(format!(
+                "{} não foi encontrado (o download pode ter sido movido ou ainda não terminou)",
+                file_label(path)
+            ))
+        }
+        Ok(m) if m.is_dir() => {
+            return Err(format!("{} é uma pasta", file_label(path)));
+        }
+        Ok(m) if m.len() == 0 => {
+            return Err(format!(
+                "{} está vazio (0 bytes) — o download provavelmente não terminou",
+                file_label(path)
+            ));
+        }
+        Ok(_) => {}
+    }
+    // Arquivo recém-baixado pode estar travado pelo navegador por
+    // um instante: tenta de novo algumas vezes em vez de recusar
+    // na primeira. Arquivo inválido de verdade só demora ~0,5s a
+    // mais pra mostrar o aviso.
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        match probe_once(path) {
+            Ok(info) => return Ok(info),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn probe_once(path: &Path) -> Result<MediaInfo, String> {
     let mut cmd = Command::new(tool_path("ffprobe"));
     cmd.args(["-v", "error", "-show_streams", "-show_format", "-of", "json"])
         .arg(path);
     hide_console(&mut cmd);
     let out = cmd.output().map_err(|e| format!("ffprobe não rodou: {e}"))?;
     if !out.status.success() {
-        return Err(format!(
-            "não consegui ler {}: {}",
-            path.file_name().unwrap_or_default().to_string_lossy(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        let reason = String::from_utf8_lossy(&out.stderr);
+        let reason = reason.lines().next().unwrap_or("").trim();
+        return Err(if reason.is_empty() {
+            format!(
+                "não consegui ler {} (pode estar travado, incompleto ou corrompido)",
+                file_label(path)
+            )
+        } else {
+            format!("não consegui ler {}: {reason}", file_label(path))
+        });
     }
     let v: serde_json::Value =
         serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe estranho: {e}"))?;
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let ext = normalized_ext(path);
     let mut width = 0u32;
     let mut height = 0u32;
     let mut has_audio = false;
@@ -95,8 +216,18 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
     let mut codec = String::new();
     let mut nb_frames: u64 = 0;
     let mut stream_duration = 0.0f64;
+    let mut fps = 0.0f64;
     if let Some(streams) = v["streams"].as_array() {
         for st in streams {
+            // duração da tag DURATION (Matroska) vale pra qualquer stream
+            if stream_duration <= 0.0 {
+                if let Some(d) = st["tags"]["DURATION"]
+                    .as_str()
+                    .and_then(parse_duration_tag)
+                {
+                    stream_duration = d;
+                }
+            }
             match st["codec_type"].as_str() {
                 Some("video") => {
                     // capa de álbum em MP3 etc. não é vídeo
@@ -105,12 +236,27 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
                     }
                     if !has_video {
                         has_video = true;
-                        width = st["width"].as_u64().unwrap_or(0) as u32;
-                        height = st["height"].as_u64().unwrap_or(0) as u32;
+                        width = st["width"]
+                            .as_u64()
+                            .or_else(|| st["coded_width"].as_u64())
+                            .unwrap_or(0) as u32;
+                        height = st["height"]
+                            .as_u64()
+                            .or_else(|| st["coded_height"].as_u64())
+                            .unwrap_or(0) as u32;
                         codec = st["codec_name"].as_str().unwrap_or("").to_string();
                         nb_frames = st["nb_frames"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
                         if let Some(d) = st["duration"].as_str().and_then(|d| d.parse().ok()) {
-                            stream_duration = d;
+                            stream_duration = stream_duration.max(d);
+                        }
+                        if let Some(rate) = st["avg_frame_rate"].as_str().or_else(|| st["r_frame_rate"].as_str()) {
+                            if let Some((a, b)) = rate.split_once('/') {
+                                let (a, b): (f64, f64) =
+                                    (a.parse().unwrap_or(0.0), b.parse().unwrap_or(0.0));
+                                if b > 0.0 {
+                                    fps = a / b;
+                                }
+                            }
                         }
                     }
                 }
@@ -124,23 +270,24 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
         .and_then(|d| d.parse::<f64>().ok())
         .unwrap_or(0.0);
     if duration <= 0.0 {
+        duration = v["format"]["tags"]["DURATION"]
+            .as_str()
+            .and_then(parse_duration_tag)
+            .unwrap_or(0.0);
+    }
+    if duration <= 0.0 {
         duration = stream_duration;
     }
+    // sem duração em lugar nenhum, mas com frames e fps: estima
+    if duration <= 0.0 && nb_frames > 1 && fps > 0.0 {
+        duration = nb_frames as f64 / fps;
+    }
 
-    let kind = if ext == "gif" || codec == "gif" {
-        MediaKind::Gif
-    } else if has_audio && !has_video {
-        MediaKind::Audio
-    } else if has_video
-        && (IMAGE_EXTS.contains(&ext.as_str()) || nb_frames == 1 || duration <= 0.05)
-    {
-        MediaKind::Image
-    } else if has_video {
-        MediaKind::Video
-    } else {
+    let Some(kind) = classify_media(&ext, &codec, has_video, has_audio, nb_frames, duration)
+    else {
         return Err(format!(
             "{} não tem vídeo, imagem nem áudio que o FFmpeg entenda",
-            path.file_name().unwrap_or_default().to_string_lossy()
+            file_label(path)
         ));
     };
 
@@ -161,10 +308,18 @@ pub fn probe(path: &Path) -> Result<MediaInfo, String> {
             has_audio: false,
         }),
         MediaKind::Video => {
-            if width == 0 || duration <= 0.0 {
-                return Err("esse arquivo não parece ter vídeo".into());
+            if width == 0 {
+                return Err(format!("{} não parece ter vídeo", file_label(path)));
             }
-            Ok(MediaInfo { kind, duration, width, height, has_audio })
+            // vídeo válido sem duração nos metadados entra com
+            // duração provisória em vez de ser recusado em silêncio
+            Ok(MediaInfo {
+                kind,
+                duration: if duration > 0.0 { duration } else { 5.0 },
+                width,
+                height,
+                has_audio,
+            })
         }
         // texto gerado não vem de arquivo; probe nunca cai aqui
         MediaKind::Text => Ok(MediaInfo {
@@ -1757,6 +1912,41 @@ pub fn beats_from_pcm(samples: &[f32], sr: f64) -> (Vec<f64>, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_aceitacao_extensao_e_conteudo() {
+        // extensão maiúscula/mista normaliza
+        assert_eq!(normalized_ext(Path::new("VIDEO.MP4")), "mp4");
+        assert_eq!(normalized_ext(Path::new("música do coração.Mp3")), "mp3");
+        assert_eq!(normalized_ext(Path::new("sem-extensao")), "");
+        // download temporário do navegador é reconhecido em qualquer caixa
+        assert!(is_temp_download(Path::new("video.mp4.crdownload")));
+        assert!(is_temp_download(Path::new("video.mp4.CRDOWNLOAD")));
+        assert!(is_temp_download(Path::new("audio.mp3.part")));
+        assert!(is_temp_download(Path::new("video.webm.download")));
+        assert!(!is_temp_download(Path::new("video.mp4")));
+        // classificação por conteúdo: áudio entra mesmo com
+        // extensão estranha/maiúscula já normalizada ou sem ext
+        assert_eq!(classify_media("xyz", "mp3", false, true, 0, 180.0), Some(MediaKind::Audio));
+        assert_eq!(classify_media("", "aac", false, true, 0, 180.0), Some(MediaKind::Audio));
+        assert_eq!(classify_media("", "h264", true, true, 900, 30.0), Some(MediaKind::Video));
+        // vídeo sem duração nos metadados NÃO vira imagem nem some
+        assert_eq!(classify_media("webm", "vp9", true, false, 0, 0.0), Some(MediaKind::Video));
+        // imagem pelo codec mesmo sem extensão conhecida
+        assert_eq!(classify_media("", "png", true, false, 1, 0.0), Some(MediaKind::Image));
+        assert_eq!(classify_media("jpg", "mjpeg", true, false, 1, 0.0), Some(MediaKind::Image));
+        assert_eq!(classify_media("gif", "gif", true, false, 40, 2.0), Some(MediaKind::Gif));
+        assert_eq!(classify_media("txt", "", false, false, 0, 0.0), None);
+        // tag DURATION do Matroska
+        assert_eq!(parse_duration_tag("00:01:23.500000000"), Some(83.5));
+        assert_eq!(parse_duration_tag("02:00"), Some(120.0));
+        assert_eq!(parse_duration_tag("lixo"), None);
+        // probe recusa download temporário/inexistente com motivo
+        let e = probe(Path::new("video.mp4.crdownload")).unwrap_err();
+        assert!(e.contains("ainda está baixando"), "{e}");
+        let e = probe(Path::new("/nao/existe/musica.mp3")).unwrap_err();
+        assert!(e.contains("não foi encontrado"), "{e}");
+    }
 
     #[test]
     fn parse_dshow_lista_microfones() {

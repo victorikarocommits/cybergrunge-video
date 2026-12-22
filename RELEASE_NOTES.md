@@ -6,7 +6,17 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.05 — atual
+## Keylight: 0.39.06 — atual
+
+[ TIMELINE ]
+
+- Corrigido arrastar arquivo pra timeline funcionando só às
+  vezes
+- Arquivo que não entra agora avisa o motivo em vez de sumir
+- Soltar na timeline cai na trilha e no tempo onde soltou;
+  pasta solta importa as mídias de dentro
+
+### Keylight: 0.39.05
 
 [ GERAL ]
 
