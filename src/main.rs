@@ -40,10 +40,19 @@ const RELEASE_NAME: &str = "Keylight";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "EFEITOS",
+        "TEXTO",
         &[
-            "Adicionados 20 presets extremos no Gross Beat, mexendo com passado e futuro",
-            "Os mesmos 20 presets adicionados na aba Presets",
+            "Corrigido texto gerado indo pra V1: agora nasce na V2, ou V3 se ocupada, sem vínculo com a base",
+            "Preview do gerador só no hover, sutil; clique cria uma vez",
+        ],
+    ),
+    (
+        "TIMELINE",
+        &[
+            "Adicionada grade de BPM opcional estilo playlist do FL Studio, com compassos na régua",
+            "Faquinha do S, trim e arrastar grudam na grade de tempo",
+            "Corrigida rolagem da lista do Gross Beat rolando a barra lateral junto",
+            "Corrigido texto de ajuda sobrepondo botões da timeline",
         ],
     ),
 ];
@@ -107,7 +116,31 @@ struct Prefs {
     /// Saída de áudio escolhida ("" = padrão do sistema).
     #[serde(default)]
     audio_output: String,
+    /// Grade de BPM estilo playlist do FL Studio.
+    #[serde(default = "default_grid_bpm")]
+    grid_bpm: f64,
+    #[serde(default)]
+    grid_on: bool,
+    /// Subdivisão: 0 compasso, 1 beat, 2 meio beat, 3 quarto.
+    #[serde(default = "default_grid_div")]
+    grid_div: u8,
 }
+fn default_grid_bpm() -> f64 { 120.0 }
+fn default_grid_div() -> u8 { 1 }
+/// Passo da grade em segundos: beat = 60/BPM.
+fn grid_step(bpm: f64, div: u8) -> f64 {
+    let beat = 60.0 / bpm.clamp(20.0, 400.0);
+    beat * [4.0, 1.0, 0.5, 0.25][(div.min(3)) as usize]
+}
+/// Tempo grudado no ponto mais perto da grade de BPM.
+fn snap_to_grid(t: f64, bpm: f64, div: u8) -> f64 {
+    let step = grid_step(bpm, div);
+    (t / step).round() * step
+}
+static GRID_BPM_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(120.0f64.to_bits());
+static GRID_ON: AtomicBool = AtomicBool::new(false);
+static GRID_DIV: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 /// Espelho do `right_collapsed` do App, no mesmo padrão do tema e
 /// do destaque: é daqui que o `save_prefs` lê, então qualquer
 /// caminho que já salva prefs preserva o estado do painel.
@@ -254,6 +287,9 @@ impl Default for Prefs {
             autosave_auto_open: false,
             mic_device: String::new(),
             audio_output: String::new(),
+            grid_bpm: default_grid_bpm(),
+            grid_on: false,
+            grid_div: default_grid_div(),
         }
     }
 }
@@ -299,6 +335,9 @@ fn load_prefs() -> f32 {
         *g = prefs.mic_device.clone();
     }
     media::set_audio_output(&prefs.audio_output);
+    GRID_BPM_BITS.store(prefs.grid_bpm.clamp(20.0, 400.0).to_bits(), Ordering::Relaxed);
+    GRID_ON.store(prefs.grid_on, Ordering::Relaxed);
+    GRID_DIV.store(prefs.grid_div.min(3), Ordering::Relaxed);
     let zoom = clamp_ui_zoom(prefs.zoom);
     UI_ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
     // Atualização grande (linha nova, ex. Violetcut -> Interlude)
@@ -326,6 +365,9 @@ fn save_prefs(zoom: f32) {
         autosave_auto_open: AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed),
         mic_device: mic_device(),
         audio_output: media::audio_output(),
+        grid_bpm: f64::from_bits(GRID_BPM_BITS.load(Ordering::Relaxed)),
+        grid_on: GRID_ON.load(Ordering::Relaxed),
+        grid_div: GRID_DIV.load(Ordering::Relaxed),
     };
     if let (Some(dir), Ok(text)) = (exe_dir(), serde_json::to_string_pretty(&prefs)) {
         let _ = std::fs::write(dir.join(".cgv-prefs.json"), text);
@@ -530,6 +572,21 @@ fn panel2() -> egui::Color32 { rgb(palette()[2]) }
 fn border() -> egui::Color32 { rgb(palette()[3]) }
 fn text() -> egui::Color32 { rgb(palette()[4]) }
 fn muted() -> egui::Color32 { rgb(palette()[5]) }
+/// Rolagem aninhada: mouse sobre a lista interna rola SÓ ela.
+/// O egui só consome o delta se a lista ainda pode rolar; no
+/// limite (ou se o conteúdo cabe), o resto vazava pro painel pai
+/// e a barra lateral toda rolava junto. Zerar aqui, logo depois
+/// da lista interna e antes do pai processar a roda, prende a
+/// rolagem onde o mouse está.
+fn capture_nested_scroll(ui: &egui::Ui, rect: egui::Rect) {
+    // inclui a barrinha de rolagem à direita da lista
+    let rect = rect.expand2(egui::vec2(14.0, 0.0));
+    if ui.rect_contains_pointer(rect) {
+        ui.ctx().input_mut(|input| {
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+        });
+    }
+}
 fn accent_light() -> egui::Color32 { rgb(palette()[6]) }
 fn lavender() -> egui::Color32 { rgb(palette()[7]) }
 
@@ -752,7 +809,7 @@ fn snap_blade_time(
     t: f64,
     zoom: f32,
 ) -> (f64, bool) {
-    snap_blade_time_on(project, playhead, beat_markers, t, zoom, true)
+    snap_blade_time_on(project, playhead, beat_markers, t, zoom, true, None)
 }
 fn snap_blade_time_on(
     project: &Project,
@@ -761,6 +818,7 @@ fn snap_blade_time_on(
     t: f64,
     zoom: f32,
     snap_on: bool,
+    grid: Option<(f64, u8)>,
 ) -> (f64, bool) {
     if !snap_on {
         return (t, false);
@@ -775,6 +833,10 @@ fn snap_blade_time_on(
     };
     consider(0.0);
     consider(playhead);
+    if let Some((bpm, div)) = grid {
+        // faquinha grudada ao tempo: grade de BPM/compassos
+        consider(snap_to_grid(t, bpm, div));
+    }
     for &b in beat_markers {
         consider(b);
     }
@@ -939,6 +1001,8 @@ struct App {
     gen_brat_dur_auto: bool,
     gen_visual: AudioVisual,
     gen_rx: Option<Receiver<Result<PathBuf, String>>>,
+    /// Tipo do GERAR em andamento (3 = texto animado vai pra V2/V3).;
+    gen_kind: u8,
     beat_markers: Vec<f64>,
     beat_bpm: f64,
     beat_rx: Option<Receiver<Result<(Vec<f64>, f64, f64), String>>>,
@@ -1006,6 +1070,10 @@ struct App {
     right_switch_at: Option<Instant>,
     /// Ímã (snap) da timeline ligado/desligado (toolbar FL).
     snap_on: bool,
+    /// Grade de BPM estilo FL (compassos/batidas na timeline).
+    grid_bpm: f64,
+    grid_on: bool,
+    grid_div: u8,
     /// false = Encaixar, true = Overlapar (crossfade ao arrastar).
     overlap_mode: bool,
     /// Gravador de microfone ativo + playhead de onde gravou.
@@ -1179,6 +1247,7 @@ impl App {
             gen_brat_dur_auto: true,
             gen_visual: AudioVisual::TrapNation,
             gen_rx: None,
+            gen_kind: 0,
             beat_markers: Vec::new(),
             beat_bpm: 0.0,
             beat_rx: None,
@@ -1224,6 +1293,9 @@ impl App {
             right_prev_tab: 0,
             right_switch_at: None,
             snap_on: true,
+            grid_bpm: f64::from_bits(GRID_BPM_BITS.load(Ordering::Relaxed)),
+            grid_on: GRID_ON.load(Ordering::Relaxed),
+            grid_div: GRID_DIV.load(Ordering::Relaxed),
             overlap_mode: OVERLAP_MODE.load(Ordering::Relaxed),
             mic_rec: None,
             mic_devices: None,
@@ -1548,6 +1620,7 @@ impl App {
             let _ = tx.send(r);
         });
         self.gen_rx = Some(rx);
+        self.gen_kind = kind;
         self.status = "gerando clipe...".into();
     }
 
@@ -1556,8 +1629,28 @@ impl App {
             match rx.try_recv() {
                 Ok(Ok(path)) => {
                     self.gen_rx = None;
-                    self.add_files(vec![path]);
-                    self.status = "clipe gerado e colocado na timeline".into();
+                    if self.gen_kind == 3 {
+                        // texto gerado nunca vai pra V1: V2 livre
+                        // no playhead, senão V3, sem vínculo
+                        match self.project.free_overlay_track(self.playhead, 4.0) {
+                            Some(track) => {
+                                let at = self.playhead;
+                                self.add_files_at(vec![path], Some((at, track)));
+                                self.status = format!(
+                                    "texto gerado na {} no playhead",
+                                    track_name(track)
+                                );
+                            }
+                            None => {
+                                self.status =
+                                    "V2 e V3 ocupadas nesse trecho — move o playhead e gera de novo"
+                                        .into();
+                            }
+                        }
+                    } else {
+                        self.add_files(vec![path]);
+                        self.status = "clipe gerado e colocado na timeline".into();
+                    }
                 }
                 Ok(Err(e)) => {
                     self.gen_rx = None;
@@ -1915,6 +2008,8 @@ impl App {
                     let idx = match at {
                         Some((_, track)) if track > 0 => {
                             clip.track = track;
+                            clip.link_id = 0;
+                            clip.group = 0;
                             clip.start_time = insert_at;
                             insert_at += clip.duration();
                             self.project.clips.push(clip);
@@ -2049,8 +2144,8 @@ impl App {
         self.last_text_create = Some((preset, start, Instant::now()));
         self.selected = Some(self.project.clips.len() - 1);
         self.extra_selected.clear();
+        self.text_preset_preview = None;
         self.last_sig.clear();
-        self.seek(start);
         self.status = format!(
             "clipe de texto {} criado na {} no playhead — escreve nele aqui no painel TEXTO",
             preset.label(),
@@ -2093,8 +2188,8 @@ impl App {
     }
 
     /// Gerador Brat (GERAR): clipe de texto verde com as palavras
-    /// surgindo uma a uma. Vai pra V1 se a base estiver vazia,
-    /// senão pra próxima V livre no playhead (V2, depois V3).
+    /// surgindo uma a uma. Nunca vai pra V1: próxima V livre no
+    /// playhead (V2, depois V3), mesmo com a base vazia.
     /// Duração pelo nº de palavras (~2 por segundo), ajustável
     /// pelas bordas como clipe normal.
     fn create_brat_clip(&mut self) {
@@ -2106,18 +2201,13 @@ impl App {
         } else {
             self.gen_brat_duration.clamp(1.0, 60.0)
         };
-        let has_base = self.project.clips.iter().any(|c| c.track == 0);
-        let (track, start) = if !has_base {
-            (0, 0.0)
-        } else {
-            match self.project.free_overlay_track(self.playhead, dur) {
-                Some(track) => (track, self.playhead),
-                None => {
-                    self.status =
-                        "V2 e V3 ocupadas nesse trecho — move o playhead ou libera uma trilha"
-                            .into();
-                    return;
-                }
+        let (track, start) = match self.project.free_overlay_track(self.playhead, dur) {
+            Some(track) => (track, self.playhead),
+            None => {
+                self.status =
+                    "V2 e V3 ocupadas nesse trecho — move o playhead ou libera uma trilha"
+                        .into();
+                return;
             }
         };
         self.snapshot();
@@ -2758,7 +2848,8 @@ impl App {
             let mut st = effects::FxState::default();
             // meio do gerador, pra animação aparecer no hover
             effects::process_clip_frame(&mut over, &ghost, 2.0, t, &mut st);
-            effects::blend_frames(&mut frame, &over, BlendMode::Normal, 1.0, (t * 24.0) as i64);
+            // sutil: preview do hover entra a 85%, sem empurrar nada
+            effects::blend_frames(&mut frame, &over, BlendMode::Normal, 0.85, (t * 24.0) as i64);
         }
         self.set_texture(ctx, frame);
     }
@@ -4462,7 +4553,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("PRESETS · 1 CLIQUE").strong().color(muted()));
                 ui.add_space(4.0);
-                egui::ScrollArea::vertical().id_salt("presets").max_height(430.0).show(ui, |ui| {
+                let presets_scroll = egui::ScrollArea::vertical().id_salt("presets").max_height(430.0).show(ui, |ui| {
                     for (i, preset) in presets().iter().enumerate() {
                         let text = format!("{}\n{}", preset.name, preset.desc);
                         let btn = egui::Button::new(egui::RichText::new(text).size(13.0))
@@ -4474,6 +4565,7 @@ impl App {
                         ui.add_space(4.0);
                     }
                 });
+                capture_nested_scroll(ui, presets_scroll.inner_rect);
                 section(ui, "MEUS PRESETS");
                 ui.horizontal(|ui| {
                     ui.add(
@@ -5604,9 +5696,10 @@ impl App {
                                     if clip.effects[i].kind == EffectKind::GrossBeatFx {
                                         ui.label(egui::RichText::new("PRESETS (50)").small().strong().color(muted()));
                                         // grade rolável: 50 presets sem estourar o painel
-                                        egui::ScrollArea::vertical()
+                                        let gb_scroll = egui::ScrollArea::vertical()
                                             .id_salt(format!("gross-beat-presets-{sel}-{i}"))
                                             .max_height(150.0)
+                                            .auto_shrink([false, false])
                                             .show(ui, |ui| {
                                                 ui.horizontal_wrapped(|ui| {
                                                     for (pi, name) in effects::GROSS_BEAT_PRESETS.iter().enumerate() {
@@ -5620,6 +5713,7 @@ impl App {
                                                     }
                                                 });
                                             });
+                                        capture_nested_scroll(ui, gb_scroll.inner_rect);
                                     }
                                     if clip.effects[i].kind == EffectKind::RecolorFx
                                         || clip.effects[i].kind == EffectKind::ChromaKey
@@ -6269,6 +6363,16 @@ impl App {
     }
 
 
+    fn grid_snap(&self) -> Option<(f64, u8)> {
+        if self.grid_on { Some((self.grid_bpm, self.grid_div)) } else { None }
+    }
+    fn save_grid_prefs(&self) {
+        GRID_BPM_BITS.store(self.grid_bpm.clamp(20.0, 400.0).to_bits(), Ordering::Relaxed);
+        GRID_ON.store(self.grid_on, Ordering::Relaxed);
+        GRID_DIV.store(self.grid_div.min(3), Ordering::Relaxed);
+        save_prefs(ui_zoom());
+    }
+
     fn timeline(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("timeline")
             .resizable(true)
@@ -6276,7 +6380,9 @@ impl App {
             .height_range(190.0..=560.0)
             .frame(panel_frame(panel()))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                // barra quebra pra segunda linha em janela estreita/
+                // zoom alto: nada desenha por cima de botão/seletor
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new("TIMELINE").strong().color(accent_light()));
                     ui.separator();
                     let blade_btn = egui::Button::new(
@@ -6334,6 +6440,27 @@ impl App {
                     ui.separator();
                     self.overlap_mode_selector(ui);
                     ui.separator();
+                    // grade de BPM estilo playlist do FL Studio
+                    let mut grid_changed = false;
+                    grid_changed |= ui.checkbox(&mut self.grid_on, "Grade").changed();
+                    ui.label("BPM");
+                    grid_changed |= ui
+                        .add(egui::DragValue::new(&mut self.grid_bpm).range(40.0..=240.0).speed(0.5))
+                        .changed();
+                    let div_labels = ["compasso", "beat", "1/2 beat", "1/4 beat"];
+                    egui::ComboBox::from_id_salt("grid-div")
+                        .selected_text(div_labels[self.grid_div.min(3) as usize])
+                        .show_ui(ui, |ui| {
+                            for (i, label) in div_labels.iter().enumerate() {
+                                if ui.selectable_value(&mut self.grid_div, i as u8, *label).changed() {
+                                    grid_changed = true;
+                                }
+                            }
+                        });
+                    if grid_changed {
+                        self.save_grid_prefs();
+                    }
+                    ui.separator();
                     ui.label("zoom");
                     ui.add(egui::Slider::new(&mut self.zoom, 8.0..=240.0).show_value(false));
                     if ui.button("ajustar").clicked() {
@@ -6356,6 +6483,10 @@ impl App {
                         self.last_sig.clear();
                         self.start_preview();
                     }
+                    // texto de ajuda só se couber sem encostar no
+                    // seletor de formato: em largura pequena ele
+                    // some em vez de desenhar por cima dos controles
+                    let show_help = ui.available_width() > 360.0;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn = egui::Button::new(
                             egui::RichText::new("EXPORT").strong().color(on_accent()),
@@ -6364,11 +6495,13 @@ impl App {
                         if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
                             self.export_open = true;
                         }
-                        ui.label(
-                            egui::RichText::new("arrasta pra reordenar · bordas cortam")
-                                .small()
-                                .weak(),
-                        );
+                        if show_help {
+                            ui.label(
+                                egui::RichText::new("arrasta pra reordenar · bordas cortam")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
                     });
                 });
                 self.timeline_canvas(ui);
@@ -6453,6 +6586,44 @@ impl App {
                     2.5,
                     egui::Color32::from_rgb(0x4A, 0xFF, 0x8C),
                 );
+            }
+
+            // grade de BPM estilo FL: compassos numerados na
+            // régua, linhas de beat/compasso atravessando as faixas
+            if self.grid_on {
+                let beat = 60.0 / self.grid_bpm.clamp(20.0, 400.0);
+                let step = grid_step(self.grid_bpm, self.grid_div);
+                let lanes_bottom = origin.y + height;
+                let mut n = 0i64;
+                loop {
+                    let t = n as f64 * step;
+                    if t > total + step || n > 4000 { break; }
+                    let x = x_of(t);
+                    let beats = t / beat;
+                    let is_bar = (beats / 4.0).fract().abs() < 0.001;
+                    let is_beat = beats.fract().abs() < 0.001;
+                    let (w, col) = if is_bar {
+                        (1.6_f32, accent())
+                    } else if is_beat {
+                        (1.0_f32, muted())
+                    } else {
+                        (0.7_f32, border())
+                    };
+                    painter.line_segment(
+                        [egui::pos2(x, origin.y + 24.0), egui::pos2(x, lanes_bottom)],
+                        egui::Stroke::new(w, col),
+                    );
+                    if is_bar {
+                        painter.text(
+                            egui::pos2(x + 3.0, origin.y + 4.0),
+                            egui::Align2::LEFT_TOP,
+                            format!("{}", (beats / 4.0).round() as i64 + 1),
+                            egui::FontId::monospace(11.0),
+                            accent_light(),
+                        );
+                    }
+                    n += 1;
+                }
             }
 
             // trilhas V3/V2/V1/A1/A2/A3
@@ -6869,6 +7040,7 @@ impl App {
                             t_of(pos.x),
                             zoom,
                             self.snap_on,
+                            self.grid_snap(),
                         );
                         let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let hit = blade_hit(
@@ -7009,6 +7181,7 @@ impl App {
                             t_of(pos.x),
                             zoom,
                             self.snap_on,
+                            self.grid_snap(),
                         );
                         let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let cut = blade_hit(
@@ -7099,7 +7272,8 @@ impl App {
                                 &self.beat_markers,
                                 t_of(pos.x),
                                 zoom,
-                            self.snap_on,
+                                self.snap_on,
+                                self.grid_snap(),
                             );
                             let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                             let cut = blade_hit(
@@ -7143,6 +7317,7 @@ impl App {
                             let mut snapped = None;
                             if self.snap_on {
                                 let mut targets = vec![self.playhead, 0.0];
+                                if self.grid_on { targets.push(snap_to_grid(edge_t, self.grid_bpm, self.grid_div)); }
                                 for (j, c) in self.project.clips.iter().enumerate() {
                                     if j != i {
                                         let st = self.project.clip_start(j);
@@ -7191,6 +7366,7 @@ impl App {
                             let mut snapped = None;
                             if self.snap_on {
                                 let mut targets = vec![self.playhead];
+                                if self.grid_on { targets.push(snap_to_grid(edge_t, self.grid_bpm, self.grid_div)); }
                                 for (j, c) in self.project.clips.iter().enumerate() {
                                     if j != i {
                                         let st = self.project.clip_start(j);
@@ -7289,6 +7465,13 @@ impl App {
                                                 ce
                                             };
                                         }
+                                    }
+                                }
+                                if self.grid_on && self.snap_on {
+                                    let g = snap_to_grid(start, self.grid_bpm, self.grid_div);
+                                    if (g - start).abs() * zoom as f64 <= 9.0 {
+                                        start = g.max(0.0);
+                                        self.snap_guide = Some(x_of(start));
                                     }
                                 }
                                 self.project.clips[i].start_time = start;
@@ -7416,6 +7599,7 @@ impl App {
                             t_of(pos.x),
                             zoom,
                             self.snap_on,
+                            self.grid_snap(),
                         );
                         let cut_pos = egui::pos2(x_of(cut_t), pos.y);
                         let cut = blade_hit(
@@ -9668,7 +9852,7 @@ mod prefs_tests {
     use super::{
         anim_effective, autosave_open_decision, clamp_ui_zoom, ease_out, fit_window_size,
         forced_theme_for_line, loop_wrap, on_accent_for, palette_for, slide_width,
-        snap_blade_time, zoom_after, AutosaveOpen, Prefs, THEME_ACCENTS, THEME_NAMES,
+        grid_step, snap_blade_time, snap_blade_time_on, snap_to_grid, zoom_after, AutosaveOpen, Prefs, THEME_ACCENTS, THEME_NAMES,
     };
     use crate::model::{Clip, MediaKind, Project};
 
@@ -10056,5 +10240,16 @@ mod prefs_tests {
         assert!(snapped && (t - 16.0).abs() < 0.001);
         let (t, snapped) = snap_blade_time(&project, 4.0, &[], 5.0, 40.0);
         assert!(!snapped && (t - 5.0).abs() < 0.001);
+        // grade de BPM: 120 BPM = beat de 0,5s, compasso de 2s
+        assert!((grid_step(120.0, 1) - 0.5).abs() < 0.001);
+        assert!((grid_step(120.0, 0) - 2.0).abs() < 0.001);
+        assert!((snap_to_grid(5.1, 120.0, 1) - 5.0).abs() < 0.001);
+        // lâmina gruda na grade quando ativa
+        let (t, snapped) =
+            snap_blade_time_on(&project, 4.0, &[], 5.1, 40.0, true, Some((120.0, 1)));
+        assert!(snapped && (t - 5.0).abs() < 0.001);
+        // prefs antigas: grade desligada, 120 BPM, beat
+        let prefs: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(!prefs.grid_on && (prefs.grid_bpm - 120.0).abs() < 0.001 && prefs.grid_div == 1);
     }
 }

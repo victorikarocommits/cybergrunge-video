@@ -6,7 +6,24 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.03 — atual
+## Keylight: 0.39.04 — atual
+
+[ TEXTO ]
+
+- Corrigido texto gerado indo pra V1: agora nasce na V2, ou V3
+  se ocupada, sem vínculo com a base
+- Preview do gerador só no hover, sutil; clique cria uma vez
+
+[ TIMELINE ]
+
+- Adicionada grade de BPM opcional estilo playlist do FL Studio,
+  com compassos na régua
+- Faquinha do S, trim e arrastar grudam na grade de tempo
+- Corrigida rolagem da lista do Gross Beat rolando a barra
+  lateral junto
+- Corrigido texto de ajuda sobrepondo botões da timeline
+
+### Keylight: 0.39.03
 
 [ EFEITOS ]
 

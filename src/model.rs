@@ -1151,7 +1151,12 @@ impl Clip {
         let mut clip = Self::new(id, PathBuf::new(), MediaKind::Text, 3600.0, 1920, 1080, false);
         clip.name = preset.label().to_string();
         clip.out_sec = 4.0;
-        clip.track = track;
+        // texto gerado NUNCA nasce na V1: V2 livre, senão V3
+        // (quem chama escolhe via free_overlay_track; aqui é a
+        // trava final) e sem vínculo/grupo com a base
+        clip.track = track.clamp(1, 2);
+        clip.link_id = 0;
+        clip.group = 0;
         clip.start_time = start_time.max(0.0);
         clip.text = if preset == TextPreset::Brat {
             "brat".into()
@@ -2472,6 +2477,11 @@ mod tests {
         assert!(c.text_transparent_bg);
         assert!(!c.has_audio);
         assert_eq!(c.text_preset, TextPreset::Typewriter);
+        assert_eq!(c.link_id, 0);
+        assert_eq!(c.group, 0);
+        // trava final: nem pedindo V1 o texto nasce na base
+        let c = Clip::new_text(10, TextPreset::Typewriter, 0, 0.0, true);
+        assert_eq!(c.track, 1);
         // toggle desligado: fundo opaco
         let c = Clip::new_text(8, TextPreset::Scroll, 2, 0.0, false);
         assert!(!c.text_transparent_bg);
