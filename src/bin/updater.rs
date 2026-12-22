@@ -45,7 +45,7 @@ const REPO_ZIP_URL: &str =
 enum Msg {
     Status(String, f32),
     Log(String),
-    Failed(String),
+    Failed(String, Option<PathBuf>),
     Done,
 }
 
@@ -54,7 +54,15 @@ struct Args {
     exe: PathBuf,
     dir: PathBuf,
     version: String,
+    /// Elevação REAL do token (prepare_args confere; a flag
+    /// --elevated sozinha NÃO conta — ela só marca a tentativa).
     elevated: bool,
+    /// Já houve uma tentativa automática de UAC nesta cadeia
+    /// (flag --elevated): não pedir de novo em loop.
+    elevate_attempted: bool,
+    /// Retomar direto na instalação (build já pronto neste work):
+    /// elevação no meio do caminho não recompila tudo.
+    resume_work: Option<PathBuf>,
     /// Cache de compilação decidido ANTES de elevar (pasta do
     /// usuário original): o elevado reaproveita o mesmo cache em
     /// vez de cair no perfil de outra conta admin.
@@ -70,7 +78,8 @@ fn parse_args() -> Option<Args> {
     let mut exe: Option<PathBuf> = None;
     let mut dir: Option<PathBuf> = None;
     let mut version = String::new();
-    let mut elevated = false;
+    let mut elevate_attempted = false;
+    let mut resume_work: Option<PathBuf> = None;
     let mut cache: Option<PathBuf> = None;
     let mut cargo: Option<PathBuf> = None;
     let mut cargo_home: Option<PathBuf> = None;
@@ -81,7 +90,8 @@ fn parse_args() -> Option<Args> {
             "--exe" => exe = it.next().map(PathBuf::from),
             "--dir" => dir = it.next().map(PathBuf::from),
             "--version" => version = it.next().unwrap_or_default(),
-            "--elevated" => elevated = true,
+            "--elevated" => elevate_attempted = true,
+            "--resume-work" => resume_work = it.next().map(PathBuf::from),
             "--cache" => cache = it.next().map(PathBuf::from),
             "--cargo" => cargo = it.next().map(PathBuf::from),
             "--cargo-home" => cargo_home = it.next().map(PathBuf::from),
@@ -91,7 +101,7 @@ fn parse_args() -> Option<Args> {
     }
     let exe = exe?;
     let dir = dir.or_else(|| exe.parent().map(|p| p.to_path_buf()))?;
-    Some(Args { exe, dir, version, elevated, cache, cargo, cargo_home, rustup_home })
+    Some(Args { exe, dir, version, elevated: false, elevate_attempted, resume_work, cache, cargo, cargo_home, rustup_home })
 }
 
 /// A pasta do .exe é gravável sem admin? Instalado em
@@ -162,42 +172,81 @@ fn cargo_cmd(args: &Args) -> std::process::Command {
     cmd
 }
 
-/// Relança este atualizador como administrador (UAC) com os
-/// mesmos argumentos + --elevated. Ok = o elevado assumiu.
-fn relaunch_elevated(args: &Args) -> Result<(), String> {
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+/// Monta o comando PowerShell que relança elevado (função pura,
+/// testável). Cada argumento vai entre aspas duplas DENTRO da
+/// string PowerShell: sem isso o Start-Process junta o
+/// -ArgumentList com espaços e "C:\Program Files\..." quebra em
+/// dois argumentos — o elevado recebia --exe C:\Program e a
+/// atualização morria sem explicação. Aspas simples são escapadas
+/// dobrando (regra do PowerShell); $ e crase dentro de aspas
+/// simples são literais.
+fn build_elevate_command(me: &Path, args: &Args) -> String {
     let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let arg = |name: &str, value: &str| {
+        format!("'{}','\"{}\"'", name, value.replace('\'', "''"))
+    };
     let mut parts = vec![
-        format!("'--exe','{}'", q(&args.exe)),
-        format!("'--dir','{}'", q(&args.dir)),
-        format!("'--version','{}'", args.version.replace('\'', "''")),
+        arg("--exe", &args.exe.to_string_lossy()),
+        arg("--dir", &args.dir.to_string_lossy()),
+        arg("--version", &args.version),
         "'--elevated'".to_string(),
     ];
     // Cache e cargo do usuário original atravessam a elevação:
     // se o UAC for de outra conta admin, o perfil dela não tem
     // nem o cache nem (às vezes) o Rust de quem usa o app.
     if let Some(cache) = &args.cache {
-        parts.push(format!("'--cache','{}'", q(cache)));
+        parts.push(arg("--cache", &cache.to_string_lossy()));
     }
     if let Some(cargo) = &args.cargo {
-        parts.push(format!("'--cargo','{}'", q(cargo)));
+        parts.push(arg("--cargo", &cargo.to_string_lossy()));
     }
     if let Some(home) = &args.cargo_home {
-        parts.push(format!("'--cargo-home','{}'", q(home)));
+        parts.push(arg("--cargo-home", &home.to_string_lossy()));
     }
     if let Some(home) = &args.rustup_home {
-        parts.push(format!("'--rustup-home','{}'", q(home)));
+        parts.push(arg("--rustup-home", &home.to_string_lossy()));
     }
-    let arg_list = parts.join(",");
+    if let Some(work) = &args.resume_work {
+        parts.push(arg("--resume-work", &work.to_string_lossy()));
+    }
     // $ErrorActionPreference + exit 1: sem isso o PowerShell sai
     // com código 0 mesmo quando o usuário recusa o UAC, e o
     // atualizador comum fechava achando que o elevado assumiu —
     // era o "atualizar buga sem executar como administrador".
-    let cmd = format!(
+    format!(
         "$ErrorActionPreference='Stop'; try {{ Start-Process -FilePath '{}' -ArgumentList {} -Verb RunAs }} catch {{ Write-Error $_; exit 1 }}",
-        q(&me),
-        arg_list
-    );
+        q(me),
+        parts.join(",")
+    )
+}
+
+/// O PowerShell falhou ao pedir UAC: foi recusa do usuário ou
+/// outra coisa (comando quebrado, política...)? Antes qualquer
+/// falha virava "permissão recusada", escondendo a causa real.
+fn classify_elevate_failure(stderr: &str) -> String {
+    let low = stderr.to_lowercase();
+    if low.contains("1223")
+        || low.contains("canceled by the user")
+        || low.contains("cancelled by the user")
+        || low.contains("cancelada pelo usuário")
+        || low.contains("cancelado pelo usuário")
+        || low.contains("operation was canceled")
+    {
+        "a permissão de administrador foi recusada no aviso do Windows (UAC) — a pasta do app (Program Files) precisa dela pra trocar o .exe.".to_string()
+    } else {
+        let detail = stderr.trim().lines().next().unwrap_or("sem detalhe").trim();
+        format!(
+            "não consegui pedir a permissão de administrador (UAC): {}",
+            detail
+        )
+    }
+}
+
+/// Relança este atualizador como administrador (UAC) com os
+/// mesmos argumentos + --elevated. Ok = o elevado assumiu.
+fn relaunch_elevated(args: &Args) -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let cmd = build_elevate_command(&me, args);
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
         .output()
@@ -205,21 +254,81 @@ fn relaunch_elevated(args: &Args) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        Err("a permissão de administrador foi recusada — a pasta do app (Program Files) precisa dela pra trocar o .exe. Rode o Setup da nova versão ou aceite o UAC.".to_string())
+        Err(classify_elevate_failure(&String::from_utf8_lossy(
+            &out.stderr,
+        )))
     }
 }
 
-/// Por que abrir o .exe pra escrita falhou? Separar isso é o que
-/// evita o travamento em 5%: "app ainda aberto" (trava de
-/// compartilhamento) se espera um pouco; "sem permissão" (pasta
-/// protegida/Program Files) NUNCA se resolve esperando — eleva
-/// via UAC na hora ou falha rápido com mensagem clara.
+/// Falha da atualização, separando o que elevação resolve.
+/// Permission em QUALQUER passo (pré-voo, espera, backup, cópia
+/// do .exe novo, troca do atualizador) dispara o UAC automático
+/// e retoma — nunca termina em erro pedindo pra aceitar um UAC
+/// que nunca apareceu. resume = build já pronto pra retomar
+/// direto na instalação depois de elevar.
+#[derive(Debug)]
+enum Fail {
+    Permission { msg: String, resume: Option<PathBuf> },
+    Locked(String),
+    Other(String),
+}
+
+impl Fail {
+    fn msg(&self) -> &str {
+        match self {
+            Fail::Permission { msg, .. } => msg,
+            Fail::Locked(m) | Fail::Other(m) => m,
+        }
+    }
+    fn resume(&self) -> Option<PathBuf> {
+        match self {
+            Fail::Permission { resume, .. } => resume.clone(),
+            _ => None,
+        }
+    }
+}
+
+impl From<String> for Fail {
+    fn from(m: String) -> Self {
+        Fail::Other(m)
+    }
+}
+
+/// Erro de IO é falta de permissão? (Windows 5 = access denied;
+/// 32/33 = arquivo travado/app aberto, que elevação NÃO resolve.)
+fn is_permission_io(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && e.raw_os_error() == Some(5))
+}
+
+fn is_locked_io(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33))
+}
+
+/// Converte erro de IO num passo que escreve na pasta do app.
+fn io_fail(context: &str, e: std::io::Error, resume: Option<PathBuf>) -> Fail {
+    let msg = format!("{}: {}", context, e);
+    if is_permission_io(&e) {
+        Fail::Permission { msg, resume }
+    } else if is_locked_io(&e) {
+        Fail::Locked(msg)
+    } else {
+        Fail::Other(msg)
+    }
+}
+
+/// Por que abrir o .exe pra escrita falhou? CUIDADO: no Windows,
+/// .exe ainda RODANDO (app fechando) também devolve access
+/// denied (5), igualzinho a pasta protegida — tratar 5 como
+/// "sem permissão, desiste já" foi o bug da 0.39.07: o elevado
+/// sondava com o app ainda fechando, levava 5, e como já estava
+/// elevado não tentava UAC nenhum: erro direto nos 5%.
 #[derive(Debug, PartialEq)]
 enum ExeProbe {
     Writable,
     /// App principal ainda rodando (Windows: sharing/lock violation).
     Locked,
-    /// Sem permissão de escrita no .exe (Windows: access denied).
+    /// Access denied: pasta protegida OU .exe ainda executando.
     PermissionDenied,
     Other(String),
 }
@@ -249,36 +358,75 @@ fn probe_exe(exe: &Path) -> ExeProbe {
     }
 }
 
-/// Precisa elevar ANTES de começar? Pasta não gravável ou .exe
-/// sem permissão de escrita. Detectado no pré-voo, antes de
-/// baixar/compilar qualquer coisa — nunca no meio, travado.
-fn needs_elevation(dir_writable: bool, probe: &ExeProbe) -> bool {
-    !dir_writable || *probe == ExeProbe::PermissionDenied
+/// Precisa elevar ANTES de começar? Pasta não gravável é sinal
+/// limpo (não depende do app ter fechado). .exe com access
+/// denied SOZINHO não é: pode ser só o app ainda fechando —
+/// quem decide é a espera (wait_for_app_exit), que só conclui
+/// "sem permissão" depois do app sair da frente.
+fn needs_elevation(dir_writable: bool, _probe: &ExeProbe) -> bool {
+    !dir_writable
 }
 
-/// Espera o app principal fechar, com prazo curto e contagem
-/// visível na janela (nada de ficar parado em 5% sem dizer por
-/// quê). Sem permissão não espera: devolve erro na hora pra quem
-/// chama elevar ou mostrar o botão de tentar como administrador.
-fn wait_for_app_exit(exe: &Path, tx: &Sender<Msg>, timeout: std::time::Duration) -> Result<(), String> {
+/// Espera o app principal fechar, com prazo e contagem visível.
+/// Access denied durante a espera NÃO desiste na hora: pode ser
+/// o .exe ainda executando. Só vira Fail::Permission se
+/// persistir depois que o app saiu (transição Locked -> denied
+/// por 2s) ou até o fim do prazo — aí quem chama eleva via UAC
+/// (ou, já elevado, mostra erro honesto sem falar de UAC).
+fn wait_for_app_exit(
+    exe: &Path,
+    tx: &Sender<Msg>,
+    timeout: std::time::Duration,
+) -> Result<(), Fail> {
+    wait_for_app_exit_with(exe, tx, timeout, std::time::Duration::from_secs(2), probe_exe)
+}
+
+fn wait_for_app_exit_with(
+    exe: &Path,
+    tx: &Sender<Msg>,
+    timeout: std::time::Duration,
+    denied_grace: std::time::Duration,
+    probe_fn: impl Fn(&Path) -> ExeProbe,
+) -> Result<(), Fail> {
     let started = std::time::Instant::now();
     let mut last_shown = u64::MAX;
+    let mut saw_locked = false;
+    let mut denied_since: Option<std::time::Instant> = None;
+    let mut last_denied;
     loop {
-        match probe_exe(exe) {
+        match probe_fn(exe) {
             ExeProbe::Writable => return Ok(()),
-            ExeProbe::PermissionDenied => {
-                return Err(
-                    "sem permissão pra trocar o .exe nesta pasta (Program Files?) — precisa aceitar o UAC de administrador."
-                        .to_string(),
-                );
-            }
-            ExeProbe::Locked | ExeProbe::Other(_) => {
+            probe => {
+                let denied = probe == ExeProbe::PermissionDenied;
+                if probe == ExeProbe::Locked {
+                    saw_locked = true;
+                }
+                if denied {
+                    let since = *denied_since.get_or_insert_with(std::time::Instant::now);
+                    // Estava travado (app aberto) e virou denied
+                    // contínuo: o app fechou e sobrou a ACL.
+                    if saw_locked && since.elapsed() >= denied_grace {
+                        return Err(Fail::Permission {
+                            msg: "sem permissão pra trocar o .exe nesta pasta (Program Files?)".to_string(),
+                            resume: None,
+                        });
+                    }
+                } else {
+                    denied_since = None;
+                }
+                last_denied = denied;
                 let elapsed = started.elapsed();
                 if elapsed >= timeout {
-                    return Err(format!(
+                    if last_denied {
+                        return Err(Fail::Permission {
+                            msg: "sem permissão pra trocar o .exe nesta pasta (Program Files?)".to_string(),
+                            resume: None,
+                        });
+                    }
+                    return Err(Fail::Other(format!(
                         "o app principal não fechou em {}s — feche o cybergrunge video (confere se não ficou outra janela dele aberta) e tente de novo.",
                         timeout.as_secs()
-                    ));
+                    )));
                 }
                 let secs = elapsed.as_secs();
                 if secs != last_shown {
@@ -296,16 +444,6 @@ fn wait_for_app_exit(exe: &Path, tx: &Sender<Msg>, timeout: std::time::Duration)
             }
         }
     }
-}
-
-/// Eleva via UAC agora (status visível antes) ou falha rápido.
-/// Ok(()) = processo elevado assumiu e este pode fechar.
-fn elevate_or_fail(args: &Args, tx: &Sender<Msg>) -> Result<(), String> {
-    let _ = tx.send(Msg::Status(
-        "A pasta do app precisa de permissão de administrador — aceita o aviso do Windows (UAC) pra continuar...".to_string(),
-        0.03,
-    ));
-    relaunch_elevated(args)
 }
 
 fn cargo_version(args: &Args) -> Result<String, String> {
@@ -457,7 +595,27 @@ fn cargo_build_once(args: &Args, project_dir: &Path, target_dir: &Path, offline:
 /// novo como `.new` (o app principal troca na próxima abertura) e,
 /// se a pasta for de desenvolvimento (tem Cargo.toml + src/), copia
 /// o fonte novo junto.
-fn install(exe: &Path, dir: &Path, project_dir: &Path, target_dir: &Path) -> Result<(), String> {
+/// Tira o atributo somente-leitura (best effort): .exe/.bak
+/// readonly devolve access denied até pra administrador, e
+/// elevação nenhuma resolve isso.
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn install(
+    exe: &Path,
+    dir: &Path,
+    project_dir: &Path,
+    target_dir: &Path,
+    work: &Path,
+) -> Result<(), Fail> {
+    let resume = Some(work.to_path_buf());
     let new_exe = {
         let cand = target_dir.join("release/cybergrunge-video.exe");
         if cand.is_file() {
@@ -467,22 +625,36 @@ fn install(exe: &Path, dir: &Path, project_dir: &Path, target_dir: &Path) -> Res
         }
     };
     if !new_exe.is_file() {
-        return Err(
+        return Err(Fail::Other(
             "a compilação terminou, mas o .exe novo não apareceu em target/release.".to_string(),
-        );
+        ));
     }
     let backup = exe.with_extension("exe.bak");
+    clear_readonly(&backup);
+    clear_readonly(exe);
     if exe.is_file() {
-        std::fs::copy(exe, &backup)
-            .map_err(|e| format!("não consegui fazer backup do .exe antigo: {}", e))?;
+        std::fs::copy(exe, &backup).map_err(|e| {
+            io_fail("não consegui fazer backup do .exe antigo", e, resume.clone())
+        })?;
     }
     if let Err(e) = std::fs::copy(&new_exe, exe) {
         // Restaura o backup p/ nunca deixar o usuário sem app.
+        // Se a cópia falhou por permissão, a restauração também
+        // pode falhar — mas o .exe antigo não foi tocado nesse
+        // caso (a escrita foi recusada), então segue intacto.
         let _ = std::fs::copy(&backup, exe);
-        return Err(format!("não consegui instalar o .exe novo: {}", e));
+        return Err(io_fail(
+            "não consegui instalar o .exe novo",
+            e,
+            resume.clone(),
+        ));
     }
-    // Atualizador novo: não dá p/ substituir o que está rodando, então
-    // fica como `.new` e o app principal troca na próxima abertura.
+    // Atualizador novo: troca de verdade mesmo ele rodando (no
+    // Windows dá pra RENOMEAR o .exe em execução). Sem isso, em
+    // Program Files o .new nunca era trocado pelo app comum e o
+    // atualizador velho ficava pra sempre. Se a troca falhar por
+    // permissão, eleva e retoma — atualizador velho foi a origem
+    // de vários travamentos.
     let new_updater = {
         let cand = target_dir.join("release/cybergrunge-video-updater.exe");
         if cand.is_file() {
@@ -510,19 +682,33 @@ fn install(exe: &Path, dir: &Path, project_dir: &Path, target_dir: &Path) -> Res
                 dir.join("cybergrunge-video-updater.new"),
             )
         };
-        // Troca o atualizador de verdade, mesmo ele rodando: no
-        // Windows dá pra RENOMEAR o .exe em execução (não dá pra
-        // apagar/sobrescrever). Sem isso, em Program Files o .new
-        // nunca era trocado pelo app comum e o atualizador velho
-        // ficava pra sempre. O app apaga o .old na próxima abertura.
+        clear_readonly(&dest);
+        clear_readonly(&old);
+        clear_readonly(&new);
         let _ = std::fs::remove_file(&old);
-        if dest.is_file() && std::fs::rename(&dest, &old).is_ok() {
-            if std::fs::copy(&nu, &dest).is_err() {
-                let _ = std::fs::rename(&old, &dest);
-                let _ = std::fs::copy(&nu, &new);
+        let swapped = if dest.is_file() && std::fs::rename(&dest, &old).is_ok() {
+            match std::fs::copy(&nu, &dest) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    let _ = std::fs::rename(&old, &dest);
+                    Err(e)
+                }
             }
-        } else if std::fs::copy(&nu, &dest).is_err() {
-            let _ = std::fs::copy(&nu, &new);
+        } else {
+            std::fs::copy(&nu, &dest).map(|_| ())
+        };
+        if let Err(e) = swapped {
+            // Último recurso: .new pro app trocar na abertura.
+            // Se nem isso der por permissão, eleva e retoma.
+            if let Err(e2) = std::fs::copy(&nu, &new) {
+                if is_permission_io(&e2) || is_permission_io(&e) {
+                    return Err(io_fail(
+                        "não consegui trocar o atualizador nesta pasta",
+                        e2,
+                        resume.clone(),
+                    ));
+                }
+            }
         }
     }
     // Pasta de dev: o fonte novo acompanha o .exe novo.
@@ -571,9 +757,12 @@ fn prepare_args(mut args: Args) -> Args {
     // (arrastar arquivo bloqueado pra sempre). Detectando aqui, o
     // relançamento volta pelo Explorer, como usuário comum, e o
     // pré-voo não pede UAC à toa.
-    if elevation::is_elevated() {
-        args.elevated = true;
-    }
+    // A flag --elevated só marca que já tentamos elevar nesta
+    // cadeia (elevate_attempted); quem diz se ESTE processo é
+    // administrador é o token. Antes a flag era aceita como
+    // verdade: processo não-elevado com a flag pulava o UAC e
+    // morria no erro de permissão pedindo um UAC que nunca veio.
+    args.elevated = elevation::is_elevated();
     if args.cache.is_none() {
         args.cache = Some(choose_cache_dir(
             &args.dir,
@@ -601,33 +790,85 @@ fn prepare_args(mut args: Args) -> Args {
     args
 }
 
-/// O pipeline inteiro, rodando na thread de fundo.
+/// Mensagem final de uma falha de permissão que elevação não
+/// resolveu (já elevado de verdade, ou UAC já tentado): honesta,
+/// sem mandar aceitar um aviso que não vai aparecer.
+fn permission_final_message(args: &Args, msg: &str) -> String {
+    if args.elevated {
+        format!(
+            "{} — mesmo como administrador. Fecha o cybergrunge video (confere outra janela dele aberta) e tenta de novo; se continuar, roda o Setup da nova versão.",
+            msg
+        )
+    } else {
+        format!(
+            "{} — o aviso de administrador (UAC) não elevou o atualizador. Usa o botão \"Tentar como administrador\" ou roda o Setup da nova versão.",
+            msg
+        )
+    }
+}
+
+/// O pipeline inteiro, rodando na thread de fundo. Falha de
+/// permissão em qualquer passo, sem elevação real e sem UAC já
+/// tentado nesta cadeia, eleva via UAC AGORA e retoma no
+/// processo elevado (com resume_work se o build já estava
+/// pronto). Só vira erro na tela se o UAC for recusado/falhar
+/// de verdade — aí com o motivo real e o botão manual.
 fn run_update(args: Args, tx: Sender<Msg>) {
-    let send = |m: Msg| {
-        let _ = tx.send(m);
-    };
-    let fail = |tx: &Sender<Msg>, e: String| {
-        let _ = tx.send(Msg::Failed(e));
-    };
-    // Cache persistente: reaproveita a compilação anterior (target/)
-    // em vez de recompilar todas as dependências do zero a cada
-    // atualização — era isso que deixava o updater lento demais.
     let args = prepare_args(args);
-    // PRÉ-VOO antes de qualquer escrita/download: pasta ou .exe
-    // sem permissão eleva via UAC AGORA (3%), em vez de travar em
-    // 5% esperando uma escrita que nunca vem. Recusou o UAC =
-    // erro claro na hora, com botão de tentar como administrador.
-    if cfg!(windows) && !args.elevated && needs_elevation(dir_writable(&args.dir), &probe_exe(&args.exe)) {
-        match elevate_or_fail(&args, &tx) {
-            Ok(()) => std::process::exit(0),
-            Err(e) => {
-                fail(&tx, e);
-                return;
+    match run_update_inner(&args, &tx) {
+        Ok(()) => {}
+        Err(f) => {
+            let resume = f.resume();
+            if cfg!(windows)
+                && matches!(f, Fail::Permission { .. })
+                && !args.elevated
+                && !args.elevate_attempted
+            {
+                let mut elevated_args = args.clone();
+                if resume.is_some() {
+                    elevated_args.resume_work = resume.clone();
+                }
+                let _ = tx.send(Msg::Status(
+                    "A pasta do app precisa de permissão de administrador — aceita o aviso do Windows (UAC) pra continuar...".to_string(),
+                    0.03,
+                ));
+                match relaunch_elevated(&elevated_args) {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => {
+                        let _ = tx.send(Msg::Failed(e, resume));
+                    }
+                }
+            } else if matches!(f, Fail::Permission { .. }) {
+                let _ = tx.send(Msg::Failed(
+                    permission_final_message(&args, f.msg()),
+                    resume,
+                ));
+            } else {
+                let _ = tx.send(Msg::Failed(f.msg().to_string(), resume));
             }
         }
     }
+}
+
+fn run_update_inner(args: &Args, tx: &Sender<Msg>) -> Result<(), Fail> {
+    let send = |m: Msg| {
+        let _ = tx.send(m);
+    };
+    // PRÉ-VOO antes de qualquer escrita/download: pasta protegida
+    // (sinal limpo, independe do app ter fechado) eleva via UAC
+    // agora, em vez de compilar tudo pra falhar na troca do .exe.
+    if cfg!(windows) && !args.elevated && needs_elevation(dir_writable(&args.dir), &probe_exe(&args.exe)) {
+        return Err(Fail::Permission {
+            msg: "sem permissão pra trocar o .exe nesta pasta (Program Files?)".to_string(),
+            resume: args.resume_work.clone(),
+        });
+    }
+    // Cache persistente: reaproveita a compilação anterior
+    // (target/) em vez de recompilar tudo a cada atualização.
     let cache = args.cache.clone().unwrap();
-    let work = if std::fs::create_dir_all(&cache).is_ok() && dir_writable(&cache) {
+    let work = if let Some(resume) = &args.resume_work {
+        resume.clone()
+    } else if std::fs::create_dir_all(&cache).is_ok() && dir_writable(&cache) {
         cache
     } else {
         let w = std::env::temp_dir().join("cybergrunge-video-update-cache");
@@ -635,80 +876,68 @@ fn run_update(args: Args, tx: Sender<Msg>) {
         w
     };
     let target_dir = work.join("target");
+    let project_dir = work.join("cybergrunge-video-main");
+    // Retomada pós-UAC: build já pronto, pula download/compilação.
+    let resume_ready = args.resume_work.is_some()
+        && project_dir.join("Cargo.toml").is_file()
+        && (target_dir.join("release/cybergrunge-video.exe").is_file()
+            || target_dir.join("release/cybergrunge-video").is_file());
 
     send(Msg::Status("Esperando o app principal fechar...".to_string(), 0.05));
-    if let Err(e) = wait_for_app_exit(&args.exe, &tx, std::time::Duration::from_secs(15)) {
-        // Sem permissão descoberto aqui (ex.: .exe com ACL própria
-        // numa pasta gravável): eleva na hora em vez de travar.
-        if cfg!(windows) && !args.elevated && e.contains("sem permissão") {
-            match elevate_or_fail(&args, &tx) {
-                Ok(()) => std::process::exit(0),
-                Err(e2) => fail(&tx, e2),
-            }
-        } else {
-            fail(&tx, e);
+    wait_for_app_exit(&args.exe, tx, std::time::Duration::from_secs(15))?;
+
+    if !resume_ready {
+        send(Msg::Status("Verificando o cargo (Rust)...".to_string(), 0.15));
+        match cargo_version(args) {
+            Ok(v) => send(Msg::Log(format!("cargo encontrado: {}", v))),
+            Err(e) => return Err(Fail::Other(e)),
         }
-        return;
-    }
-    send(Msg::Status("Verificando o cargo (Rust)...".to_string(), 0.15));
-    match cargo_version(&args) {
-        Ok(v) => send(Msg::Log(format!("cargo encontrado: {}", v))),
-        Err(e) => {
-            fail(&tx, e);
-            return;
+        send(Msg::Status("Baixando a nova versão do GitHub...".to_string(), 0.3));
+        let zip = work.join("main.zip");
+        download_file(REPO_ZIP_URL, &zip).map_err(Fail::Other)?;
+        send(Msg::Log(format!(
+            "zip baixado ({} KB)",
+            zip.metadata().map(|m| m.len() / 1024).unwrap_or(0)
+        )));
+        send(Msg::Status("Extraindo os arquivos...".to_string(), 0.45));
+        extract_zip(&zip, &work).map_err(Fail::Other)?;
+        if !project_dir.join("Cargo.toml").is_file() {
+            return Err(Fail::Other(
+                "o zip baixado não tem o projeto (Cargo.toml) — tente de novo.".to_string(),
+            ));
         }
-    }
-    send(Msg::Status("Baixando a nova versão do GitHub...".to_string(), 0.3));
-    let zip = work.join("main.zip");
-    if let Err(e) = download_file(REPO_ZIP_URL, &zip) {
-        fail(&tx, e);
-        return;
-    }
-    send(Msg::Log(format!(
-        "zip baixado ({} KB)",
-        zip.metadata().map(|m| m.len() / 1024).unwrap_or(0)
-    )));
-    send(Msg::Status("Extraindo os arquivos...".to_string(), 0.45));
-    if let Err(e) = extract_zip(&zip, &work) {
-        fail(&tx, e);
-        return;
-    }
-    let project_dir = work.join("cybergrunge-video-main");
-    if !project_dir.join("Cargo.toml").is_file() {
-        fail(
-            &tx,
-            "o zip baixado não tem o projeto (Cargo.toml) — tente de novo.".to_string(),
-        );
-        return;
-    }
-    send(Msg::Status(
-        "Compilando a nova versão (isso pode levar alguns minutos)...".to_string(),
-        0.6,
-    ));
-    if let Err(e) = cargo_build(&args, &project_dir, &target_dir, &tx) {
-        fail(&tx, e);
-        return;
+        send(Msg::Status(
+            "Compilando a nova versão (isso pode levar alguns minutos)...".to_string(),
+            0.6,
+        ));
+        cargo_build(args, &project_dir, &target_dir, tx).map_err(Fail::Other)?;
+    } else {
+        send(Msg::Log(
+            "retomando com a compilação já pronta".to_string(),
+        ));
     }
     send(Msg::Status("Instalando a nova versão...".to_string(), 0.85));
-    if let Err(e) = install(&args.exe, &args.dir, &project_dir, &target_dir) {
-        fail(&tx, e);
-        return;
+    match install(&args.exe, &args.dir, &project_dir, &target_dir, &work) {
+        Ok(()) => {}
+        Err(Fail::Locked(_)) => {
+            // .exe travou de novo (app reabriu?): espera fechar e
+            // tenta instalar mais uma vez antes de desistir.
+            wait_for_app_exit(&args.exe, tx, std::time::Duration::from_secs(15))?;
+            install(&args.exe, &args.dir, &project_dir, &target_dir, &work)?;
+        }
+        Err(f) => return Err(f),
     }
     // cache fica: próxima atualização compila só o que mudou
     send(Msg::Status("Abrindo o app atualizado...".to_string(), 1.0));
     match launch_app(&args.exe, args.elevated) {
         Ok(_) => {
             send(Msg::Done);
+            Ok(())
         }
-        Err(e) => {
-            fail(
-                &tx,
-                format!(
-                    "a nova versão foi instalada, mas não consegui abrir o app: {} — abra o cybergrunge-video.exe na pasta.",
-                    e
-                ),
-            );
-        }
+        Err(e) => Err(Fail::Other(format!(
+            "a nova versão foi instalada, mas não consegui abrir o app: {} — abra o cybergrunge-video.exe na pasta.",
+            e
+        ))),
     }
 }
 
@@ -746,6 +975,9 @@ struct UpdaterApp {
     progress: f32,
     logs: Vec<String>,
     state: State,
+    /// Build pronto pra retomar (botões de tentar de novo /
+    /// como administrador não recompilam tudo).
+    resume_work: Option<PathBuf>,
 }
 
 impl UpdaterApp {
@@ -761,13 +993,20 @@ impl UpdaterApp {
             progress: 0.0,
             logs: Vec::new(),
             state: State::Running,
+            resume_work: None,
         }
     }
 
     fn retry(&mut self) {
         let (tx, rx) = channel();
         self.rx = rx;
-        let args = self.args.clone();
+        let mut args = self.args.clone();
+        if self.resume_work.is_some() {
+            args.resume_work = self.resume_work.clone();
+        }
+        // Tentativa manual nova: o UAC automático pode disparar
+        // de novo se a permissão barrar outra vez.
+        args.elevate_attempted = false;
         std::thread::spawn(move || run_update(args, tx));
         self.status = "Começando de novo...".to_string();
         self.progress = 0.0;
@@ -801,7 +1040,10 @@ impl eframe::App for UpdaterApp {
                         self.logs.remove(0);
                     }
                 }
-                Msg::Failed(e) => {
+                Msg::Failed(e, resume) => {
+                    if resume.is_some() {
+                        self.resume_work = resume;
+                    }
                     self.state = State::Failed(e);
                 }
                 Msg::Done => {
@@ -851,7 +1093,11 @@ impl eframe::App for UpdaterApp {
                         if cfg!(windows) && !self.args.elevated
                             && ui.button("Tentar como administrador").clicked()
                         {
-                            match relaunch_elevated(&self.args) {
+                            let mut admin_args = self.args.clone();
+                            if self.resume_work.is_some() {
+                                admin_args.resume_work = self.resume_work.clone();
+                            }
+                            match relaunch_elevated(&admin_args) {
                                 Ok(()) => std::process::exit(0),
                                 Err(e) => self.state = State::Failed(e),
                             }
@@ -902,6 +1148,23 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::*;
 
+    fn test_args() -> Args {
+        Args {
+            exe: PathBuf::from(r"C:\Program Files\cybergrunge-video\cybergrunge-video.exe"),
+            dir: PathBuf::from(r"C:\Program Files\cybergrunge-video"),
+            version: "0.39.08".to_string(),
+            elevated: false,
+            elevate_attempted: false,
+            resume_work: None,
+            cache: Some(PathBuf::from(
+                r"C:\Users\Victor Emanuel\AppData\Local\cybergrunge-video\.cgv-update-cache",
+            )),
+            cargo: None,
+            cargo_home: None,
+            rustup_home: None,
+        }
+    }
+
     #[test]
     fn cache_stays_beside_exe_when_writable() {
         let dir = Path::new(r"C:\Users\v\AppData\Local\Programs\cybergrunge-video");
@@ -913,10 +1176,14 @@ mod tests {
     }
 
     #[test]
-    fn permission_denied_elevates_instead_of_waiting() {
-        // O travamento em 5%: sem permissão não é "app aberto".
-        assert!(needs_elevation(true, &ExeProbe::PermissionDenied));
+    fn preflight_elevates_only_on_protected_dir() {
+        // Pasta protegida: eleva antes de baixar/compilar.
         assert!(needs_elevation(false, &ExeProbe::Writable));
+        assert!(needs_elevation(false, &ExeProbe::PermissionDenied));
+        // .exe com access denied sozinho NÃO eleva no pré-voo:
+        // pode ser só o app ainda fechando (bug da 0.39.07) —
+        // quem decide é a espera, depois do app sair.
+        assert!(!needs_elevation(true, &ExeProbe::PermissionDenied));
         assert!(!needs_elevation(true, &ExeProbe::Locked));
         assert!(!needs_elevation(true, &ExeProbe::Writable));
         assert_eq!(
@@ -933,9 +1200,146 @@ mod tests {
         let dir = std::env::temp_dir();
         let err = wait_for_app_exit(&dir, &tx, std::time::Duration::from_millis(300))
             .unwrap_err();
-        assert!(err.contains("não fechou"), "{err}");
+        assert!(err.msg().contains("não fechou"), "{}", err.msg());
+        assert!(matches!(err, Fail::Other(_)));
         // E avisou o progresso em vez de ficar parado em 5%.
         assert!(rx.try_iter().any(|m| matches!(m, Msg::Status(_, p) if (p - 0.05).abs() < 0.001)));
+    }
+
+    #[test]
+    fn wait_denied_persistente_vira_permission_pra_elevar() {
+        // Access denied desde o início (pode ser app fechando OU
+        // ACL): a espera NÃO desiste na hora — bug da 0.39.07 —
+        // mas no fim do prazo classifica Permission, que é o que
+        // dispara o UAC automático em run_update.
+        let (tx, _rx) = channel();
+        let started = std::time::Instant::now();
+        let err = wait_for_app_exit_with(
+            Path::new("app.exe"),
+            &tx,
+            std::time::Duration::from_millis(600),
+            std::time::Duration::from_millis(100),
+            |_| ExeProbe::PermissionDenied,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Fail::Permission { .. }), "{err:?}");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(550));
+    }
+
+    #[test]
+    fn wait_app_fechando_e_depois_denied_eleva_cedo() {
+        // App aberto (Locked) -> fechou e sobrou denied contínuo:
+        // conclui permissão após a graça, sem esperar o prazo todo.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let (tx, _rx) = channel();
+        let started = std::time::Instant::now();
+        let err = wait_for_app_exit_with(
+            Path::new("app.exe"),
+            &tx,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(100),
+            |_| {
+                if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    ExeProbe::Locked
+                } else {
+                    ExeProbe::PermissionDenied
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Fail::Permission { .. }), "{err:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn wait_app_fecha_e_libera() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let (tx, _rx) = channel();
+        // Denied enquanto fecha, depois gravável: sucesso, sem UAC.
+        wait_for_app_exit_with(
+            Path::new("app.exe"),
+            &tx,
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(100),
+            |_| {
+                if calls.fetch_add(1, Ordering::SeqCst) < 3 {
+                    ExeProbe::PermissionDenied
+                } else {
+                    ExeProbe::Writable
+                }
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn elevate_command_quotes_spaces_apostrophe_and_accent() {
+        let mut args = test_args();
+        args.exe = PathBuf::from(r"C:\Program Files\cybergrunge-video\cybergrunge-video.exe");
+        args.cache = Some(PathBuf::from(
+            r"C:\Users\João D'Ávila\AppData\Local\cybergrunge-video\.cgv-update-cache",
+        ));
+        args.resume_work = Some(PathBuf::from(r"C:\Users\João D'Ávila\cache"));
+        let me = Path::new(r"C:\Program Files\cybergrunge-video\cybergrunge-video-updater.exe");
+        let cmd = build_elevate_command(me, &args);
+        // FilePath entre aspas simples (espaço ok).
+        assert!(cmd.contains(
+            r"-FilePath 'C:\Program Files\cybergrunge-video\cybergrunge-video-updater.exe'"
+        ), "{cmd}");
+        // Cada valor do ArgumentList entre aspas duplas: sem isso
+        // "C:\Program Files\..." quebra em dois argumentos.
+        assert!(cmd.contains(
+            r#"'--exe','"C:\Program Files\cybergrunge-video\cybergrunge-video.exe"'"#
+        ), "{cmd}");
+        assert!(cmd.contains(r#"'--dir','"C:\Program Files\cybergrunge-video"'"#), "{cmd}");
+        // Apóstrofo dobrado (escape do PowerShell), acento intacto.
+        assert!(cmd.contains("João D''Ávila"), "{cmd}");
+        assert!(cmd.contains("'--elevated'"), "{cmd}");
+        assert!(cmd.contains(r#"'--resume-work','"C:\Users\João D''Ávila\cache"'"#), "{cmd}");
+        assert!(cmd.contains("-Verb RunAs"), "{cmd}");
+        assert!(cmd.contains("exit 1"), "{cmd}");
+    }
+
+    #[test]
+    fn elevate_failure_distinguishes_refusal_from_other_errors() {
+        let refused = classify_elevate_failure(
+            "Start-Process : The operation was canceled by the user. (1223)",
+        );
+        assert!(refused.contains("recusada"), "{refused}");
+        let other = classify_elevate_failure("Start-Process : Cannot find path 'x' because it does not exist.");
+        assert!(other.contains("Cannot find path"), "{other}");
+        assert!(!other.contains("recusada"), "{other}");
+    }
+
+    #[test]
+    fn io_fail_classifica_permissao_e_travado() {
+        let perm = io_fail(
+            "ctx",
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            Some(PathBuf::from("work")),
+        );
+        assert!(matches!(perm, Fail::Permission { .. }));
+        assert_eq!(perm.resume(), Some(PathBuf::from("work")));
+        let other = io_fail(
+            "ctx",
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+            None,
+        );
+        assert!(matches!(other, Fail::Other(_)));
+    }
+
+    #[test]
+    fn permission_final_message_nao_manda_aceitar_uac_que_nao_veio() {
+        let mut args = test_args();
+        args.elevated = true;
+        let m = permission_final_message(&args, "sem permissão pra trocar o .exe");
+        assert!(m.contains("mesmo como administrador"), "{m}");
+        assert!(!m.contains("precisa aceitar o UAC"), "{m}");
+        args.elevated = false;
+        let m = permission_final_message(&args, "sem permissão pra trocar o .exe");
+        assert!(m.contains("Tentar como administrador"), "{m}");
     }
 
     #[test]

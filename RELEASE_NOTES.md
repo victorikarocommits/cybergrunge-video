@@ -6,7 +6,16 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.07 — atual
+## Keylight: 0.39.08 — atual
+
+[ GERAL ]
+
+- Corrigida atualização travando em 5% pedindo um UAC que
+  nunca aparecia
+- Atualizador agora pede elevação sozinho quando falta
+  permissão, em qualquer passo
+
+### Keylight: 0.39.07
 
 [ TIMELINE ]
 

@@ -42,10 +42,10 @@ const RELEASE_NAME: &str = "Keylight";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "TIMELINE",
+        "GERAL",
         &[
-            "App aberto como administrador agora avisa que o Windows bloqueia arrastar arquivo",
-            "Botão pra reiniciar sem administrador e desmarcar a caixinha pra sempre",
+            "Corrigida atualização travando em 5% pedindo um UAC que nunca aparecia",
+            "Atualizador agora pede elevação sozinho quando falta permissão, em qualquer passo",
         ],
     ),
 ];
