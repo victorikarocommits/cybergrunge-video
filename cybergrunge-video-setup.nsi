@@ -1,6 +1,6 @@
-; cybergrunge video — instalador Windows (NSIS, v0.39.06)
+; cybergrunge video — instalador Windows (NSIS, v0.39.07)
 ; ======================================================
-; Gera o CybergrungeVideo-Setup-v0.39.06.exe: assistente de instalação,
+; Gera o CybergrungeVideo-Setup-v0.39.07.exe: assistente de instalação,
 ; pasta padrão Program Files\cybergrunge-video, atalhos no Menu Iniciar
 ; e na Área de Trabalho (todos os usuários), e desinstalador (Painel de Controle).
 ;
@@ -12,7 +12,7 @@
 ;   1. Compile o app p/ Windows: cargo build --release --target x86_64-pc-windows-gnu
 ;      (gera target\x86_64-pc-windows-gnu\release\cybergrunge-video.exe e cybergrunge-video-updater.exe)
 ;   2. Rode: makensis cybergrunge-setup.nsi
-;   3. O instalador sai em installer\CybergrungeVideo-Setup-v0.39.06.exe
+;   3. O instalador sai em installer\CybergrungeVideo-Setup-v0.39.07.exe
 ;
 ; O instalador pede administrador (UAC) logo no começo: assim dá
 ; pra instalar em Program Files ou em outro disco protegido sem
@@ -29,7 +29,7 @@
 ; traz Cargo.toml + todos os src/*.rs.
 
 !define APP_NAME "cybergrunge video"
-!define APP_VERSION "0.39.06"
+!define APP_VERSION "0.39.07"
 !define APP_PUBLISHER "Victor Ícaro"
 !define APP_URL "https://github.com/victorikarocommits/cybergrunge-video"
 !define APP_EXE "cybergrunge-video.exe"
@@ -41,7 +41,7 @@
 ${StrStr}
 
 Name "${APP_NAME} v${APP_VERSION}"
-OutFile "installer\CybergrungeVideo-Setup-v0.39.06.exe"
+OutFile "installer\CybergrungeVideo-Setup-v0.39.07.exe"
 InstallDir "$PROGRAMFILES64\cybergrunge-video"
 InstallDirRegKey HKLM "Software\cybergrunge-video" "InstallDir"
 RequestExecutionLevel admin
@@ -137,6 +137,11 @@ Section "${APP_NAME} (obrigatório)" SecMain
   ; pra não sobrar entrada duplicada no Painel de Controle.
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\cybergrunge-video"
   DeleteRegKey HKCU "Software\cybergrunge-video"
+  ; Tira a marca "executar como administrador" (RUNASADMIN) de
+  ; instalações/uso anterior: com ela, o app abre elevado e o
+  ; Windows bloqueia arrastar arquivo do Explorer pra timeline.
+  DeleteRegValue HKLM "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\${APP_EXE}"
+  DeleteRegValue HKCU "Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers" "$INSTDIR\${APP_EXE}"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 SectionEnd
 

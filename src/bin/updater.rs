@@ -29,6 +29,11 @@ use std::path::{Path, PathBuf};
 #[path = "../appdata.rs"]
 #[allow(dead_code)] // o atualizador usa só parte da lógica de pastas
 mod appdata;
+// Detecção de elevação real + limpar flag RUNASADMIN: o app nunca
+// pode voltar aberto como administrador (quebra arrastar arquivo).
+#[path = "../elevation.rs"]
+#[allow(dead_code)]
+mod elevation;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 /// Zip do código-fonte da branch main (o mesmo do update.rs).
@@ -560,6 +565,15 @@ fn copy_rs_recursive(from: &Path, to: &Path) {
 /// atravessar o UAC) — chamado na UI também, pro botão "tentar
 /// como administrador" relançar com tudo pronto.
 fn prepare_args(mut args: Args) -> Args {
+    // Elevação REAL do processo, não só a flag --elevated: se o app
+    // estava aberto como administrador, este atualizador herdou a
+    // elevação sem a flag — e relançava o app elevado de novo
+    // (arrastar arquivo bloqueado pra sempre). Detectando aqui, o
+    // relançamento volta pelo Explorer, como usuário comum, e o
+    // pré-voo não pede UAC à toa.
+    if elevation::is_elevated() {
+        args.elevated = true;
+    }
     if args.cache.is_none() {
         args.cache = Some(choose_cache_dir(
             &args.dir,
@@ -706,10 +720,15 @@ fn run_update(args: Args, tx: Sender<Msg>) {
 /// atualizador pedem UAC, na hora de trocar o .exe.
 fn launch_app(exe: &Path, elevated: bool) -> std::io::Result<()> {
     if elevated && cfg!(windows) {
-        let via_explorer = std::process::Command::new("explorer.exe").arg(exe).spawn();
-        if via_explorer.is_ok() {
+        // Limpa a flag RUNASADMIN antes: com ela marcada nas
+        // propriedades, até o lançamento pelo Explorer eleva de
+        // novo (com UAC) e o app volta administrador.
+        if elevation::relaunch_unelevated(exe).is_ok() {
             return Ok(());
         }
+        // Explorer falhou: abrir direto (elevado) é melhor que não
+        // abrir — o banner do app explica e oferece reiniciar sem
+        // administrador.
     }
     std::process::Command::new(exe).spawn().map(|_| ())
 }

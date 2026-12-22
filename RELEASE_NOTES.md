@@ -6,7 +6,16 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.06 — atual
+## Keylight: 0.39.07 — atual
+
+[ TIMELINE ]
+
+- App aberto como administrador agora avisa que o Windows
+  bloqueia arrastar arquivo
+- Botão pra reiniciar sem administrador e desmarcar a
+  caixinha pra sempre
+
+### Keylight: 0.39.06
 
 [ TIMELINE ]
 

@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod appdata;
+mod elevation;
 mod effects;
 mod export_done_sound;
 mod icon_top;
@@ -43,9 +44,8 @@ const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
         "TIMELINE",
         &[
-            "Corrigido arrastar arquivo pra timeline funcionando só às vezes",
-            "Arquivo que não entra agora avisa o motivo em vez de sumir",
-            "Soltar na timeline cai na trilha e no tempo onde soltou; pasta solta importa as mídias de dentro",
+            "App aberto como administrador agora avisa que o Windows bloqueia arrastar arquivo",
+            "Botão pra reiniciar sem administrador e desmarcar a caixinha pra sempre",
         ],
     ),
 ];
@@ -1142,6 +1142,12 @@ struct App {
     /// importação): motivo por arquivo, com botão pra fechar.
     /// Nada solto na janela some em silêncio.
     drop_alert: Option<String>,
+    /// App rodando como administrador no Windows: o Windows bloqueia
+    /// arrastar arquivo do Explorer/navegador (cursor de bloqueio,
+    /// nenhum evento chega). Banner explica e oferece reiniciar
+    /// sem administrador. Detectado no token do processo.
+    elevated: bool,
+    admin_banner_hidden: bool,
     /// Geometria da timeline no último frame desenhado, pra
     /// arquivo solto EM CIMA dela cair na trilha/tempo do mouse.
     timeline_geom: Option<TimelineGeom>,
@@ -1381,6 +1387,8 @@ impl App {
             chroma_pick: false,
             last_paint: None,
             drop_alert: None,
+            elevated: elevation::is_elevated(),
+            admin_banner_hidden: false,
             timeline_geom: None,
         };
         // Toggle ligado nas Configurações: abre direto no autosave
@@ -1925,6 +1933,28 @@ impl App {
         } else {
             self.demo_effects = preset.effects;
             self.status = format!("preset {} escolhido pro primeiro clipe", preset.name);
+        }
+    }
+
+    /// Reinicia como usuário comum: salva o autosave antes (o
+    /// projeto volta pela oferta de restauração), limpa a flag
+    /// RUNASADMIN e relança pelo Explorer. Só fecha se o relançamento
+    /// disparou; se falhar, avisa e continua aberto.
+    fn restart_unelevated(&mut self) {
+        if !self.project.clips.is_empty() {
+            if let Ok(text) = serde_json::to_string(&self.project) {
+                let _ = appdata::write_data_file(".cgv-autosave.json", &text);
+            }
+        }
+        let exe = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from("cybergrunge-video.exe"));
+        match elevation::relaunch_unelevated(&exe) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                self.drop_alert = Some(format!(
+                    "{e}\n\nFecha o app e abre ele normal (sem botão direito >                      executar como administrador). Se a caixinha \"Executar este                      programa como administrador\" estiver marcada nas propriedades                      do .exe/atalho, desmarca ela."
+                ));
+            }
         }
     }
 
@@ -3325,6 +3355,33 @@ impl App {
         // Segunda linha removida a pedido do Victor: nome/estado,
         // Mídia, áudio, formato, versão, resolução e Exportar saíram
         // daqui (formato foi pra timeline; resto vive nos menus/rail).
+        if self.elevated && !self.admin_banner_hidden {
+            egui::TopBottomPanel::top("admin-banner")
+                .frame(panel_frame(egui::Color32::from_rgb(0x33, 0x14, 0x14)))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            "⚠ O app está rodando como ADMINISTRADOR — por isso o Windows                              bloqueia arrastar áudio/vídeo do Explorer ou do navegador pra                              cá (símbolo de bloqueio, o arquivo nem chega). Não precisa de                              administrador pra usar nem pra atualizar.",
+                        );
+                        if ui
+                            .button("Reiniciar sem administrador")
+                            .on_hover_text(
+                                "fecha e reabre como usuário comum (e desmarca o                                  \"executar como administrador\" do app): arrastar volta a funcionar",
+                            )
+                            .clicked()
+                        {
+                            self.restart_unelevated();
+                        }
+                        if ui.button("Importar mídia...").clicked() {
+                            self.pick_media();
+                        }
+                        ui.label("Enquanto isso: Ctrl+V cola arquivo/caminho, e arrastar da biblioteca interna funciona.");
+                        if ui.button("Agora não").clicked() {
+                            self.admin_banner_hidden = true;
+                        }
+                    });
+                });
+        }
         if !self.ffmpeg_ok {
             egui::TopBottomPanel::top("ffmpeg-banner")
                 .frame(panel_frame(egui::Color32::from_rgb(0x2A, 0x20, 0x10)))
