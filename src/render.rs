@@ -2,7 +2,9 @@
 //! com FFmpeg, aplica os efeitos em Rust frame a frame e manda pro
 //! encoder. Formatos: MP4, WebM, GIF animado e MP3 (só áudio).
 
-use crate::effects::{blend_frames, compose_join_transition, process_clip_frame, Frame, FxState};
+use crate::effects::{
+    blend_frames, compose_join_transition, process_clip_frame_bg, Frame, FxState,
+};
 use crate::media::{decode_command, hide_console, speed_chain, tool_path, DecodeSpec};
 use crate::model::{Clip, MediaKind, Project, Transition};
 use rayon::prelude::*;
@@ -532,6 +534,7 @@ pub fn export(
     }
 
     let mut overlays = OverlayStreams::new(w, h, fps);
+    let mut chroma_bgs = ChromaBgStreams::new(w, h, fps);
     // ---- frames clipe a clipe
     let frame_bytes = (w * h * 4) as usize;
     let mut done: u64 = 0;
@@ -637,15 +640,38 @@ pub fn export(
                 }
                 frames.push(Frame { w, h, data: buf });
             }
+            // fundos do chroma do lote, em sequência (stream);
+            // o processamento dos frames segue em paralelo
+            let bg_frames: Vec<Option<Frame>> = (0..frames.len())
+                .map(|j| chroma_bgs.frame_for(clip, (k + j as u64) as f64 / fps as f64))
+                .collect();
             if stateful {
                 let local_t = k as f64 / fps as f64;
-                process_clip_frame(&mut frames[0], clip, local_t, timeline_start + local_t, &mut state);
+                process_clip_frame_bg(
+                    &mut frames[0],
+                    clip,
+                    local_t,
+                    timeline_start + local_t,
+                    &mut state,
+                    bg_frames[0].as_ref(),
+                );
             } else {
-                frames.par_iter_mut().enumerate().for_each(|(j, frame)| {
-                    let local_t = (k + j as u64) as f64 / fps as f64;
-                    let mut st = FxState::default();
-                    process_clip_frame(frame, clip, local_t, timeline_start + local_t, &mut st);
-                });
+                frames
+                    .par_iter_mut()
+                    .zip(bg_frames.par_iter())
+                    .enumerate()
+                    .for_each(|(j, (frame, bg))| {
+                        let local_t = (k + j as u64) as f64 / fps as f64;
+                        let mut st = FxState::default();
+                        process_clip_frame_bg(
+                            frame,
+                            clip,
+                            local_t,
+                            timeline_start + local_t,
+                            &mut st,
+                            bg.as_ref(),
+                        );
+                    });
             }
             for (j, frame) in frames.iter_mut().enumerate() {
                 let local_t = (k + j as u64) as f64 / fps as f64;
@@ -722,6 +748,137 @@ pub fn export(
     Ok(opts.output.clone())
 }
 
+/// Streams da mídia de fundo do Chroma Key na exportação: um
+/// decoder por clipe com fundo, avanço sequencial e loop quando
+/// o fundo é mais curto que o clipe (reabre no começo). Sem
+/// isso seria um FFmpeg novo por frame.
+struct ChromaBgStream {
+    child: std::process::Child,
+    stdout: std::process::ChildStdout,
+    /// tempo local do clipe do próximo frame a ler
+    next_local: f64,
+    last: Option<Frame>,
+    signature: String,
+}
+
+struct ChromaBgStreams {
+    streams: std::collections::HashMap<u64, ChromaBgStream>,
+    w: u32,
+    h: u32,
+    fps: u32,
+}
+
+impl ChromaBgStreams {
+    fn new(w: u32, h: u32, fps: u32) -> Self {
+        Self { streams: std::collections::HashMap::new(), w, h, fps }
+    }
+
+    fn open(&self, bg: &Clip, local: f64) -> Option<ChromaBgStream> {
+        let spec = DecodeSpec {
+            clip: bg,
+            source_start: bg.source_time_at(local),
+            source_len: None,
+            w: self.w,
+            h: self.h,
+            fps_src: self.fps as f64,
+            frames: None,
+            reverse: false,
+        };
+        let mut child = decode_command(&spec).spawn().ok()?;
+        let stdout = child.stdout.take()?;
+        Some(ChromaBgStream {
+            child,
+            stdout,
+            next_local: local,
+            last: None,
+            signature: format!(
+                "{}|{:?}|{:.3}",
+                bg.path.display(),
+                bg.kind,
+                bg.source_duration
+            ),
+        })
+    }
+
+    /// Frame do fundo no tempo local do clipe (None = sem mídia
+    /// de fundo ou arquivo ilegível; fica transparente).
+    fn frame_for(&mut self, clip: &Clip, local: f64) -> Option<Frame> {
+        let bg = clip.chroma_bg_clip()?;
+        let signature = format!(
+            "{}|{:?}|{:.3}",
+            bg.path.display(),
+            bg.kind,
+            bg.source_duration
+        );
+        let stale = match self.streams.get(&clip.id) {
+            Some(st) => st.signature != signature || local < st.next_local - 1.0,
+            None => true,
+        };
+        if stale {
+            if let Some(mut old) = self.streams.remove(&clip.id) {
+                let _ = old.child.kill();
+                let _ = old.child.wait();
+            }
+            let stream = self.open(&bg, local)?;
+            self.streams.insert(clip.id, stream);
+        }
+        let frame_bytes = (self.w * self.h * 4) as usize;
+        let stream = self.streams.get_mut(&clip.id)?;
+        let mut restarts = 0;
+        while stream.next_local <= local + 0.001 {
+            let mut buf = vec![0u8; frame_bytes];
+            match stream.stdout.read_exact(&mut buf) {
+                Ok(()) => {
+                    stream.last = Some(Frame { w: self.w, h: self.h, data: buf });
+                    stream.next_local += 1.0 / self.fps as f64;
+                }
+                Err(_) => {
+                    // fundo acabou antes do clipe: loop (reabre no
+                    // começo); imagem/GIF já vêm em loop do decoder
+                    let repeats =
+                        matches!(bg.kind, MediaKind::Video | MediaKind::Gif);
+                    if !repeats || restarts >= 3 {
+                        break;
+                    }
+                    restarts += 1;
+                    let _ = stream.child.kill();
+                    let _ = stream.child.wait();
+                    let spec = DecodeSpec {
+                        clip: &bg,
+                        source_start: 0.0,
+                        source_len: None,
+                        w: self.w,
+                        h: self.h,
+                        fps_src: self.fps as f64,
+                        frames: None,
+                        reverse: false,
+                    };
+                    match decode_command(&spec).spawn() {
+                        Ok(mut child) => match child.stdout.take() {
+                            Some(stdout) => {
+                                stream.stdout = stdout;
+                                stream.child = child;
+                            }
+                            None => break,
+                        },
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        stream.last.clone()
+    }
+}
+
+impl Drop for ChromaBgStreams {
+    fn drop(&mut self) {
+        for (_, mut s) in self.streams.drain() {
+            let _ = s.child.kill();
+            let _ = s.child.wait();
+        }
+    }
+}
+
 /// Stream do fim do clipe anterior pra transição de junção:
 /// decodifica sequencialmente o trecho final dele (a janela da
 /// transição) e processa igual ao clipe original.
@@ -737,6 +894,7 @@ struct JoinStream {
     h: u32,
     fps: u32,
     last: Option<Frame>,
+    bgs: ChromaBgStreams,
 }
 
 impl JoinStream {
@@ -765,6 +923,7 @@ impl JoinStream {
             h,
             fps,
             last: None,
+            bgs: ChromaBgStreams::new(w, h, fps),
         })
     }
 
@@ -787,12 +946,14 @@ impl JoinStream {
         }
         let mut frame = self.last.clone()?;
         let prev_local = target.min(self.prev.duration());
-        process_clip_frame(
+        let bg = self.bgs.frame_for(&self.prev.clone(), prev_local);
+        process_clip_frame_bg(
             &mut frame,
             &self.prev,
             prev_local,
             timeline_start - self.dur + local_t,
             &mut self.state,
+            bg.as_ref(),
         );
         Some(frame)
     }
@@ -818,6 +979,7 @@ struct OverlayStream {
 
 struct OverlayStreams {
     streams: std::collections::HashMap<u64, OverlayStream>,
+    bgs: ChromaBgStreams,
     w: u32,
     h: u32,
     fps: u32,
@@ -825,7 +987,13 @@ struct OverlayStreams {
 
 impl OverlayStreams {
     fn new(w: u32, h: u32, fps: u32) -> Self {
-        Self { streams: std::collections::HashMap::new(), w, h, fps }
+        Self {
+            streams: std::collections::HashMap::new(),
+            bgs: ChromaBgStreams::new(w, h, fps),
+            w,
+            h,
+            fps,
+        }
     }
 
     fn composite(&mut self, project: &Project, frame: &mut Frame, t: f64) {
@@ -919,7 +1087,8 @@ impl OverlayStreams {
             }
             if let Some(last) = &stream.last {
                 let mut over = last.clone();
-                process_clip_frame(&mut over, clip, local, t, &mut stream.state);
+                let bg = self.bgs.frame_for(clip, local);
+                process_clip_frame_bg(&mut over, clip, local, t, &mut stream.state, bg.as_ref());
                 blend_frames(frame, &over, clip.blend, clip.opacity, (t * 24.0) as i64);
             }
         }

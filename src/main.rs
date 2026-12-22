@@ -22,7 +22,7 @@ use icons::{draw_lucide, LIcon};
 use media::{AudioPreview, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
 use model::{
     fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
-    BratMode, FitMode, MediaKind, Project, TextAnim, TextPos, TextPreset, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
+    BratMode, ChromaBgMode, FitMode, MediaKind, Project, TextAnim, TextPos, TextPreset, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
 };
 use render::{ExportFormat, ExportMsg, ExportOpts};
 use std::collections::HashMap;
@@ -43,7 +43,12 @@ const RELEASE_NAME: &str = "Keylight";
 /// Notas da versão por categoria, estilo Counter-Strike:
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
-    ("INTERFACE", &["Novo ícone do aplicativo"]),
+    (
+        "EFEITOS",
+        &[
+            "Chroma Key com fundo no painel direito: transparente, mídia ou cor sólida",
+        ],
+    ),
 ];
 
 /// Preferências da interface que sobrevivem entre aberturas:
@@ -1121,6 +1126,27 @@ enum DragKind {
 }
 
 /// Nome da trilha pelo número guardado no clipe.
+/// Frame da mídia de fundo do Chroma Key na prévia: vem do
+/// stream (cache dos overlays, chave = id do fundo); sem cache
+/// ainda (pausado/seek), extrai um frame só e guarda.
+fn chroma_bg_frame(
+    cache: &mut HashMap<u64, (i64, Frame)>,
+    clip: &Clip,
+    local: f64,
+    w: u32,
+    h: u32,
+) -> Option<Frame> {
+    let bg = clip.chroma_bg_clip()?;
+    if let Some((_, f)) = cache.get(&bg.id) {
+        if f.w == w && f.h == h {
+            return Some(f.clone());
+        }
+    }
+    let f = media::extract_frame(&bg, local, w, h)?;
+    cache.insert(bg.id, ((local * 30.0) as i64, f.clone()));
+    Some(f)
+}
+
 fn track_name(track: u8) -> &'static str {
     ["V1", "V2", "V3", "A2", "A3"].get(track as usize).copied().unwrap_or("V1")
 }
@@ -2784,6 +2810,31 @@ impl App {
         );
     }
 
+    /// Liga o stream da mídia de fundo do Chroma Key de um clipe
+    /// (chave própria nos mapas de overlay: id com bit alto).
+    fn start_chroma_bg_preview(&mut self, clip: &Clip, local: f64, timeline_start: f64, w: u32, h: u32) {
+        let Some(bg) = clip.chroma_bg_clip() else { return };
+        let key = bg.id;
+        let preview = self
+            .overlay_previews
+            .entry(key)
+            .or_insert_with(media::spawn_preview);
+        let gen = self.overlay_gens.entry(key).or_insert(0);
+        *gen += 1;
+        let gen = *gen;
+        let source_start = bg.source_time_at(local);
+        let _ = preview.cmd_tx.send(PreviewCmd::Start {
+            gen,
+            clip: bg,
+            source_start,
+            local_start: local,
+            timeline_start,
+            w,
+            h,
+            playing: self.playing,
+        });
+    }
+
     fn seek(&mut self, t: f64) {
         self.fx_state.reset();
         self.fx_state_before.reset();
@@ -2812,7 +2863,7 @@ impl App {
         let source_start = clip.source_time_at(local);
         let _ = self.preview.cmd_tx.send(PreviewCmd::Start {
             gen,
-            clip,
+            clip: clip.clone(),
             source_start,
             local_start: local,
             timeline_start: start,
@@ -2820,6 +2871,7 @@ impl App {
             h,
             playing: self.playing,
         });
+        self.start_chroma_bg_preview(&clip, local, start, w, h);
         // camadas V2/V3: stream próprio pra não congelar
         for idx in self.project.overlays_at(self.playhead) {
             let oclip = self.project.clips[idx].clone();
@@ -2842,6 +2894,7 @@ impl App {
                 h,
                 playing: self.playing,
             });
+            self.start_chroma_bg_preview(&oclip, olocal, oclip.start_time, w, h);
         }
     }
 
@@ -3082,12 +3135,24 @@ impl App {
                 }
                 // camada que entra no meio: liga o stream dela;
                 // camada que saiu: desliga pra poder religar depois
-                let active: Vec<u64> = self
+                let mut active: Vec<u64> = self
                     .project
                     .overlays_at(self.playhead)
                     .iter()
                     .map(|&i| self.project.clips[i].id)
                     .collect();
+                // streams de fundo do chroma (base + overlays)
+                // também estão ativos: não desligar como stale
+                if let Some((bidx, _, _)) = self.project.clip_at(self.playhead) {
+                    if let Some(bg) = self.project.clips[bidx].chroma_bg_clip() {
+                        active.push(bg.id);
+                    }
+                }
+                for &i in &self.project.overlays_at(self.playhead) {
+                    if let Some(bg) = self.project.clips[i].chroma_bg_clip() {
+                        active.push(bg.id);
+                    }
+                }
                 let stale: Vec<u64> = self
                     .overlay_previews
                     .keys()
@@ -3260,6 +3325,9 @@ impl App {
             format!("{:?}", clip.transition).hash(&mut hasher);
             ((clip.transition_dur * 100.0) as i32).hash(&mut hasher);
             clip.text_transparent_bg.hash(&mut hasher);
+            format!("{:?}", clip.chroma_bg_mode).hash(&mut hasher);
+            clip.chroma_bg_path.hash(&mut hasher);
+            clip.chroma_bg_color.hash(&mut hasher);
             format!("{:?}", clip.brat_mode).hash(&mut hasher);
             format!("{:?}", clip.brat_curve).hash(&mut hasher);
             // camadas V2/V3 ativas: editar o clipe de texto (ou
@@ -3284,6 +3352,16 @@ impl App {
                 ((o.start_time * 100.0) as i32).hash(&mut hasher);
                 ((o.duration() * 100.0) as i32).hash(&mut hasher);
                 o.effects.len().hash(&mut hasher);
+                format!("{:?}", o.chroma_bg_mode).hash(&mut hasher);
+                o.chroma_bg_path.hash(&mut hasher);
+                o.chroma_bg_color.hash(&mut hasher);
+                for e in &o.effects {
+                    (e.intensity as i32).hash(&mut hasher);
+                    e.enabled.hash(&mut hasher);
+                    for p in e.params {
+                        (p as i32).hash(&mut hasher);
+                    }
+                }
                 o.mask_shape.hash(&mut hasher);
                 ((o.mask_size * 100.0) as i32).hash(&mut hasher);
             }
@@ -3307,7 +3385,15 @@ impl App {
             self.fx_state = self.fx_state_before.clone();
         }
         let mut frame = raw.clone();
-        effects::process_clip_frame(&mut frame, &clip, *local_t, *timeline_t + self.fx_time_offset, &mut self.fx_state);
+        let base_bg = chroma_bg_frame(&mut self.overlay_cache, &clip, *local_t, frame.w, frame.h);
+        effects::process_clip_frame_bg(
+            &mut frame,
+            &clip,
+            *local_t,
+            *timeline_t + self.fx_time_offset,
+            &mut self.fx_state,
+            base_bg.as_ref(),
+        );
         // transição de junção com o clipe anterior da V1
         if let Some(idx) = self.project.clips.iter().position(|c| c.id == clip.id) {
             if let Some(progress) = self.project.join_transition_progress(idx, *local_t) {
@@ -3331,12 +3417,20 @@ impl App {
                     });
                     if let Some(mut prev_frame) = prev_frame {
                         let mut st = effects::FxState::default();
-                        effects::process_clip_frame(
+                        let prev_bg = chroma_bg_frame(
+                            &mut self.overlay_cache,
+                            &prev,
+                            prev_local,
+                            prev_frame.w,
+                            prev_frame.h,
+                        );
+                        effects::process_clip_frame_bg(
                             &mut prev_frame,
                             &prev,
                             prev_local,
                             *timeline_t - dur + *local_t + self.fx_time_offset,
                             &mut st,
+                            prev_bg.as_ref(),
                         );
                         effects::compose_join_transition(
                             &mut frame,
@@ -3377,7 +3471,16 @@ impl App {
                     }
                 }
                 let mut st = effects::FxState::default();
-                effects::process_clip_frame(&mut over, &oclip, local, t + self.fx_time_offset, &mut st);
+                let over_bg =
+                    chroma_bg_frame(&mut self.overlay_cache, &oclip, local, over.w, over.h);
+                effects::process_clip_frame_bg(
+                    &mut over,
+                    &oclip,
+                    local,
+                    t + self.fx_time_offset,
+                    &mut st,
+                    over_bg.as_ref(),
+                );
                 let mode = match self.blend_preview {
                     Some((i, m)) if i == idx => m,
                     _ => oclip.blend,
@@ -6242,6 +6345,169 @@ impl App {
                     } // fim aba INSPECTOR
                     if self.right_tab != 1 {
                         return;
+                    }
+                    // ---------- CHROMA KEY: o que vai atrás do recorte
+                    ui.separator();
+                    section(ui, "CHROMA KEY");
+                    {
+                        let chroma_idx = self.project.clips[sel]
+                            .effects
+                            .iter()
+                            .position(|e| e.kind == EffectKind::ChromaKey);
+                        match chroma_idx {
+                            None => {
+                                ui.label("recorta a cor de fundo (tela verde/azul) e coloca outra mídia, uma cor ou transparência atrás");
+                                if ui.button("Adicionar Chroma Key").clicked() {
+                                    self.snapshot();
+                                    self.project.clips[sel].add_effect(EffectKind::ChromaKey);
+                                    self.status = "Chroma Key na pilha — escolhe o fundo aqui em cima".into();
+                                }
+                            }
+                            Some(ci) => {
+                                let mut pending_mode: Option<ChromaBgMode> = None;
+                                let mut pick_bg = false;
+                                let mut remove_bg = false;
+                                let mut pick_color = false;
+                                {
+                                    let clip = &mut self.project.clips[sel];
+                                    if !clip.effects[ci].enabled {
+                                        ui.label(egui::RichText::new("efeito desligado na pilha — liga o checkbox dele aqui embaixo").small().color(muted()));
+                                    }
+                                    ui.label("atrás do recorte vai:");
+                                    for mode in [
+                                        ChromaBgMode::Transparent,
+                                        ChromaBgMode::Media,
+                                        ChromaBgMode::Color,
+                                    ] {
+                                        if ui.radio(clip.chroma_bg_mode == mode, mode.label()).clicked()
+                                            && clip.chroma_bg_mode != mode
+                                        {
+                                            pending_mode = Some(mode);
+                                        }
+                                    }
+                                    match clip.chroma_bg_mode {
+                                        ChromaBgMode::Transparent => {
+                                            ui.label(egui::RichText::new("mostra a camada de baixo (V1 atrás da V2/V3)").small().color(muted()));
+                                        }
+                                        ChromaBgMode::Media => {
+                                            if clip.chroma_bg_path.as_os_str().is_empty() {
+                                                ui.label("nenhuma mídia ainda");
+                                            } else {
+                                                ui.label(format!(
+                                                    "fundo: {} ({})",
+                                                    clip.chroma_bg_path
+                                                        .file_name()
+                                                        .map(|n| n.to_string_lossy().into_owned())
+                                                        .unwrap_or_default(),
+                                                    clip.chroma_bg_kind.label()
+                                                ));
+                                                ui.label(egui::RichText::new("vídeo/GIF mais curto que o clipe repete em loop").small().color(muted()));
+                                            }
+                                            ui.horizontal_wrapped(|ui| {
+                                                let label = if clip.chroma_bg_path.as_os_str().is_empty() {
+                                                    "Adicionar mídia de fundo..."
+                                                } else {
+                                                    "Trocar mídia..."
+                                                };
+                                                if ui.button(label).clicked() {
+                                                    pick_bg = true;
+                                                }
+                                                if !clip.chroma_bg_path.as_os_str().is_empty()
+                                                    && ui.button("Remover mídia").clicked()
+                                                {
+                                                    remove_bg = true;
+                                                }
+                                            });
+                                        }
+                                        ChromaBgMode::Color => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Cor do fundo");
+                                                ui.color_edit_button_srgb(&mut clip.chroma_bg_color);
+                                            });
+                                        }
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("Conta-gotas: pegar cor na prévia").clicked() {
+                                            pick_color = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Tolerância");
+                                        ui.add(egui::Slider::new(&mut clip.effects[ci].params[1], 0.0..=100.0).suffix("%"));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Suavidade");
+                                        ui.add(egui::Slider::new(&mut clip.effects[ci].params[2], 0.0..=100.0).suffix("%"));
+                                    });
+                                }
+                                if pick_color {
+                                    self.chroma_pick = true;
+                                    self.status = "clica na cor que some, direto na prévia".into();
+                                }
+                                if let Some(mode) = pending_mode {
+                                    self.snapshot();
+                                    self.project.clips[sel].chroma_bg_mode = mode;
+                                    self.status = format!("fundo do chroma: {}", mode.label());
+                                    if mode == ChromaBgMode::Media
+                                        && self.project.clips[sel].chroma_bg_path.as_os_str().is_empty()
+                                    {
+                                        pick_bg = true;
+                                    }
+                                    self.start_preview();
+                                }
+                                if remove_bg {
+                                    self.snapshot();
+                                    let clip = &mut self.project.clips[sel];
+                                    clip.chroma_bg_path = PathBuf::new();
+                                    clip.chroma_bg_duration = 0.0;
+                                    clip.chroma_bg_mode = ChromaBgMode::Transparent;
+                                    self.status = "mídia de fundo removida — chroma transparente".into();
+                                    self.start_preview();
+                                }
+                                if pick_bg {
+                                    let mut exts: Vec<&str> = Vec::new();
+                                    exts.extend(VIDEO_EXTS);
+                                    exts.extend(IMAGE_EXTS);
+                                    exts.push("gif");
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Mídia de fundo (vídeo/imagem/GIF)", &exts)
+                                        .add_filter("Vídeo", VIDEO_EXTS)
+                                        .add_filter("Imagem e GIF", IMAGE_EXTS)
+                                        .pick_file()
+                                    {
+                                        match media::probe(&path) {
+                                            Ok(info) if matches!(info.kind, MediaKind::Video | MediaKind::Image | MediaKind::Gif) => {
+                                                self.snapshot();
+                                                // stream/cache do fundo velho sai
+                                                let key = self.project.clips[sel].id | (1u64 << 63);
+                                                if let Some(p) = self.overlay_previews.remove(&key) {
+                                                    let _ = p.cmd_tx.send(PreviewCmd::Stop);
+                                                }
+                                                self.overlay_cache.remove(&key);
+                                                let clip = &mut self.project.clips[sel];
+                                                clip.chroma_bg_path = path.clone();
+                                                clip.chroma_bg_kind = info.kind;
+                                                clip.chroma_bg_duration = info.duration;
+                                                clip.chroma_bg_mode = ChromaBgMode::Media;
+                                                self.status = format!(
+                                                    "fundo do chroma: {}",
+                                                    path.file_name()
+                                                        .map(|n| n.to_string_lossy().into_owned())
+                                                        .unwrap_or_default()
+                                                );
+                                                self.start_preview();
+                                            }
+                                            Ok(_) => {
+                                                self.status = "fundo do chroma tem que ser vídeo, imagem ou GIF".into();
+                                            }
+                                            Err(e) => {
+                                                self.status = e;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     // ---------- pilha de efeitos
                     ui.separator();

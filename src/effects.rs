@@ -3,8 +3,8 @@
 
 use crate::font;
 use crate::model::{
-    BlendMode, Clip, EffectInstance, EffectKind, MediaKind, TextAnim, TextPos, TextPreset,
-    Transition,
+    BlendMode, ChromaBgMode, Clip, EffectInstance, EffectKind, MediaKind, TextAnim, TextPos,
+    TextPreset, Transition,
 };
 use std::collections::VecDeque;
 use rayon::prelude::*;
@@ -543,12 +543,83 @@ fn brat_wrap(text: &str, frame_w: u32, size: f32) -> (String, f32) {
     (lines.join("\n"), sz)
 }
 
+/// Compõe o fundo do Chroma Key atrás do recorte: onde o
+/// chroma deixou transparente (alpha baixo) entra a mídia de
+/// fundo (frame já decodificado no tamanho do canvas) ou a cor
+/// sólida; onde a pessoa ficou, ela manda. Transparente não
+/// mexe — a camada de baixo aparece na composição de trilhas.
+/// Sem frame de mídia (arquivo sumiu), fica transparente.
+pub fn composite_chroma_background(frame: &mut Frame, clip: &Clip, bg: Option<&Frame>) {
+    if !clip.has_effect(EffectKind::ChromaKey) {
+        return;
+    }
+    match clip.chroma_bg_mode {
+        ChromaBgMode::Transparent => {}
+        ChromaBgMode::Color => {
+            let c = clip.chroma_bg_color;
+            for px in frame.data.chunks_exact_mut(4) {
+                let a = px[3] as f32 / 255.0;
+                if a < 0.999 {
+                    for i in 0..3 {
+                        px[i] = clamp255(px[i] as f32 * a + c[i] as f32 * (1.0 - a));
+                    }
+                    px[3] = 255;
+                }
+            }
+        }
+        ChromaBgMode::Media => {
+            let Some(bg) = bg else { return };
+            if bg.w == 0 || bg.h == 0 {
+                return;
+            }
+            let (w, h) = (frame.w, frame.h);
+            frame
+                .data
+                .par_chunks_mut((w * 4) as usize)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    // fundo em outro tamanho: amostra proporcional
+                    let by = ((y as u32 * bg.h) / h.max(1)).min(bg.h - 1);
+                    for x in 0..w {
+                        let i = (x * 4) as usize;
+                        let a = row[i + 3] as f32 / 255.0;
+                        if a < 0.999 {
+                            let bx = ((x * bg.w) / w.max(1)).min(bg.w - 1);
+                            let bi = ((by * bg.w + bx) * 4) as usize;
+                            for c in 0..3 {
+                                row[i + c] = clamp255(
+                                    row[i + c] as f32 * a
+                                        + bg.data[bi + c] as f32 * (1.0 - a),
+                                );
+                            }
+                            row[i + 3] = 255;
+                        }
+                    }
+                });
+        }
+    }
+}
+
 pub fn process_clip_frame(
     frame: &mut Frame,
     clip: &Clip,
     local_t: f64,
     timeline_t: f64,
     state: &mut FxState,
+) {
+    process_clip_frame_bg(frame, clip, local_t, timeline_t, state, None)
+}
+
+/// Igual ao process_clip_frame, com o frame da mídia de fundo
+/// do Chroma Key (prévia e exportação decodificam o fundo em
+/// stream e passam aqui; cor sólida não precisa de frame).
+pub fn process_clip_frame_bg(
+    frame: &mut Frame,
+    clip: &Clip,
+    local_t: f64,
+    timeline_t: f64,
+    state: &mut FxState,
+    chroma_bg: Option<&Frame>,
 ) {
     // visualizer desenhado em Rust substitui o frame do FFmpeg
     // (prévia e exportação passam por aqui)
@@ -617,6 +688,9 @@ pub fn process_clip_frame(
     }
     if !is_text {
         apply_effects(frame, &clip.effects, timeline_t, state);
+        // fundo do chroma atrás do recorte (antes de transição,
+        // fade, máscara e texto, que valem pra composição toda)
+        composite_chroma_background(frame, clip, chroma_bg);
     }
 
     // transição de entrada (início do clipe, duração ajustável;
@@ -3596,6 +3670,60 @@ mod tests {
         blend_frames(&mut base, &over, BlendMode::Normal, 1.0, 0);
         assert_eq!(&base.data[0..3], &[0, 0, 220]);
         assert_eq!(&base.data[red..red + 3], &[220, 30, 30]);
+    }
+
+    #[test]
+    fn chroma_background_media_and_color() {
+        // verde com quadrado vermelho no meio (a "pessoa")
+        let mk = || {
+            let mut f = Frame::new(16, 16);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let i = ((y * 16 + x) * 4) as usize;
+                    let px = if (4..12).contains(&x) && (4..12).contains(&y) {
+                        [220, 30, 30, 255]
+                    } else {
+                        [0, 200, 0, 255]
+                    };
+                    f.data[i..i + 4].copy_from_slice(&px);
+                }
+            }
+            f
+        };
+        let center = ((8 * 16 + 8) * 4) as usize;
+        // mídia de fundo azul atrás do recorte
+        let mut clip = crate::model::Clip::new(1, std::path::PathBuf::from("x.mp4"), crate::model::MediaKind::Video, 5.0, 16, 16, false);
+        clip.add_effect(EffectKind::ChromaKey);
+        clip.chroma_bg_mode = ChromaBgMode::Media;
+        clip.chroma_bg_path = std::path::PathBuf::from("fundo.png");
+        let mut bg = Frame::new(16, 16);
+        for px in bg.data.chunks_exact_mut(4) { px.copy_from_slice(&[0, 0, 220, 255]); }
+        let mut f = mk();
+        process_clip_frame_bg(&mut f, &clip, 0.0, 0.0, &mut FxState::default(), Some(&bg));
+        assert_eq!(&f.data[0..4], &[0, 0, 220, 255], "fundo de mídia onde era verde");
+        assert_eq!(&f.data[center..center + 4], &[220, 30, 30, 255], "pessoa fica");
+        // cor sólida sem frame nenhum
+        clip.chroma_bg_mode = ChromaBgMode::Color;
+        clip.chroma_bg_color = [10, 20, 30];
+        let mut f = mk();
+        process_clip_frame(&mut f, &clip, 0.0, 0.0, &mut FxState::default());
+        assert_eq!(&f.data[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&f.data[center..center + 4], &[220, 30, 30, 255]);
+        // transparente: comportamento de sempre (alpha 0)
+        clip.chroma_bg_mode = ChromaBgMode::Transparent;
+        let mut f = mk();
+        process_clip_frame_bg(&mut f, &clip, 0.0, 0.0, &mut FxState::default(), Some(&bg));
+        assert_eq!(f.data[3], 0);
+        // mídia escolhida mas frame faltando: não inventa fundo
+        clip.chroma_bg_mode = ChromaBgMode::Media;
+        let mut f = mk();
+        process_clip_frame(&mut f, &clip, 0.0, 0.0, &mut FxState::default());
+        assert_eq!(f.data[3], 0);
+        // projeto antigo (sem os campos) abre transparente
+        let old = r#"{"id":1,"path":"x.mp4","name":"x","source_duration":5.0,"source_w":16,"source_h":16,"has_audio":false,"in_sec":0.0,"out_sec":5.0}"#;
+        let clip: crate::model::Clip = serde_json::from_str(old).unwrap();
+        assert_eq!(clip.chroma_bg_mode, ChromaBgMode::Transparent);
+        assert!(clip.chroma_bg_clip().is_none());
     }
 
     #[test]

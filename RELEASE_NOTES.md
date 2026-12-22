@@ -6,7 +6,14 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Keylight: 0.39.12 — atual
+## Keylight: 0.39.13 — atual
+
+[ EFEITOS ]
+
+- Chroma Key com fundo no painel direito: transparente,
+  mídia ou cor sólida
+
+### Keylight: 0.39.12
 
 [ INTERFACE ]
 

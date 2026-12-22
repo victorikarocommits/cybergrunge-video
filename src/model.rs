@@ -361,6 +361,31 @@ impl BratMode {
     }
 }
 
+/// O que aparece atrás do recorte do Chroma Key (painel direito,
+/// seção CHROMA KEY): transparente mostra a camada de baixo;
+/// mídia preenche atrás da pessoa recortada (vídeo curto repete
+/// em loop); cor sólida idem, sem arquivo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+pub enum ChromaBgMode {
+    #[default]
+    Transparent,
+    Media,
+    Color,
+}
+impl ChromaBgMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Transparent => "Transparente (camada de baixo)",
+            Self::Media => "Mídia de fundo",
+            Self::Color => "Cor sólida",
+        }
+    }
+}
+
+fn default_chroma_bg_color() -> [u8; 3] {
+    [168, 85, 247] // roxo elétrico do manual
+}
+
 /// Velocidade das palavras do Brat no progresso x (0..1) pela
 /// curva de automação: pontos [x, velocidade 0..3] ordenados,
 /// interpolação linear, fora dos pontos segura o valor da ponta.
@@ -1056,6 +1081,21 @@ pub struct Clip {
     /// false = manter pitch (atempo), o comportamento clássico.
     #[serde(default)]
     pub pitch_follow: bool,
+    /// Fundo do Chroma Key: o que entra atrás do recorte.
+    /// Projeto antigo abre transparente, como sempre foi.
+    #[serde(default)]
+    pub chroma_bg_mode: ChromaBgMode,
+    /// Arquivo da mídia de fundo (imagem/vídeo/GIF).
+    #[serde(default)]
+    pub chroma_bg_path: PathBuf,
+    #[serde(default)]
+    pub chroma_bg_kind: MediaKind,
+    /// Duração da mídia de fundo (loop quando é mais curta
+    /// que o clipe). 0 = imagem/estática.
+    #[serde(default)]
+    pub chroma_bg_duration: f64,
+    #[serde(default = "default_chroma_bg_color")]
+    pub chroma_bg_color: [u8; 3],
 }
 
 impl Clip {
@@ -1152,6 +1192,11 @@ impl Clip {
             link_id: 0,
             loop_phase: 0.0,
             pitch_follow: false,
+            chroma_bg_mode: ChromaBgMode::Transparent,
+            chroma_bg_path: PathBuf::new(),
+            chroma_bg_kind: MediaKind::Video,
+            chroma_bg_duration: 0.0,
+            chroma_bg_color: default_chroma_bg_color(),
         }
     }
     /// Clipe de texto de um gerador: nasce na trilha sobreposta
@@ -1360,6 +1405,42 @@ impl Clip {
         other.mask_shape = self.mask_shape;
         other.mask_size = self.mask_size;
         other.mask_feather = self.mask_feather;
+        other.chroma_bg_mode = self.chroma_bg_mode;
+        other.chroma_bg_path = self.chroma_bg_path.clone();
+        other.chroma_bg_kind = self.chroma_bg_kind;
+        other.chroma_bg_duration = self.chroma_bg_duration;
+        other.chroma_bg_color = self.chroma_bg_color;
+    }
+    /// Clipe sintético da mídia de fundo do Chroma Key, pra
+    /// decodificar igual a qualquer mídia (prévia/exportação).
+    /// Vídeo/GIF mais curto que o clipe repete em loop: a
+    /// "fonte" é a mídia e o trecho estica além dela.
+    pub fn chroma_bg_clip(&self) -> Option<Clip> {
+        if self.chroma_bg_mode != ChromaBgMode::Media
+            || self.chroma_bg_path.as_os_str().is_empty()
+            || !self.has_effect(EffectKind::ChromaKey)
+        {
+            return None;
+        }
+        let dur = self.chroma_bg_duration;
+        let mut bg = Clip::new(
+            self.id | (1u64 << 63),
+            self.chroma_bg_path.clone(),
+            self.chroma_bg_kind,
+            dur,
+            self.source_w.max(16),
+            self.source_h.max(16),
+            false,
+        );
+        bg.fit = FitMode::Fill;
+        if matches!(self.chroma_bg_kind, MediaKind::Video | MediaKind::Gif) && dur > 0.05 {
+            bg.source_duration = dur;
+            bg.in_sec = 0.0;
+            // estica além da fonte: loop_segment_len/is_looping
+            // fazem o tempo dar wrap e os streams reabrirem
+            bg.out_sec = dur + self.duration() + 1.0;
+        }
+        Some(bg)
     }
     pub fn has_effect(&self, kind: EffectKind) -> bool {
         self.effects.iter().any(|e| e.kind == kind && e.enabled)
