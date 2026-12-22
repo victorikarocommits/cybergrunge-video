@@ -2130,9 +2130,9 @@ pub fn detect_silences(
     path: &Path,
     start: f64,
     len: f64,
-    threshold_db: f32,
+    threshold_db: Option<f32>,
     min_dur: f64,
-) -> Result<Vec<(f64, f64)>, String> {
+) -> Result<(Vec<(f64, f64)>, f32), String> {
     let mut cmd = Command::new(tool_path("ffmpeg"));
     cmd.args(["-v", "error", "-ss", &format!("{start:.3}"), "-t", &format!("{len:.3}"), "-i"])
         .arg(path)
@@ -2147,7 +2147,31 @@ pub fn detect_silences(
         .chunks_exact(2)
         .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
         .collect();
-    Ok(silences_from_pcm(&samples, 22050.0, threshold_db, min_dur))
+    let used = threshold_db.unwrap_or_else(|| auto_threshold_db(&samples, 22050.0));
+    Ok((silences_from_pcm(&samples, 22050.0, used, min_dur), used))
+}
+
+/// Limiar automático: piso de ruído = percentil 10 do RMS
+/// (janelas de 10ms), fala = percentil 90; limiar fica 12 dB
+/// acima do ruído, sem passar de 12 dB abaixo da fala.
+pub fn auto_threshold_db(samples: &[f32], sr: f64) -> f32 {
+    let win = ((sr * 0.01) as usize).max(1);
+    let mut dbs: Vec<f32> = samples
+        .chunks(win)
+        .filter(|seg| seg.len() == win)
+        .map(|seg| {
+            let rms = (seg.iter().map(|x| x * x).sum::<f32>() / win as f32).sqrt();
+            20.0 * rms.max(1e-6).log10()
+        })
+        .collect();
+    if dbs.is_empty() {
+        return -40.0;
+    }
+    dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pct = |p: f32| dbs[((dbs.len() - 1) as f32 * p) as usize];
+    let noise = pct(0.10);
+    let speech = pct(0.90);
+    (noise + 12.0).min(speech - 12.0).clamp(-60.0, -20.0)
 }
 
 /// Núcleo puro da detecção: janelas de 10ms, RMS em dBFS abaixo

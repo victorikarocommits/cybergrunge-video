@@ -44,25 +44,10 @@ const RELEASE_NAME: &str = "Cozygrade";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "EFEITOS",
-        &["Adicionado Copy Color Grading: copia a coloração de qualquer imagem de referência pro vídeo"],
-    ),
-    (
         "TIMELINE",
         &[
-            "Adicionada Edição Dinâmica: corta pausas e silêncios longos automaticamente",
-            "Removido botão EFEITOS do painel esquerdo (efeitos ficam no painel direito)",
-        ],
-    ),
-    (
-        "TEMAS",
-        &["Adicionados 5 temas Cozygrade quentes e aconchegantes"],
-    ),
-    (
-        "GERAL",
-        &[
-            "Novidades da atualização grande separadas das novidades da versão nas Configurações",
-            "Autosave automático ligado por padrão",
+            "Corrigida Edição Dinâmica cortando só o vídeo: áudio corta junto",
+            "Limiar do silêncio Auto e folga zero por padrão na Edição Dinâmica",
         ],
     ),
 ];
@@ -1541,12 +1526,14 @@ struct App {
     /// Edição Dinâmica: limiar de silêncio (dB), pausa mínima (s)
     /// e folga mantida nas pontas de cada corte (s).
     dyn_threshold_db: f32,
+    dyn_auto_threshold: bool,
+    dyn_auto_value: Option<f32>,
     dyn_min_silence: f64,
     dyn_padding: f64,
     /// Resultado da análise: (id do clipe, pausas em tempo local
     /// do clipe) aguardando aplicar.
     dyn_analysis: Option<(u64, Vec<(f64, f64)>)>,
-    dyn_rx: Option<Receiver<Result<(u64, Vec<(f64, f64)>), String>>>,
+    dyn_rx: Option<Receiver<Result<(u64, Vec<(f64, f64)>, f32), String>>>,
     play_rate: f64,
     user_presets: Vec<UserPreset>,
     preset_name: String,
@@ -1858,8 +1845,10 @@ impl App {
             beat_bpm: 0.0,
             beat_rx: None,
             dyn_threshold_db: -40.0,
+            dyn_auto_threshold: true,
+            dyn_auto_value: None,
             dyn_min_silence: 3.0,
-            dyn_padding: 0.2,
+            dyn_padding: 0.0,
             dyn_analysis: None,
             dyn_rx: None,
             play_rate: 1.0,
@@ -2339,7 +2328,14 @@ impl App {
             .filter(|&i| {
                 i < self.project.clips.len()
                     && (self.project.clips[i].has_audio
-                        || self.project.clips[i].kind == MediaKind::Audio)
+                        || self.project.clips[i].kind == MediaKind::Audio
+                        // vídeo com áudio desvinculado: analisa pelo
+                        // arquivo e corta os dois juntos
+                        || self.project.clips.iter().any(|c| {
+                            c.id != self.project.clips[i].id
+                                && c.path == self.project.clips[i].path
+                                && (c.has_audio || c.kind == MediaKind::Audio)
+                        }))
             })
             .or_else(|| {
                 self.project
@@ -2359,7 +2355,7 @@ impl App {
             self.status = "Edição Dinâmica não corta clipe reverso ou em loop".into();
             return;
         }
-        let (threshold, min_dur) = (self.dyn_threshold_db, self.dyn_min_silence);
+        let (threshold, min_dur) = (if self.dyn_auto_threshold { None } else { Some(self.dyn_threshold_db) }, self.dyn_min_silence);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let r = media::detect_silences(
@@ -2369,11 +2365,11 @@ impl App {
                 threshold,
                 min_dur * clip.speed,
             )
-            .map(|pauses| {
+            .map(|(pauses, used_db)| {
                 // fonte -> tempo local do clipe (timeline)
                 let local: Vec<(f64, f64)> =
                     pauses.iter().map(|(a, b)| (a / clip.speed, b / clip.speed)).collect();
-                (clip.id, local)
+                (clip.id, local, used_db)
             });
             let _ = tx.send(r);
         });
@@ -2409,7 +2405,7 @@ impl App {
         self.snapshot();
         let removed = self
             .project
-            .remove_ranges_from_clip(idx, &ranges, &mut self.next_id);
+            .remove_ranges_timeline(idx, &ranges, &mut self.next_id);
         if removed == 0 {
             self.undo.pop();
             self.status = "Edição Dinâmica não conseguiu cortar esse clipe".into();
@@ -2422,6 +2418,9 @@ impl App {
         );
         self.seek(self.playhead.min(self.project.total_duration()));
         self.start_preview();
+        if self.playing {
+            self.start_audio();
+        }
     }
 
     // ---------- beat sync ----------
@@ -3460,8 +3459,9 @@ impl App {
         self.poll_device_scan(ctx);
         if let Some(rx) = &self.dyn_rx {
             match rx.try_recv() {
-                Ok(Ok((clip_id, pauses))) => {
+                Ok(Ok((clip_id, pauses, used_db))) => {
                     self.dyn_rx = None;
+                    self.dyn_auto_value = Some(used_db);
                     let n = pauses.len();
                     self.dyn_analysis = Some((clip_id, pauses));
                     self.status = if n == 0 {
@@ -5311,8 +5311,18 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label("Limiar de silêncio");
                         changed |= ui
-                            .add(egui::Slider::new(&mut self.dyn_threshold_db, -60.0..=-20.0).suffix(" dB"))
+                            .checkbox(&mut self.dyn_auto_threshold, "Auto")
                             .changed();
+                        if self.dyn_auto_threshold {
+                            match self.dyn_auto_value {
+                                Some(v) => ui.label(format!("auto: {v:.0} dB")),
+                                None => ui.label(egui::RichText::new("auto: analisa pra calcular").color(muted())),
+                            };
+                        } else {
+                            changed |= ui
+                                .add(egui::Slider::new(&mut self.dyn_threshold_db, -60.0..=-20.0).suffix(" dB"))
+                                .changed();
+                        }
                     });
                     ui.horizontal(|ui| {
                         ui.label("Folga nas pontas");

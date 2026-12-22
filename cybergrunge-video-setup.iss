@@ -1,6 +1,6 @@
 ; cybergrunge video — instalador Windows (Inno Setup, v0.40)
 ; ======================================================
-; Gera o CybergrungeVideo-Setup-v0.40.exe: assistente de instalação,
+; Gera o CybergrungeVideo-Setup-v0.40.01.exe: assistente de instalação,
 ; pasta padrão Program Files\cybergrunge-video, atalhos no Menu Iniciar
 ; e na Área de Trabalho (todos os usuários), e desinstalador (Painel de Controle).
 ; O instalador pede administrador (UAC) no começo — ninguém precisa
@@ -15,7 +15,7 @@
 ;      (gera target\release\cybergrunge-video.exe e cybergrunge-video-updater.exe).
 ;   3. Abra este arquivo no Inno Setup Compiler e clique em Build >
 ;      Compile (ou rode: iscc cybergrunge-setup.iss).
-;   4. O instalador sai em installer\CybergrungeVideo-Setup-v0.40.exe.
+;   4. O instalador sai em installer\CybergrungeVideo-Setup-v0.40.01.exe.
 ;
 ; O instalador é PARA USAR o app (não instala o código-fonte). Para
 ; compilar/desenvolver, use o zip cybergrunge-video-v0.38-windows.zip, que
@@ -26,7 +26,7 @@
 ; (assets\icon.ico) — o mesmo do .exe e da janela.
 
 #define MyAppName "cybergrunge video"
-#define MyAppVersion "0.40"
+#define MyAppVersion "0.40.01"
 #define MyAppVersionInfo "0.39.4"
 #define MyAppPublisher "Victor Ícaro"
 #define MyAppURL "https://github.com/victorikarocommits/cybergrunge-video"

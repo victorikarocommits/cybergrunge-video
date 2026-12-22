@@ -6,7 +6,16 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Cozygrade: 0.40 — atual
+## Cozygrade: 0.40.01 — atual
+
+[ TIMELINE ]
+
+- Corrigida Edição Dinâmica cortando só o vídeo: áudio
+  corta junto
+- Limiar do silêncio Auto e folga zero por padrão na
+  Edição Dinâmica
+
+### Cozygrade: 0.40
 
 [ EFEITOS ]
 

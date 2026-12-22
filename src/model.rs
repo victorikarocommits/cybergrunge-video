@@ -2165,6 +2165,81 @@ impl Project {
         removed
     }
 
+    /// Edição Dinâmica completa: corta o clipe alvo E o áudio
+    /// desvinculado dele (mesmo arquivo, trilha extra, mesmo
+    /// trecho) nos mesmos pontos, e compacta as trilhas extras
+    /// que vêm depois — vídeo e áudio saem sincronizados.
+    pub fn remove_ranges_timeline(
+        &mut self,
+        idx: usize,
+        ranges: &[(f64, f64)],
+        next_id: &mut u64,
+    ) -> usize {
+        let Some(target) = self.clips.get(idx).cloned() else {
+            return 0;
+        };
+        let start_abs = self.clip_start(idx);
+        let end_abs = start_abs + target.duration();
+        let pre_ids: Vec<u64> = self.clips.iter().map(|c| c.id).collect();
+        // companheiros: mesmo arquivo em trilha extra cobrindo o
+        // trecho (áudio desvinculado) ou alvo de áudio com vídeo
+        // companheiro na base
+        let companions: Vec<u64> = self
+            .clips
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                *i != idx
+                    && c.path == target.path
+                    && !c.reverse
+                    && !c.is_looping()
+                    && (c.has_audio || c.kind == MediaKind::Audio || target.kind == MediaKind::Audio)
+            })
+            .filter(|(i, c)| {
+                let cs = self.clip_start(*i);
+                let ce = cs + c.duration();
+                cs < end_abs - 0.05 && ce > start_abs + 0.05
+            })
+            .map(|(_, c)| c.id)
+            .collect();
+        let mut cut_ids: Vec<u64> = vec![target.id];
+        for cid in &companions {
+            if let Some(ci) = self.clips.iter().position(|c| c.id == *cid) {
+                let offset = start_abs - self.clip_start(ci);
+                let local: Vec<(f64, f64)> =
+                    ranges.iter().map(|(a, b)| (a + offset, b + offset)).collect();
+                if self.remove_ranges_from_clip(ci, &local, next_id) > 0 {
+                    cut_ids.push(*cid);
+                }
+            }
+        }
+        let Some(ti) = self.clips.iter().position(|c| c.id == target.id) else {
+            return 0;
+        };
+        let removed = self.remove_ranges_from_clip(ti, ranges, next_id);
+        if removed == 0 {
+            return 0;
+        }
+        // compacta trilhas extras pré-existentes não cortadas
+        let abs_cuts: Vec<(f64, f64)> =
+            ranges.iter().map(|(a, b)| (start_abs + a, start_abs + b)).collect();
+        for c in self.clips.iter_mut() {
+            if c.track == 0 || !pre_ids.contains(&c.id) || cut_ids.contains(&c.id) {
+                continue;
+            }
+            let mut shift = 0.0;
+            for (a, b) in &abs_cuts {
+                if c.start_time >= *b {
+                    shift += b - a;
+                } else if c.start_time > *a {
+                    shift += c.start_time - a;
+                }
+            }
+            c.start_time = (c.start_time - shift).max(0.0);
+        }
+        removed
+    }
+
     pub fn split_at(&mut self, t: f64, new_id: u64) -> Option<usize> {
         let (idx, _start, local) = self.clip_at(t)?;
         if local < 0.15 || local > self.clips[idx].duration() - 0.15 {
@@ -2387,6 +2462,26 @@ mod tests {
         assert_eq!(p2.remove_ranges_from_clip(0, &[(3.0, 5.0)], &mut next_id), 1);
         assert!((p2.clips[1].in_sec - 10.0).abs() < 1e-9);
         assert!((p2.total_duration() - 8.0).abs() < 1e-9);
+        // áudio desvinculado (A2, mesmo arquivo) corta junto e
+        // clipe extra depois compacta
+        let mut p4 = Project::default();
+        let mut vid = clip(1, 20.0);
+        vid.has_audio = false;
+        let mut aud = clip(2, 20.0);
+        aud.path = vid.path.clone();
+        aud.kind = MediaKind::Audio;
+        aud.track = 3;
+        aud.start_time = 0.0;
+        let mut later = clip(3, 5.0);
+        later.track = 1;
+        later.start_time = 20.0;
+        p4.clips = vec![vid, aud, later];
+        assert_eq!(p4.remove_ranges_timeline(0, &[(6.0, 10.0)], &mut next_id), 1);
+        let aud_pieces: Vec<&Clip> = p4.clips.iter().filter(|c| c.track == 3).collect();
+        assert_eq!(aud_pieces.len(), 2);
+        assert!((aud_pieces[1].in_sec - 10.0).abs() < 1e-9);
+        assert!((aud_pieces[1].start_time - 6.0).abs() < 1e-9);
+        assert!((p4.clips.iter().find(|c| c.id == 3).unwrap().start_time - 16.0).abs() < 1e-9);
         // não apaga tudo nem mexe em reverso
         let mut p3 = Project::default();
         p3.clips = vec![clip(1, 10.0)];
