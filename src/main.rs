@@ -10,6 +10,7 @@ mod elevation;
 mod effects;
 mod export_done_sound;
 mod icon_top;
+mod icons;
 mod font;
 mod media;
 mod model;
@@ -17,6 +18,7 @@ mod render;
 mod update;
 
 use effects::Frame;
+use icons::{draw_lucide, LIcon};
 use media::{AudioPreview, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
 use model::{
     fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
@@ -42,30 +44,10 @@ const RELEASE_NAME: &str = "Keylight";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "TIMELINE",
-        &[
-            "Navegação igual FL Studio: Alt/Ctrl+roda zoom no cursor, botão do meio pan, Alt sem ímã",
-            "Ferramentas FL: P desenhar, B pintar, C cortar, D apagar, E selecionar, S slip, T mute, Y playback, Z zoom",
-            "Corrigido botão direito demorando pra abrir o menu",
-        ],
-    ),
-    (
-        "EXPORTAÇÃO",
-        &[
-            "Janela limpa: qualidade Cinema/Alta/Média/Baixa/Super Low Res",
-            "Resoluções 4K até 144p e 32bits, Fast Export WhatsApp/X/Stories/TikTok",
-        ],
-    ),
-    (
         "INTERFACE",
         &[
-            "Adicionada aba Atalhos nas Configurações pra mudar as teclas",
-            "Temas removidos do Misc: só nas Configurações",
+            "Adicionados ícones na toolbar da timeline, ferramentas e lateral",
         ],
-    ),
-    (
-        "ÁUDIO",
-        &["Corrigida lista de microfone/saída travando e não aparecendo"],
     ),
 ];
 
@@ -1059,6 +1041,64 @@ fn window_icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> egui::Res
         draw_icon(painter, glyph, icon, text());
     }
     resp.on_hover_text(tooltip)
+}
+
+
+/// Botão com ícone Lucide + texto curto (toolbar da timeline,
+/// ferramentas, seletor Encaixar/Overlapar). Ativo = accent,
+/// igual aos botões de texto de antes; tooltip fica com quem chama.
+fn lucide_button(
+    ui: &mut egui::Ui,
+    icon: LIcon,
+    label: &str,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), text())
+        .size()
+        .x;
+    let size = egui::vec2(10.0 + 16.0 + 6.0 + text_w + 10.0, 28.0);
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let (fill, fg) = if !enabled {
+        (panel2(), muted())
+    } else if active {
+        (accent(), on_accent())
+    } else if resp.hovered() {
+        (panel2(), accent_light())
+    } else {
+        (panel2(), text())
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, fill);
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        0.0,
+        egui::Stroke::new(1.0_f32, if active && enabled { accent() } else { border() }),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 18.0, rect.center().y),
+        egui::vec2(16.0, 16.0),
+    );
+    draw_lucide(painter, icon_rect, icon, fg);
+    painter.text(
+        egui::pos2(rect.left() + 32.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    resp
+}
+
+/// Só o ícone (16px, cor do tema) pra acompanhar checkbox/combo.
+fn lucide_label(ui: &mut egui::Ui, icon: LIcon) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+    draw_lucide(ui.painter(), rect, icon, muted());
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -4266,15 +4306,15 @@ impl App {
             .frame(egui::Frame::default().fill(bg()).inner_margin(egui::Margin::same(6)))
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    let items: [(&str, &str); 8] = [
-                        ("", "MÍDIA"),
-                        ("", "PRESETS"),
-                        ("", "GERAR"),
-                        ("", "TRANSIÇ."),
-                        ("", "FERRAM."),
-                        ("", "TEXTO"),
-                        ("", "EFEITOS"),
-                        ("", "CONFIG"),
+                    let items: [(LIcon, &str); 8] = [
+                        (LIcon::Film, "MÍDIA"),
+                        (LIcon::LayoutGrid, "PRESETS"),
+                        (LIcon::Sparkles, "GERAR"),
+                        (LIcon::ArrowLeftRight, "TRANSIÇ."),
+                        (LIcon::Wrench, "FERRAM."),
+                        (LIcon::Type, "TEXTO"),
+                        (LIcon::WandSparkles, "EFEITOS"),
+                        (LIcon::Settings, "CONFIG"),
                     ];
                     for (i, (icon, tip)) in items.iter().enumerate() {
                         let active = match i {
@@ -4289,17 +4329,46 @@ impl App {
                             6 => !self.right_collapsed && self.right_tab == 1,
                             _ => self.settings_open,
                         };
-                        let _ = icon;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(*tip)
-                                .size(10.0)
-                                .strong()
-                                .color(if active { on_accent() } else { text() }),
-                        )
-                        .fill(if active { accent() } else { panel2() })
-                        .stroke(egui::Stroke::new(1.0_f32, muted()))
-                        .min_size(egui::vec2(70.0, 40.0));
-                        if ui.add(btn).on_hover_text(*tip).clicked() {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(70.0, 48.0),
+                            egui::Sense::click(),
+                        );
+                        let fg = if active {
+                            on_accent()
+                        } else if resp.hovered() {
+                            accent_light()
+                        } else {
+                            text()
+                        };
+                        let painter = ui.painter();
+                        painter.rect_filled(
+                            rect,
+                            0.0,
+                            if active { accent() } else { panel2() },
+                        );
+                        painter.rect_stroke(
+                            rect.shrink(0.5),
+                            0.0,
+                            egui::Stroke::new(1.0_f32, muted()),
+                            egui::StrokeKind::Inside,
+                        );
+                        draw_lucide(
+                            painter,
+                            egui::Rect::from_center_size(
+                                egui::pos2(rect.center().x, rect.top() + 16.0),
+                                egui::vec2(18.0, 18.0),
+                            ),
+                            *icon,
+                            fg,
+                        );
+                        painter.text(
+                            egui::pos2(rect.center().x, rect.bottom() - 11.0),
+                            egui::Align2::CENTER_CENTER,
+                            *tip,
+                            egui::FontId::proportional(10.0),
+                            fg,
+                        );
+                        if resp.on_hover_text(*tip).clicked() {
                             match i {
                                 // clicar no rail reabre o painel
                                 0 => { self.left_mode = 0; self.set_left_collapsed(false); }
@@ -4346,18 +4415,12 @@ impl App {
 
     /// Seletor Encaixar/Overlapar (toolbar da timeline e Ferramentas).
     fn overlap_mode_selector(&mut self, ui: &mut egui::Ui) {
-        for (value, label, hover) in [
-            (false, "Encaixar", "arrastar encosta/gruda no vizinho, sem sobrepor"),
-            (true, "Overlapar", "arrastar pra cima do vizinho sobrepõe com crossfade em X"),
+        for (value, icon, label, hover) in [
+            (false, LIcon::Magnet, "Encaixar", "arrastar encosta/gruda no vizinho, sem sobrepor"),
+            (true, LIcon::Blend, "Overlapar", "arrastar pra cima do vizinho sobrepõe com crossfade em X"),
         ] {
             let active = self.overlap_mode == value;
-            let btn = egui::Button::new(
-                egui::RichText::new(label)
-                    .strong()
-                    .color(if active { on_accent() } else { muted() }),
-            )
-            .fill(if active { accent() } else { panel2() });
-            if ui.add(btn).on_hover_text(hover).clicked() && !active {
+            if lucide_button(ui, icon, label, active, true).on_hover_text(hover).clicked() && !active {
                 self.set_overlap_mode(value);
             }
         }
@@ -4870,34 +4933,63 @@ impl App {
                 if self.left_mode == 2 {
                     section(ui, "FERRAMENTAS");
                     ui.add_space(4.0);
-                    for (i, (name, desc)) in [
-                        ("Selecionar (E)", "mover clipes na timeline"),
-                        ("Cortar (C)", "lâmina: clica no clipe pra cortar"),
-                        ("Crop", "recorte livre no inspector"),
-                        ("Texto", "legenda do clipe no inspector"),
-                        ("Mover / Transformar", "Ctrl+T: escala e posição"),
-                        ("Congelar frame", "frame parado vira clipe"),
-                        ("Mute (T)", "clica num clipe pra mutar/desmutar"),
-                        ("Slip (S)", "arrasta: desliza o conteúdo dentro do clipe"),
-                        ("Desenhar (P)", "clica: coloca uma cópia do selecionado"),
-                        ("Apagar (D)", "clica num clipe pra apagar"),
-                        ("Zoom (Z)", "clica aproxima, Alt+clique afasta"),
-                        ("Chop", "fatia o clipe nas batidas detectadas"),
-                        ("Pintar (B)", "arrasta: pinta cópias do selecionado"),
-                        ("Playback (Y)", "clica: toca a partir dali"),
+                    for (i, (icon, name, desc)) in [
+                        (LIcon::MousePointer2, "Selecionar (E)", "mover clipes na timeline"),
+                        (LIcon::Scissors, "Cortar (C)", "lâmina: clica no clipe pra cortar"),
+                        (LIcon::Crop, "Crop", "recorte livre no inspector"),
+                        (LIcon::Type, "Texto", "legenda do clipe no inspector"),
+                        (LIcon::Maximize2, "Mover / Transformar", "Ctrl+T: escala e posição"),
+                        (LIcon::Snowflake, "Congelar frame", "frame parado vira clipe"),
+                        (LIcon::VolumeX, "Mute (T)", "clica num clipe pra mutar/desmutar"),
+                        (LIcon::MoveHorizontal, "Slip (S)", "arrasta: desliza o conteúdo dentro do clipe"),
+                        (LIcon::Pencil, "Desenhar (P)", "clica: coloca uma cópia do selecionado"),
+                        (LIcon::Eraser, "Apagar (D)", "clica num clipe pra apagar"),
+                        (LIcon::Search, "Zoom (Z)", "clica aproxima, Alt+clique afasta"),
+                        (LIcon::Axe, "Chop", "fatia o clipe nas batidas detectadas"),
+                        (LIcon::Paintbrush, "Pintar (B)", "arrasta: pinta cópias do selecionado"),
+                        (LIcon::Play, "Playback (Y)", "clica: toca a partir dali"),
                     ]
                     .iter()
                     .enumerate()
                     {
                         let active = self.tool == i as u8;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(format!("{name}\n{desc}"))
-                                .size(12.0)
-                                .color(if active { on_accent() } else { text() }),
-                        )
-                        .fill(if active { accent() } else { panel2() })
-                        .min_size(egui::vec2(ui.available_width(), 42.0));
-                        if ui.add(btn).clicked() {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 42.0),
+                            egui::Sense::click(),
+                        );
+                        let fg = if active {
+                            on_accent()
+                        } else if resp.hovered() {
+                            accent_light()
+                        } else {
+                            text()
+                        };
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, 0.0, if active { accent() } else { panel2() });
+                        draw_lucide(
+                            painter,
+                            egui::Rect::from_center_size(
+                                egui::pos2(rect.left() + 19.0, rect.center().y),
+                                egui::vec2(18.0, 18.0),
+                            ),
+                            *icon,
+                            fg,
+                        );
+                        painter.text(
+                            egui::pos2(rect.left() + 36.0, rect.top() + 6.0),
+                            egui::Align2::LEFT_TOP,
+                            *name,
+                            egui::FontId::proportional(12.5),
+                            fg,
+                        );
+                        painter.text(
+                            egui::pos2(rect.left() + 36.0, rect.top() + 23.0),
+                            egui::Align2::LEFT_TOP,
+                            *desc,
+                            egui::FontId::proportional(11.0),
+                            if active { on_accent() } else { muted() },
+                        );
+                        if resp.on_hover_text(format!("{name} — {desc}")).clicked() {
                             self.tool = i as u8;
                             match i {
                                 1 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 => self.set_tool(i as u8),
@@ -4914,13 +5006,19 @@ impl App {
                     ui.label("Duração do frame congelado");
                     ui.add(egui::Slider::new(&mut self.freeze_secs, 0.5..=10.0).suffix("s"));
                     ui.separator();
-                    ui.checkbox(&mut self.snap_on, "Ímã (snap) na timeline — Backspace alterna, Alt segurado desliga");
+                    ui.horizontal(|ui| {
+                        lucide_label(ui, LIcon::Magnet);
+                        ui.checkbox(&mut self.snap_on, "Ímã (snap) na timeline — Backspace alterna, Alt segurado desliga");
+                    });
                     ui.horizontal(|ui| {
                         ui.label("Arrastar clipe:");
                         self.overlap_mode_selector(ui);
                     });
-                    let mic_label = if self.mic_rec.is_some() { "● Parar gravação" } else { "Gravar do microfone" };
-                    if ui.button(mic_label).clicked() {
+                    let mic_label = if self.mic_rec.is_some() { "Parar gravação" } else { "Gravar do microfone" };
+                    if lucide_button(ui, LIcon::Mic, mic_label, self.mic_rec.is_some(), true)
+                        .on_hover_text("gravar do microfone direto na timeline")
+                        .clicked()
+                    {
                         self.toggle_mic();
                     }
                     if let Some(rec) = &self.mic_rec {
@@ -6632,12 +6730,22 @@ impl App {
     /// Botão de ferramenta estilo FL (toolbar da timeline e
     /// seção Ferramentas usam o mesmo).
     fn tool_button(&mut self, ui: &mut egui::Ui, tool: u8, label: &str, hover: &str) {
-        let active = self.tool == tool;
-        let btn = egui::Button::new(
-            egui::RichText::new(label).strong().color(if active { on_accent() } else { text() }),
-        )
-        .fill(if active { accent() } else { panel2() });
-        if ui.add(btn).on_hover_text(hover).clicked() {
+        let icon = match tool {
+            1 => LIcon::Scissors,
+            6 => LIcon::VolumeX,
+            7 => LIcon::MoveHorizontal,
+            8 => LIcon::Pencil,
+            9 => LIcon::Eraser,
+            10 => LIcon::Search,
+            11 => LIcon::Axe,
+            12 => LIcon::Paintbrush,
+            13 => LIcon::Play,
+            _ => LIcon::MousePointer2,
+        };
+        if lucide_button(ui, icon, label, self.tool == tool, true)
+            .on_hover_text(hover)
+            .clicked()
+        {
             self.set_tool(tool);
         }
     }
@@ -7098,16 +7206,7 @@ impl App {
                     ui.label(egui::RichText::new("TIMELINE").strong().color(accent_light()))
                         .on_hover_text("navegação FL: roda rola trilhas · Shift+roda rola o tempo · Alt+roda ou Ctrl+roda zoom no cursor · Ctrl+Alt+roda zoom vertical · botão do meio arrastar = pan · Alt segurado desliga o ímã");
                     ui.separator();
-                    let blade_btn = egui::Button::new(
-                        egui::RichText::new("Cortar (C)").strong().color(if self.tool == 1 {
-                            on_accent()
-                        } else {
-                            text()
-                        }),
-                    )
-                    .fill(if self.tool == 1 { accent() } else { panel2() });
-                    if ui
-                        .add(blade_btn)
+                    if lucide_button(ui, LIcon::Scissors, "Cortar (C)", self.tool == 1, true)
                         .on_hover_text("cortar (C): clica no clipe pra cortar ali · Shift+C corta no playhead · Insert corta no cursor")
                         .clicked()
                     {
@@ -7118,28 +7217,21 @@ impl App {
                             "selecionar (E)".into()
                         };
                     }
-                    if ui
-                        .button("Duplicar")
-                        .on_hover_text("Ctrl+clique: duplicar vinculado (editar uma cópia edita todas)")
+                    if lucide_button(ui, LIcon::Copy, "Duplicar", false, true)
+                        .on_hover_text("duplicar clipe · Ctrl+clique: duplicar vinculado (editar uma cópia edita todas)")
                         .clicked()
                     {
                         let linked = ui.input(|i| i.modifiers.ctrl);
                         self.duplicate_selected(linked);
                     }
-                    if ui.button("Apagar").clicked() {
+                    if lucide_button(ui, LIcon::Trash, "Apagar", false, true)
+                        .on_hover_text("apagar clipe selecionado (Delete)")
+                        .clicked()
+                    {
                         self.delete_selected();
                     }
                     ui.separator();
-                    let loop_btn = egui::Button::new(
-                        egui::RichText::new("LOOP").strong().color(if self.loop_playback {
-                            on_accent()
-                        } else {
-                            muted()
-                        }),
-                    )
-                    .fill(if self.loop_playback { accent() } else { panel2() });
-                    if ui
-                        .add(loop_btn)
+                    if lucide_button(ui, LIcon::Repeat, "LOOP", self.loop_playback, true)
                         .on_hover_text("loop: quando o vídeo acabar, volta pro início e continua")
                         .clicked()
                     {
@@ -7155,6 +7247,7 @@ impl App {
                     ui.separator();
                     // grade de BPM estilo playlist do FL Studio
                     let mut grid_changed = false;
+                    lucide_label(ui, LIcon::Grid3x3);
                     grid_changed |= ui.checkbox(&mut self.grid_on, "Grade").changed();
                     ui.label("BPM");
                     grid_changed |= ui
@@ -7174,13 +7267,15 @@ impl App {
                         self.save_grid_prefs();
                     }
                     ui.separator();
+                    lucide_label(ui, LIcon::ZoomIn);
                     ui.label("zoom");
                     ui.add(egui::Slider::new(&mut self.zoom, TL_ZOOM_MIN..=TL_ZOOM_MAX).show_value(false));
-                    if ui.button("ajustar").on_hover_text("mostrar tudo (Shift+4) · Alt+roda ou Ctrl+roda zoom no cursor").clicked() {
+                    if lucide_button(ui, LIcon::Maximize2, "ajustar", false, true).on_hover_text("mostrar tudo (Shift+4) · Alt+roda ou Ctrl+roda zoom no cursor").clicked() {
                         self.tl_fit_all();
                     }
                     ui.separator();
                     // formato do canvas (veio da segunda linha do topo)
+                    lucide_label(ui, LIcon::Film);
                     let mut format = self.project.format;
                     egui::ComboBox::from_id_salt("format")
                         .selected_text(self.project.canvas_label())
@@ -7230,11 +7325,10 @@ impl App {
                     // texto de ajuda nem layout right_to_left, nada
                     // desenha por cima de botão/seletor em zoom nenhum
                     // (a ajuda virou tooltip do TIMELINE/ajustar)
-                    let btn = egui::Button::new(
-                        egui::RichText::new("EXPORT").strong().color(on_accent()),
-                    )
-                    .fill(accent());
-                    if ui.add_enabled(!self.project.clips.is_empty(), btn).clicked() {
+                    if lucide_button(ui, LIcon::Download, "EXPORT", true, !self.project.clips.is_empty())
+                        .on_hover_text("exportar vídeo")
+                        .clicked()
+                    {
                         self.export_open = true;
                     }
                 });

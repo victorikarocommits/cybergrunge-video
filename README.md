@@ -4,12 +4,12 @@ Editor de vídeo simplificado estilo CapCut/Clipchamp, em Rust (egui),
 com a pilha de efeitos do cybergrunge inteira — e os que só existem
 em vídeo. FFmpeg por baixo pra ler e exportar qualquer formato.
 
-**Versão atual: Keylight: 0.39.10** — novidades em
+**Versão atual: Keylight: 0.39.11** — novidades em
 [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## Rodar
 
-Windows: roda o `CybergrungeVideo-Setup-v0.39.10.exe`. O instalador
+Windows: roda o `CybergrungeVideo-Setup-v0.39.11.exe`. O instalador
 pede administrador (UAC) no começo, então dá pra instalar em
 Program Files ou em outro disco sem configurar nada na mão. O app
 em si roda como usuário comum — não marca "executar como
@@ -139,3 +139,7 @@ Numeração espaçada: funcionalidade nova sobe o meio
 (0.36.0 → 0.37.0) e ganha nome novo pelo tema; correção sobe o fim
 (0.37.01, 0.37.02...) mantendo o nome; 1.0.0 só na super mega
 atualização. Histórico em [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
+## Créditos
+
+Ícones da interface: [Lucide](https://lucide.dev), licença ISC.
