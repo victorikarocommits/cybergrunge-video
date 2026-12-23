@@ -14,12 +14,13 @@ mod icons;
 mod font;
 mod media;
 mod model;
+mod notify;
 mod render;
 mod update;
 
 use effects::Frame;
 use icons::{draw_lucide, LIcon};
-use media::{AudioPreview, Cd3dOpts, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
+use media::{AudioPreview, Cd3dOpts, Cover3dOpts, CoverMsg, DiscOpts, Preview, PreviewCmd, SetupMsg};
 use model::{
     fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
     BratMode, ChromaBgMode, FitMode, MediaKind, Project, TextAnim, TextPos, TextPreset, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
@@ -44,11 +45,19 @@ const RELEASE_NAME: &str = "Cozygrade";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
+        "GERAL",
+        &["Notificação do Windows estilo Hydra, checagem automática de atualização"],
+    ),
+    (
         "GERAR",
         &[
-            "CD 3D sem fundo por padrão, inclinação horizontal e vertical",
-            "Lista do GERAR em ordem alfabética, botões discretos",
+            "Adicionado Disco na capa: vinil ou CD girando atrás da capa",
+            "CD 3D e Capa 3D com opção Ir e voltar, sem dar volta",
         ],
+    ),
+    (
+        "EFEITOS",
+        &["Efeito sobre clipe transparente não vira mais fundo preto"],
     ),
 ];
 /// Notas da atualização GRANDE da linha atual (Cozygrade 0.40),
@@ -134,6 +143,11 @@ struct Prefs {
     /// (o false fica gravado no arquivo).
     #[serde(default = "default_autosave_auto_open")]
     autosave_auto_open: bool,
+    /// Notificações nativas do Windows (toast estilo Hydra):
+    /// atualização disponível/instalada e exportação.
+    /// Ausente em prefs antigas = ligado.
+    #[serde(default = "default_notifications")]
+    notifications: bool,
     /// Microfone escolhido pra gravar ("" = padrão do sistema).
     #[serde(default)]
     mic_device: String,
@@ -258,6 +272,22 @@ fn default_export_sound() -> bool { true }
 /// Espelho do `autosave_auto_open` das prefs, mesmo padrão acima.
 static AUTOSAVE_AUTO_OPEN: AtomicBool = AtomicBool::new(true);
 fn default_autosave_auto_open() -> bool { true }
+/// Espelho do `notifications` das prefs, mesmo padrão acima.
+static NOTIFICATIONS: AtomicBool = AtomicBool::new(true);
+fn default_notifications() -> bool { true }
+fn notifications_on() -> bool { NOTIFICATIONS.load(Ordering::Relaxed) }
+/// De quanto em quanto tempo o app aberto confere se tem
+/// versão nova (além da checagem ao abrir e da manual).
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+fn update_check_due(elapsed: Duration) -> bool {
+    elapsed >= UPDATE_CHECK_INTERVAL
+}
+/// Toast do Windows se o toggle estiver ligado (no-op fora dele).
+fn toast(title: &str, body: &str) {
+    if notifications_on() {
+        notify::toast(title, body);
+    }
+}
 /// Espelhos do microfone/saída escolhidos nas prefs.
 static MIC_DEVICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 fn mic_device() -> String {
@@ -441,6 +471,7 @@ impl Default for Prefs {
             export_quality: 1,
             export_resolution: 1,
             autosave_auto_open: true,
+            notifications: true,
             mic_device: String::new(),
             audio_output: String::new(),
             grid_bpm: default_grid_bpm(),
@@ -697,6 +728,7 @@ fn load_prefs() -> f32 {
     EXPORT_QUALITY.store(migrate_export_quality(prefs.export_quality), Ordering::Relaxed);
     EXPORT_RESOLUTION.store(prefs.export_resolution.min(7), Ordering::Relaxed);
     AUTOSAVE_AUTO_OPEN.store(prefs.autosave_auto_open, Ordering::Relaxed);
+    NOTIFICATIONS.store(prefs.notifications, Ordering::Relaxed);
     if let Ok(mut g) = MIC_DEVICE.lock() {
         *g = prefs.mic_device.clone();
     }
@@ -731,6 +763,7 @@ fn save_prefs(zoom: f32) {
         export_quality: EXPORT_QUALITY.load(Ordering::Relaxed).min(EXPORT_QUALITY_MAX),
         export_resolution: EXPORT_RESOLUTION.load(Ordering::Relaxed).min(7),
         autosave_auto_open: AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed),
+        notifications: NOTIFICATIONS.load(Ordering::Relaxed),
         mic_device: mic_device(),
         audio_output: media::audio_output(),
         grid_bpm: f64::from_bits(GRID_BPM_BITS.load(Ordering::Relaxed)),
@@ -1494,12 +1527,19 @@ struct App {
     transform_drag: Option<(bool, egui::Pos2, f32, f32, f32, egui::Pos2)>,
     update_rx: Option<Receiver<Result<update::Version, String>>>,
     update_available: Option<update::Version>,
+    /// Última versão já avisada no toast (não repetir o aviso).
+    update_notified: Option<update::Version>,
     update_dialog: bool,
     show_release_notes: bool,
     /// true = janela de novidades mostra a atualização grande da
     /// linha (LINE_RELEASE_NOTES); false = só esta versão.
     release_notes_line: bool,
     update_manual: bool,
+    /// Última checagem de atualização (abertura/manual/periódica).
+    update_last_check: Instant,
+    /// Checagem em andamento é a periódica: só toast, sem abrir
+    /// o diálogo de novo pra mesma versão.
+    update_periodic: bool,
     // UI estilo NOISE (referência do Victor)
     left_mode: u8,   // 0 mídia, 1 presets, 2 ferramentas, 3 gerar, 4 transições, 5 texto, 6 edição dinâmica
     right_tab: u8,   // 0 inspector, 1 efeitos, 2 áudio
@@ -1523,6 +1563,8 @@ struct App {
     cover_spine: Option<PathBuf>,
     cover_duration: f64,
     cover_spins: f64,
+    cover_ping_pong: bool,
+    cover_swing_deg: f32,
     cover_frac: f32,
     cover_rx: Option<Receiver<CoverMsg>>,
     cover_progress: (u64, u64),
@@ -1533,12 +1575,26 @@ struct App {
     cd_spine: Option<PathBuf>,
     cd_duration: f64,
     cd_spins: f64,
+    cd_ping_pong: bool,
+    cd_swing_deg: f32,
     cd_frac: f32,
     cd_tilt_v: f32,
     cd_tilt_h: f32,
     cd_transparent: bool,
     cd_rx: Option<Receiver<CoverMsg>>,
     cd_progress: (u64, u64),
+    // gerador Disco na capa (capa + disco saindo pela direita)
+    disc_open: bool,
+    disc_cover: Option<PathBuf>,
+    disc_duration: f64,
+    disc_spins: f64,
+    disc_frac: f32,
+    disc_kind: effects::DiscKind,
+    disc_label_cover: bool,
+    disc_label_color: [u8; 3],
+    disc_chroma: bool,
+    disc_rx: Option<Receiver<CoverMsg>>,
+    disc_progress: (u64, u64),
     effect_search: String,
     loop_playback: bool,
     tool: u8, // 0 selecionar(E) 1 cortar(C) 2 crop 3 texto 4 mover 5 congelar 6 mute(T) 7 slip(S) 8 desenhar(P) 9 apagar(D) 10 zoom(Z) 11 chop 12 pintar(B) 13 playback(Y)
@@ -1761,6 +1817,7 @@ struct SettingsBackup {
     anim_sidebar: bool,
     anim_tabs: bool,
     autosave_auto_open: bool,
+    notifications: bool,
     mic_device: String,
     audio_output: String,
     keybinds: Vec<(String, KeyBind)>,
@@ -1838,11 +1895,22 @@ impl App {
             transform_drag: None,
             update_rx: Some(update_rx),
             update_available: None,
+            update_notified: None,
             update_dialog: false,
             show_release_notes: {
                 let seen = appdata::read_data_file(".cgv-last-version");
                 match seen {
-                    Some(v) => v.trim() != update::fmt_version(update::APP_VERSION),
+                    Some(v) => {
+                        let mudou = v.trim() != update::fmt_version(update::APP_VERSION);
+                        if mudou {
+                            // abriu na versão nova: atualização pronta
+                            let (title, body) = notify::update_installed_text(
+                                &update::fmt_version(update::APP_VERSION),
+                            );
+                            toast(&title, &body);
+                        }
+                        mudou
+                    }
                     None => {
                         // primeira abertura: guarda a versão sem mostrar nada
                         let _ = appdata::write_data_file(
@@ -1854,6 +1922,8 @@ impl App {
                 }
             },
             update_manual: false,
+            update_last_check: Instant::now(),
+            update_periodic: false,
             release_notes_line: false,
             left_mode: 0,
             right_tab: 0,
@@ -1870,6 +1940,8 @@ impl App {
             cover_spine: None,
             cover_duration: 10.0,
             cover_spins: 5.0,
+            cover_ping_pong: false,
+            cover_swing_deg: 40.0,
             cover_frac: 0.72,
             cover_rx: None,
             cover_progress: (0, 0),
@@ -1879,12 +1951,25 @@ impl App {
             cd_spine: None,
             cd_duration: 10.0,
             cd_spins: 5.0,
+            cd_ping_pong: false,
+            cd_swing_deg: 40.0,
             cd_frac: 0.72,
             cd_tilt_v: 18.0,
             cd_tilt_h: 8.0,
             cd_transparent: true,
             cd_rx: None,
             cd_progress: (0, 0),
+            disc_open: false,
+            disc_cover: None,
+            disc_duration: 10.0,
+            disc_spins: 5.0,
+            disc_frac: 0.60,
+            disc_kind: effects::DiscKind::Vinyl,
+            disc_label_cover: true,
+            disc_label_color: [120, 40, 180],
+            disc_chroma: false,
+            disc_rx: None,
+            disc_progress: (0, 0),
             effect_search: String::new(),
             loop_playback: false,
             tool: 0,
@@ -2079,10 +2164,37 @@ impl App {
         });
         self.update_rx = Some(rx);
         self.update_manual = true;
+        self.update_periodic = false;
+        self.update_last_check = Instant::now();
         self.status = "verificando atualização no GitHub...".into();
     }
 
+    /// Checagem automática de tempos em tempos com o app aberto:
+    /// achou versão nova, manda o toast estilo Hydra (uma vez
+    /// por versão, no poll_update) sem abrir diálogo de novo.
+    fn check_updates_periodic(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check_update());
+        });
+        self.update_rx = Some(rx);
+        self.update_manual = false;
+        self.update_periodic = true;
+        self.update_last_check = Instant::now();
+    }
+
     fn poll_update(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_none() {
+            // sem checagem em andamento: agenda a próxima
+            // automática e acorda a UI na hora dela
+            let elapsed = self.update_last_check.elapsed();
+            if update_check_due(elapsed) {
+                self.check_updates_periodic();
+            } else {
+                ctx.request_repaint_after(UPDATE_CHECK_INTERVAL - elapsed);
+                return;
+            }
+        }
         let Some(rx) = &self.update_rx else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(300));
         match rx.try_recv() {
@@ -2090,7 +2202,18 @@ impl App {
                 self.update_rx = None;
                 if remote > update::APP_VERSION {
                     self.update_available = Some(remote);
-                    self.update_dialog = true;
+                    // periódica só avisa no toast; diálogo é da
+                    // abertura/manual (não reabrir o que ele fechou)
+                    if !self.update_periodic {
+                        self.update_dialog = true;
+                    }
+                    if self.update_notified != Some(remote) {
+                        self.update_notified = Some(remote);
+                        let (title, body) = notify::update_available_text(
+                            &update::fmt_version(remote),
+                        );
+                        toast(&title, &body);
+                    }
                 } else if self.update_manual {
                     self.status = format!(
                         "você já está na versão mais nova (v{})",
@@ -2098,18 +2221,21 @@ impl App {
                     );
                 }
                 self.update_manual = false;
+                self.update_periodic = false;
             }
             Ok(Err(e)) => {
                 self.update_rx = None;
-                self.status = format!("não consegui verificar atualização: {e}");
                 if self.update_manual {
+                    self.status = format!("não consegui verificar atualização: {e}");
                 }
                 self.update_manual = false;
+                self.update_periodic = false;
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.update_rx = None;
                 self.update_manual = false;
+                self.update_periodic = false;
             }
         }
     }
@@ -3661,13 +3787,21 @@ impl App {
                     }
                     ExportMsg::Done(Ok(path)) => {
                         self.status = format!("exportado: {}", path.display());
+                        let nome = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
                         self.last_export = Some(path);
                         finished = true;
                         // som só no fim da fila inteira
                         let fila_acabou = self.export_queue.is_empty();
                         self.start_next_queued_export();
-                        if fila_acabou && EXPORT_SOUND.load(Ordering::Relaxed) {
-                            media::play_export_done_sound(true);
+                        if fila_acabou {
+                            let (title, body) = notify::export_done_text(&nome);
+                            toast(&title, &body);
+                            if EXPORT_SOUND.load(Ordering::Relaxed) {
+                                media::play_export_done_sound(true);
+                            }
                         }
                     }
                     ExportMsg::Done(Err(e)) => {
@@ -3678,8 +3812,12 @@ impl App {
                         finished = true;
                         self.export_queue.clear();
                         self.exporting = false;
-                        if !cancelada && EXPORT_SOUND.load(Ordering::Relaxed) {
-                            media::play_export_done_sound(false);
+                        if !cancelada {
+                            let (title, body) = notify::export_error_text(&e);
+                            toast(&title, &body);
+                            if EXPORT_SOUND.load(Ordering::Relaxed) {
+                                media::play_export_done_sound(false);
+                            }
                         }
                     }
                 }
@@ -5573,6 +5711,7 @@ impl App {
                         (0, "Capa 3D", "frente, verso e lombada girando em 3D"),
                         (6, "CD 3D", "caixa de CD com a capa girando inclinada, sem fundo"),
                         (2, "Contagem regressiva", "5, 4, 3, 2, 1 em roxo"),
+                        (7, "Disco na capa", "capa com disco de vinil/CD saindo pela direita, sem fundo"),
                         (1, "Fundo animado", "gradiente roxo que respira + grão, 5s"),
                         (3, "Texto animado", "texto subindo sobre fundo escuro, 4s"),
                         (4, "Visualizer da música", "estilo escolhido abaixo, do clipe de áudio selecionado"),
@@ -5612,6 +5751,8 @@ impl App {
                                 self.cover_open = true;
                             } else if kind == 6 {
                                 self.cd_open = true;
+                            } else if kind == 7 {
+                                self.disc_open = true;
                             } else if kind == 5 {
                                 self.open_brat_window(None);
                             } else {
@@ -10638,17 +10779,31 @@ impl App {
                     ui.add(egui::Slider::new(&mut self.cover_duration, 2.0..=30.0).suffix("s"));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Voltas");
+                    ui.selectable_value(&mut self.cover_ping_pong, false, "Dar voltas");
+                    ui.selectable_value(&mut self.cover_ping_pong, true, "Ir e voltar");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(if self.cover_ping_pong { "Idas e voltas" } else { "Voltas" });
                     ui.add(
                         egui::Slider::new(&mut self.cover_spins, 1.0..=20.0)
                             .step_by(1.0)
                             .fixed_decimals(0),
                     );
                 });
+                if self.cover_ping_pong {
+                    ui.horizontal(|ui| {
+                        ui.label("Ângulo da ida");
+                        ui.add(egui::Slider::new(&mut self.cover_swing_deg, 10.0..=170.0).suffix("°"));
+                    });
+                }
                 ui.label(
-                    egui::RichText::new("loop perfeito: voltas inteiras, o fim emenda no início")
-                        .small()
-                        .color(muted()),
+                    egui::RichText::new(if self.cover_ping_pong {
+                        "sem dar volta: gira até o ângulo e volta; loop perfeito"
+                    } else {
+                        "loop perfeito: voltas inteiras, o fim emenda no início"
+                    })
+                    .small()
+                    .color(muted()),
                 );
                 ui.horizontal(|ui| {
                     ui.label("Tamanho da capa");
@@ -10685,6 +10840,8 @@ impl App {
                                 spine: self.cover_spine.clone(),
                                 duration: self.cover_duration,
                                 spins: self.cover_spins,
+                                ping_pong: self.cover_ping_pong,
+                                swing_deg: self.cover_swing_deg,
                                 cover_frac: self.cover_frac,
                             },
                             tx,
@@ -10774,17 +10931,31 @@ fn cd_window(&mut self, ctx: &egui::Context) {
                     ui.add(egui::Slider::new(&mut self.cd_duration, 2.0..=30.0).suffix("s"));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Voltas");
+                    ui.selectable_value(&mut self.cd_ping_pong, false, "Dar voltas");
+                    ui.selectable_value(&mut self.cd_ping_pong, true, "Ir e voltar");
+                });
+                ui.horizontal(|ui| {
+                    ui.label(if self.cd_ping_pong { "Idas e voltas" } else { "Voltas" });
                     ui.add(
                         egui::Slider::new(&mut self.cd_spins, 1.0..=20.0)
                             .step_by(1.0)
                             .fixed_decimals(0),
                     );
                 });
+                if self.cd_ping_pong {
+                    ui.horizontal(|ui| {
+                        ui.label("Ângulo da ida");
+                        ui.add(egui::Slider::new(&mut self.cd_swing_deg, 10.0..=170.0).suffix("°"));
+                    });
+                }
                 ui.label(
-                    egui::RichText::new("loop perfeito: voltas inteiras, o fim emenda no início")
-                        .small()
-                        .color(muted()),
+                    egui::RichText::new(if self.cd_ping_pong {
+                        "sem dar volta: gira até o ângulo e volta; loop perfeito"
+                    } else {
+                        "loop perfeito: voltas inteiras, o fim emenda no início"
+                    })
+                    .small()
+                    .color(muted()),
                 );
                 ui.horizontal(|ui| {
                     ui.label("Tamanho da caixa");
@@ -10842,6 +11013,8 @@ fn cd_window(&mut self, ctx: &egui::Context) {
                                 spine: self.cd_spine.clone(),
                                 duration: self.cd_duration,
                                 spins: self.cd_spins,
+                                ping_pong: self.cd_ping_pong,
+                                swing_deg: self.cd_swing_deg,
                                 cover_frac: self.cd_frac,
                                 tilt_v_deg: self.cd_tilt_v,
                                 tilt_h_deg: self.cd_tilt_h,
@@ -10886,6 +11059,152 @@ fn cd_window(&mut self, ctx: &egui::Context) {
         }
     }
 
+    fn disc_window(&mut self, ctx: &egui::Context) {
+        if !self.disc_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("DISCO NA CAPA — disco saindo pela direita")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.label("Escolhe a capa; o disco sai pela direita girando, metade escondida atrás dela.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Capa").strong());
+                    let name = self
+                        .disc_cover
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "nenhuma imagem".into());
+                    ui.label(egui::RichText::new(name).color(muted()));
+                    if ui.button("Escolher...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Imagem", IMAGE_EXTS)
+                            .pick_file()
+                        {
+                            self.disc_cover = Some(path);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Disco");
+                    ui.selectable_value(&mut self.disc_kind, effects::DiscKind::Vinyl, "Vinil");
+                    ui.selectable_value(&mut self.disc_kind, effects::DiscKind::Cd, "CD");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Rótulo");
+                    ui.selectable_value(&mut self.disc_label_cover, true, "Imagem da capa");
+                    ui.selectable_value(&mut self.disc_label_cover, false, "Cor");
+                    if !self.disc_label_cover {
+                        ui.color_edit_button_srgb(&mut self.disc_label_color);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Fundo");
+                    ui.selectable_value(&mut self.disc_chroma, false, "Sem fundo (transparente)");
+                    ui.selectable_value(&mut self.disc_chroma, true, "Chroma verde");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Duração");
+                    ui.add(egui::Slider::new(&mut self.disc_duration, 2.0..=30.0).suffix("s"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Voltas");
+                    ui.add(
+                        egui::Slider::new(&mut self.disc_spins, 1.0..=20.0)
+                            .step_by(1.0)
+                            .fixed_decimals(0),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new("loop perfeito: voltas inteiras, o fim emenda no início")
+                        .small()
+                        .color(muted()),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Tamanho da capa");
+                    let mut pct = self.disc_frac * 100.0;
+                    if ui.add(egui::Slider::new(&mut pct, 35.0..=65.0).suffix("%")).changed() {
+                        self.disc_frac = pct / 100.0;
+                    }
+                });
+                ui.add_space(8.0);
+                if self.disc_rx.is_some() {
+                    let (done, total) = self.disc_progress;
+                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .fill(accent())
+                            .text(format!("gerando disco... {done}/{total} frames")),
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                } else {
+                    let ready = self.disc_cover.is_some();
+                    let btn = egui::Button::new(
+                        egui::RichText::new("Gerar disco na capa")
+                            .strong()
+                            .color(on_accent()),
+                    )
+                    .fill(accent())
+                    .min_size(egui::vec2(ui.available_width(), 36.0));
+                    if ui.add_enabled(ready, btn).clicked() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        media::spawn_disc(
+                            DiscOpts {
+                                cover: self.disc_cover.clone().unwrap(),
+                                duration: self.disc_duration,
+                                spins: self.disc_spins,
+                                cover_frac: self.disc_frac,
+                                kind: self.disc_kind,
+                                label_use_cover: self.disc_label_cover,
+                                label_color: self.disc_label_color,
+                                chroma_green: self.disc_chroma,
+                            },
+                            tx,
+                        );
+                        self.disc_rx = Some(rx);
+                        self.disc_progress = (0, 0);
+                    }
+                    if !ready {
+                        ui.label(egui::RichText::new("escolhe a capa pra gerar").small().color(muted()));
+                    }
+                }
+            });
+        self.disc_open = open;
+    }
+
+    fn poll_disc(&mut self) {
+        let Some(rx) = &self.disc_rx else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(CoverMsg::Progress(done, total)) => {
+                    self.disc_progress = (done, total);
+                }
+                Ok(CoverMsg::Done(result)) => {
+                    self.disc_rx = None;
+                    match result {
+                        Ok(path) => {
+                            self.disc_open = false;
+                            self.add_files(vec![path]);
+                            self.status = "disco na capa gerado e colocado na timeline".into();
+                        }
+                        Err(e) => {
+                            self.status = e;
+                        }
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let t = window_anim(ctx, "settings", self.settings_open);
         if !self.settings_open {
@@ -10910,6 +11229,7 @@ fn cd_window(&mut self, ctx: &egui::Context) {
                 anim_sidebar: ANIM_SIDEBAR.load(Ordering::Relaxed),
                 anim_tabs: ANIM_TABS.load(Ordering::Relaxed),
                 autosave_auto_open: AUTOSAVE_AUTO_OPEN.load(Ordering::Relaxed),
+                notifications: NOTIFICATIONS.load(Ordering::Relaxed),
                 mic_device: mic_device(),
                 audio_output: media::audio_output(),
                 keybinds: keybinds_snapshot(),
@@ -11042,6 +11362,26 @@ fn cd_window(&mut self, ctx: &egui::Context) {
                                             save_prefs(ui_zoom());
                                         }
                                         ui.label(egui::RichText::new("ligado: ao abrir com autosave recuperado, entra direto nele, sem perguntar. desligado: janela Restaurar/Descartar, como hoje.").small().color(muted()));
+                                        section(ui, "NOTIFICAÇÕES");
+                                        let mut notif = notifications_on();
+                                        if ui
+                                            .checkbox(
+                                                &mut notif,
+                                                "notificações do Windows (atualização e exportação)",
+                                            )
+                                            .changed()
+                                        {
+                                            NOTIFICATIONS.store(notif, Ordering::Relaxed);
+                                            save_prefs(ui_zoom());
+                                        }
+                                        ui.label(egui::RichText::new("toast no canto inferior direito, igual ao Hydra: versão nova disponível, atualização instalada e exportação concluída/falhou. clicar abre o app.").small().color(muted()));
+                                        if ui.button("Testar notificação").clicked() {
+                                            let (title, body) =
+                                                notify::update_available_text(&update::fmt_version(
+                                                    update::APP_VERSION,
+                                                ));
+                                            notify::toast(&title, &body);
+                                        }
                                     }
                                     1 => {
                                         section(ui, "COR DE DESTAQUE");
@@ -11408,6 +11748,7 @@ fn cd_window(&mut self, ctx: &egui::Context) {
                     ANIM_SIDEBAR.store(b.anim_sidebar, Ordering::Relaxed);
                     ANIM_TABS.store(b.anim_tabs, Ordering::Relaxed);
                     AUTOSAVE_AUTO_OPEN.store(b.autosave_auto_open, Ordering::Relaxed);
+                    NOTIFICATIONS.store(b.notifications, Ordering::Relaxed);
                     if let Ok(mut g) = MIC_DEVICE.lock() {
                         *g = b.mic_device.clone();
                     }
@@ -12419,6 +12760,7 @@ impl eframe::App for App {
         self.center(ctx);
         self.poll_cover();
         self.poll_cd();
+        self.poll_disc();
         self.poll_gen();
         self.resize_handles(ctx);
         self.autosave_tick();
@@ -12455,6 +12797,7 @@ impl eframe::App for App {
         self.export_window(ctx);
         self.cover_window(ctx);
         self.cd_window(ctx);
+        self.disc_window(ctx);
         self.brat_window(ctx);
         self.settings_window(ctx);
         self.start_screen(ctx);
@@ -12568,13 +12911,16 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--cover3d") {
-        // --cover3d frente.png verso.png saida.mp4 [duracao] [voltas]
+        // --cover3d frente.png verso.png saida.mp4 [duracao] [voltas] [ir-e-voltar [angulo]]
+        let ping_pong = args.get(pos + 6).map(|v| v == "ir-e-voltar").unwrap_or(false);
         let opts = Cover3dOpts {
             front: PathBuf::from(&args[pos + 1]),
             back: PathBuf::from(&args[pos + 2]),
             spine: None,
             duration: args.get(pos + 4).and_then(|v| v.parse().ok()).unwrap_or(10.0),
             spins: args.get(pos + 5).and_then(|v| v.parse().ok()).unwrap_or(5.0),
+            ping_pong,
+            swing_deg: args.get(pos + 7).and_then(|v| v.parse().ok()).unwrap_or(40.0),
             cover_frac: 0.72,
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -12598,13 +12944,16 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--cd3d") {
-        // --cd3d capa.png saida.webm [duracao] [voltas] [inclinacao_vertical] [inclinacao_horizontal]
+        // --cd3d capa.png saida.webm [duracao] [voltas] [inclinacao_vertical] [inclinacao_horizontal] [ir-e-voltar [angulo]]
+        let ping_pong = args.get(pos + 7).map(|v| v == "ir-e-voltar").unwrap_or(false);
         let opts = Cd3dOpts {
             front: PathBuf::from(&args[pos + 1]),
             back: None,
             spine: None,
             duration: args.get(pos + 3).and_then(|v| v.parse().ok()).unwrap_or(10.0),
             spins: args.get(pos + 4).and_then(|v| v.parse().ok()).unwrap_or(5.0),
+            ping_pong,
+            swing_deg: args.get(pos + 8).and_then(|v| v.parse().ok()).unwrap_or(40.0),
             cover_frac: 0.72,
             tilt_v_deg: args.get(pos + 5).and_then(|v| v.parse().ok()).unwrap_or(18.0),
             tilt_h_deg: args.get(pos + 6).and_then(|v| v.parse().ok()).unwrap_or(8.0),
@@ -12619,6 +12968,43 @@ fn main() -> eframe::Result<()> {
                     Ok(path) => {
                         std::fs::copy(&path, &dest).unwrap();
                         println!("CD 3D gerado em {}", dest.display());
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+                break;
+            }
+        }
+        return Ok(());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--disco") {
+        // --disco capa.png saida.webm [duracao] [voltas] [vinil|cd] [chroma]
+        let kind = if args.get(pos + 5).map(|v| v == "cd").unwrap_or(false) {
+            effects::DiscKind::Cd
+        } else {
+            effects::DiscKind::Vinyl
+        };
+        let opts = DiscOpts {
+            cover: PathBuf::from(&args[pos + 1]),
+            duration: args.get(pos + 3).and_then(|v| v.parse().ok()).unwrap_or(10.0),
+            spins: args.get(pos + 4).and_then(|v| v.parse().ok()).unwrap_or(5.0),
+            cover_frac: 0.60,
+            kind,
+            label_use_cover: true,
+            label_color: [120, 40, 180],
+            chroma_green: args.get(pos + 6).map(|v| v == "chroma").unwrap_or(false),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        media::spawn_disc(opts, tx);
+        let dest = PathBuf::from(&args[pos + 2]);
+        while let Ok(msg) = rx.recv() {
+            if let CoverMsg::Done(result) = msg {
+                match result {
+                    Ok(path) => {
+                        std::fs::copy(&path, &dest).unwrap();
+                        println!("disco na capa gerado em {}", dest.display());
                     }
                     Err(e) => {
                         eprintln!("{e}");
@@ -12760,9 +13146,10 @@ mod prefs_tests {
     use super::{
         anim_effective, autosave_open_decision, clamp_ui_zoom, ease_out, fit_window_size,
         forced_theme_for_line, loop_wrap, on_accent_for, palette_for, slide_width,
-        collect_media_files, default_keybind, grid_step, keybind_conflict, sanitize_import_name, snap_blade_time, snap_blade_time_on, snap_to_grid, tl_clamp_offset, tl_fit_zoom, tl_pan_offset, tl_scale_track_heights, tl_wheel_action, tl_zoom_at_cursor, tl_zoom_selection, zoom_after, AutosaveOpen, KeyBind, Prefs, TimelineGeom, TlWheel, THEME_ACCENTS, THEME_NAMES,
+        collect_media_files, default_keybind, update_check_due, grid_step, keybind_conflict, sanitize_import_name, snap_blade_time, snap_blade_time_on, snap_to_grid, tl_clamp_offset, tl_fit_zoom, tl_pan_offset, tl_scale_track_heights, tl_wheel_action, tl_zoom_at_cursor, tl_zoom_selection, zoom_after, AutosaveOpen, KeyBind, Prefs, TimelineGeom, TlWheel, THEME_ACCENTS, THEME_NAMES,
     };
     use crate::model::{Clip, MediaKind, Project};
+    use std::time::Duration;
 
     #[test]
     fn drop_pasta_nome_e_posicao_na_timeline() {
@@ -12815,6 +13202,7 @@ mod prefs_tests {
         assert_eq!(prefs.export_quality, 1);
         assert_eq!(prefs.export_resolution, 1); // 1080p, o HD de antes
         assert!(prefs.autosave_auto_open); // padrão ligado (0.40)
+        assert!(prefs.notifications); // toast ligado por padrão
         assert_eq!(prefs.theme, 5);
     }
 
@@ -13314,5 +13702,13 @@ mod prefs_tests {
         let text = serde_json::to_string(&prefs).unwrap();
         let back: Prefs = serde_json::from_str(&text).unwrap();
         assert_eq!(back.keybinds[0].1.key, "F");
+    }
+
+    #[test]
+    fn checagem_periodica_de_atualizacao() {
+        assert!(!update_check_due(Duration::from_secs(0)));
+        assert!(!update_check_due(Duration::from_secs(29 * 60)));
+        assert!(update_check_due(Duration::from_secs(30 * 60)));
+        assert!(update_check_due(Duration::from_secs(2 * 60 * 60)));
     }
 }

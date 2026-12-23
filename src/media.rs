@@ -1239,8 +1239,26 @@ pub struct Cover3dOpts {
     pub back: PathBuf,
     pub spine: Option<PathBuf>,
     pub duration: f64,
-    pub spins: f64, // voltas completas no clipe
+    pub spins: f64, // voltas completas (ou idas-e-voltas) no clipe
     pub cover_frac: f32,
+    /// true = não dá volta: só ir e voltar (ping-pong).
+    pub ping_pong: bool,
+    /// Ângulo máximo da ida no ping-pong, em graus (cada lado).
+    pub swing_deg: f32,
+}
+
+/// Ângulo de giro no instante normalizado `t` em [0, 1).
+/// Dar voltas: `spins` voltas completas. Ir e voltar: oscila
+/// entre -swing e +swing com seno (suave nas pontas, sem volta
+/// completa); com `spins` inteiro o fim emenda no início nos
+/// dois modos (loop perfeito, inclusive a velocidade).
+pub fn spin_angle(t: f64, spins: f64, ping_pong: bool, swing_deg: f32) -> f32 {
+    if ping_pong {
+        let swing = (swing_deg as f64).to_radians();
+        (swing * (t * spins * std::f64::consts::TAU).sin()) as f32
+    } else {
+        (t * spins * std::f64::consts::TAU) as f32
+    }
 }
 
 pub enum CoverMsg {
@@ -1332,7 +1350,7 @@ fn generate_cover3d(opts: &Cover3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf
     let mut stdin = child.stdin.take().ok_or("sem stdin do FFmpeg")?;
     for i in 0..total {
         let t = i as f64 / total as f64;
-        let angle = (t * opts.spins * std::f64::consts::TAU) as f32;
+        let angle = spin_angle(t, opts.spins, opts.ping_pong, opts.swing_deg);
         let frame = crate::effects::render_cover3d(
             &front,
             &back,
@@ -1364,8 +1382,12 @@ pub struct Cd3dOpts {
     pub back: Option<PathBuf>,
     pub spine: Option<PathBuf>,
     pub duration: f64,
-    pub spins: f64, // voltas completas no clipe (loop perfeito)
+    pub spins: f64, // voltas completas (ou idas-e-voltas) no clipe
     pub cover_frac: f32,
+    /// true = não dá volta: só ir e voltar (ping-pong).
+    pub ping_pong: bool,
+    /// Ângulo máximo da ida no ping-pong, em graus (cada lado).
+    pub swing_deg: f32,
     pub tilt_v_deg: f32, // inclinação vertical (topo pra trás)
     pub tilt_h_deg: f32, // inclinação horizontal (tomba de lado)
     pub transparent_bg: bool,
@@ -1433,7 +1455,7 @@ fn generate_cd3d(opts: &Cd3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf, Stri
     for i in 0..total {
         // t em [0,1): fim emenda no início (loop perfeito)
         let t = i as f64 / total as f64;
-        let angle = (t * opts.spins * std::f64::consts::TAU) as f32;
+        let angle = spin_angle(t, opts.spins, opts.ping_pong, opts.swing_deg);
         let frame = crate::effects::render_cd3d(
             &front,
             back.as_ref(),
@@ -1458,6 +1480,97 @@ fn generate_cd3d(opts: &Cd3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf, Stri
         .map_err(|e| format!("erro gerando o CD 3D: {e}"))?;
     if !status.success() || !out_path.is_file() {
         return Err("a geração do CD 3D falhou".into());
+    }
+    Ok(out_path)
+}
+
+pub struct DiscOpts {
+    pub cover: PathBuf,
+    pub duration: f64,
+    pub spins: f64, // voltas inteiras no clipe (loop perfeito)
+    pub cover_frac: f32,
+    pub kind: crate::effects::DiscKind,
+    pub label_use_cover: bool,
+    pub label_color: [u8; 3],
+    /// false = sem fundo (WebM alpha); true = chroma verde (MP4).
+    pub chroma_green: bool,
+}
+
+/// Gera o clipe "Disco na capa": capa quadrada com o disco
+/// (vinil/CD) saindo pela direita e girando no sentido horário.
+/// Sem fundo vira WebM com alpha; chroma verde vira MP4.
+pub fn spawn_disc(opts: DiscOpts, tx: Sender<CoverMsg>) {
+    std::thread::spawn(move || {
+        let result = generate_disc(&opts, &tx);
+        let _ = tx.send(CoverMsg::Done(result));
+    });
+}
+
+fn generate_disc(opts: &DiscOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let cover = decode_image_square(&opts.cover, 1024)?;
+    let size = 1080u32;
+    let fps = 30.0f64;
+    let total = (opts.duration * fps).round().max(1.0) as u64;
+    let ext = if opts.chroma_green { "mp4" } else { "webm" };
+    let out_path = std::env::temp_dir().join(format!(
+        "cybergrunge-disco-{}.{ext}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args([
+        "-y", "-v", "error",
+        "-f", "rawvideo",
+        "-pix_fmt", "rgba",
+        "-s", &format!("{size}x{size}"),
+        "-r", "30",
+        "-i", "-",
+        "-an",
+    ]);
+    if opts.chroma_green {
+        cmd.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "fast"]);
+    } else {
+        cmd.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "24", "-deadline", "good", "-cpu-used", "4"]);
+    }
+    cmd.arg(&out_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("não consegui abrir o FFmpeg: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("sem stdin do FFmpeg")?;
+    for i in 0..total {
+        // t em [0,1): voltas inteiras, fim emenda no início
+        let t = i as f64 / total as f64;
+        let angle = (t * opts.spins * std::f64::consts::TAU) as f32;
+        let frame = crate::effects::render_disc_overlay(
+            &cover,
+            angle,
+            size,
+            opts.cover_frac,
+            opts.kind,
+            opts.label_use_cover,
+            opts.label_color,
+            opts.chroma_green,
+        );
+        stdin
+            .write_all(&frame.data)
+            .map_err(|e| format!("erro gerando o disco: {e}"))?;
+        if i % 10 == 0 {
+            let _ = tx.send(CoverMsg::Progress(i, total));
+        }
+    }
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|e| format!("erro gerando o disco: {e}"))?;
+    if !status.success() || !out_path.is_file() {
+        return Err("a geração do disco falhou".into());
     }
     Ok(out_path)
 }
@@ -2501,6 +2614,26 @@ pub fn beats_from_pcm(samples: &[f32], sr: f64) -> (Vec<f64>, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ir_e_voltar_sem_dar_volta_loop_perfeito() {
+        // dar voltas: meia volta no meio, volta inteira no fim
+        assert!((spin_angle(0.5, 1.0, false, 40.0) - std::f32::consts::PI).abs() < 1e-5);
+        // ir e voltar: começa de frente, vai até +40°, volta de
+        // frente no meio, vai até -40° e emenda de frente no fim
+        let swing = 40.0f32.to_radians();
+        assert!(spin_angle(0.0, 1.0, true, 40.0).abs() < 1e-6);
+        assert!((spin_angle(0.25, 1.0, true, 40.0) - swing).abs() < 1e-5);
+        assert!(spin_angle(0.5, 1.0, true, 40.0).abs() < 1e-5);
+        assert!((spin_angle(0.75, 1.0, true, 40.0) + swing).abs() < 1e-5);
+        assert!(spin_angle(1.0, 1.0, true, 40.0).abs() < 1e-5);
+        // nunca passa do ângulo da ida (sem volta completa),
+        // mesmo com várias idas-e-voltas
+        for i in 0..=1000 {
+            let a = spin_angle(i as f64 / 1000.0, 5.0, true, 40.0);
+            assert!(a.abs() <= swing + 1e-5, "ângulo {a} passou da ida");
+        }
+    }
 
     #[test]
     fn drop_aceitacao_extensao_e_conteudo() {

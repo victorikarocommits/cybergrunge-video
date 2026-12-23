@@ -6,7 +6,25 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Cozygrade: 0.40.06 — atual
+## Cozygrade: 0.40.07 — atual
+
+[ GERAL ]
+
+- Notificação do Windows estilo Hydra, checagem automática
+  de atualização
+
+[ GERAR ]
+
+- Adicionado Disco na capa: vinil ou CD girando atrás da
+  capa
+- CD 3D e Capa 3D com opção Ir e voltar, sem dar volta
+
+[ EFEITOS ]
+
+- Efeito sobre clipe transparente não vira mais fundo
+  preto
+
+### Cozygrade: 0.40.06
 
 [ GERAR ]
 

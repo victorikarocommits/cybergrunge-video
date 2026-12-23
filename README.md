@@ -4,12 +4,12 @@ Editor de vídeo simplificado estilo CapCut/Clipchamp, em Rust (egui),
 com a pilha de efeitos do cybergrunge inteira — e os que só existem
 em vídeo. FFmpeg por baixo pra ler e exportar qualquer formato.
 
-**Versão atual: Cozygrade: 0.40.06** — novidades em
+**Versão atual: Cozygrade: 0.40.07** — novidades em
 [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## Rodar
 
-Windows: roda o `CybergrungeVideo-Setup-v0.40.06.exe`. O instalador
+Windows: roda o `CybergrungeVideo-Setup-v0.40.07.exe`. O instalador
 pede administrador (UAC) no começo, então dá pra instalar em
 Program Files ou em outro disco sem configurar nada na mão. O app
 em si roda como usuário comum — não marca "executar como
