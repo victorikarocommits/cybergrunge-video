@@ -6,7 +6,19 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Cozygrade: 0.40.04 — atual
+## Cozygrade: 0.40.05 — atual
+
+[ GERAR ]
+
+- Adicionado CD 3D: caixa de CD com a capa girando
+  inclinada
+
+[ TIMELINE ]
+
+- Zoom out enquadra a timeline inteira, mesmo em
+  projeto longo
+
+### Cozygrade: 0.40.04
 
 [ EXPORTAÇÃO ]
 

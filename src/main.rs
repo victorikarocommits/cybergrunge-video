@@ -19,7 +19,7 @@ mod update;
 
 use effects::Frame;
 use icons::{draw_lucide, LIcon};
-use media::{AudioPreview, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
+use media::{AudioPreview, Cd3dOpts, Cover3dOpts, CoverMsg, Preview, PreviewCmd, SetupMsg};
 use model::{
     fmt_time, presets, AudioVisual, BlendMode, CanvasFormat, Clip, EffectInstance, EffectKind,
     BratMode, ChromaBgMode, FitMode, MediaKind, Project, TextAnim, TextPos, TextPreset, Transition, UserPreset, AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS,
@@ -44,11 +44,12 @@ const RELEASE_NAME: &str = "Cozygrade";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "EXPORTAÇÃO",
-        &[
-            "Exportação muito mais rápida: pipeline, GPU e caminho rápido",
-            "Efeitos VHS, Grain e RGB Split otimizados",
-        ],
+        "GERAR",
+        &["Adicionado CD 3D: caixa de CD com a capa girando inclinada"],
+    ),
+    (
+        "TIMELINE",
+        &["Zoom out enquadra a timeline inteira, mesmo em projeto longo"],
     ),
 ];
 /// Notas da atualização GRANDE da linha atual (Cozygrade 0.40),
@@ -494,7 +495,9 @@ fn tl_wheel_action(ctrl: bool, alt: bool, shift: bool) -> TlWheel {
         TlWheel::ScrollVertical
     }
 }
-const TL_ZOOM_MIN: f32 = 8.0;
+/// Zoom mínimo bem baixo: ajustar/Shift+4 enquadra a timeline
+/// inteira mesmo em projeto de horas (0,05 px/s = 1h em 180px).
+const TL_ZOOM_MIN: f32 = 0.05;
 const TL_ZOOM_MAX: f32 = 240.0;
 /// Zoom da timeline centrado no cursor: o tempo embaixo do mouse
 /// fica no mesmo lugar da tela. `cursor_rel_x` é o x do mouse
@@ -535,6 +538,12 @@ fn tl_zoom_selection(viewport_w: f32, pad: f32, t1: f64, t2: f64) -> (f32, f32) 
     let zoom = (((viewport_w - pad).max(40.0) as f64) / span) as f32;
     let zoom = zoom.clamp(TL_ZOOM_MIN, TL_ZOOM_MAX);
     (zoom, (t1.min(t2) as f32 * zoom).max(0.0))
+}
+/// Zoom que enquadra a timeline inteira na área útil
+/// (ajustar / Shift+4), sem piso que corte projeto longo.
+fn tl_fit_zoom(viewport_w: f32, pad: f32, total: f64) -> f32 {
+    (((viewport_w - pad - 20.0).max(80.0)) / total.max(1.0) as f32)
+        .clamp(TL_ZOOM_MIN, TL_ZOOM_MAX)
 }
 /// Escala a altura de todas as trilhas (zoom vertical FL),
 /// cada uma presa em 16..=160. Devolve as alturas e a razão da
@@ -1518,6 +1527,18 @@ struct App {
     cover_frac: f32,
     cover_rx: Option<Receiver<CoverMsg>>,
     cover_progress: (u64, u64),
+    // gerador de CD 3D (jewel case girando inclinado)
+    cd_open: bool,
+    cd_front: Option<PathBuf>,
+    cd_back: Option<PathBuf>,
+    cd_spine: Option<PathBuf>,
+    cd_duration: f64,
+    cd_spins: f64,
+    cd_frac: f32,
+    cd_tilt: f32,
+    cd_transparent: bool,
+    cd_rx: Option<Receiver<CoverMsg>>,
+    cd_progress: (u64, u64),
     effect_search: String,
     loop_playback: bool,
     tool: u8, // 0 selecionar(E) 1 cortar(C) 2 crop 3 texto 4 mover 5 congelar 6 mute(T) 7 slip(S) 8 desenhar(P) 9 apagar(D) 10 zoom(Z) 11 chop 12 pintar(B) 13 playback(Y)
@@ -1852,6 +1873,17 @@ impl App {
             cover_frac: 0.72,
             cover_rx: None,
             cover_progress: (0, 0),
+            cd_open: false,
+            cd_front: None,
+            cd_back: None,
+            cd_spine: None,
+            cd_duration: 10.0,
+            cd_spins: 5.0,
+            cd_frac: 0.72,
+            cd_tilt: 18.0,
+            cd_transparent: false,
+            cd_rx: None,
+            cd_progress: (0, 0),
             effect_search: String::new(),
             loop_playback: false,
             tool: 0,
@@ -5534,6 +5566,7 @@ impl App {
                         (3, "Texto animado", "texto subindo sobre fundo escuro, 4s"),
                         (4, "Visualizer da música", "estilo escolhido abaixo, do clipe de áudio selecionado"),
                         (5, "Brat", "verde brat, palavra por palavra igual à trend"),
+                        (6, "CD 3D", "caixa de CD com a capa girando inclinada"),
                     ] {
                         let (fill, fg) = if kind == 5 {
                             (egui::Color32::from_rgb(138, 206, 0), egui::Color32::BLACK)
@@ -5548,6 +5581,8 @@ impl App {
                         if ui.add_enabled(self.gen_rx.is_none(), btn).clicked() {
                             if kind == 0 {
                                 self.cover_open = true;
+                            } else if kind == 6 {
+                                self.cd_open = true;
                             } else if kind == 5 {
                                 self.open_brat_window(None);
                             } else {
@@ -8133,8 +8168,7 @@ impl App {
     /// Zoom total: tudo cabe na área útil (Shift+4 / ajustar).
     fn tl_fit_all(&mut self) {
         let total = self.project.total_duration().max(1.0);
-        self.zoom = (((self.tl_viewport_w() - 68.0 - 20.0).max(80.0)) / total as f32)
-            .clamp(TL_ZOOM_MIN, TL_ZOOM_MAX);
+        self.zoom = tl_fit_zoom(self.tl_viewport_w(), 68.0, total);
         self.tl_offset.x = 0.0;
     }
     /// Centraliza o playhead na área útil, mantendo o zoom (Shift+0).
@@ -8281,7 +8315,7 @@ impl App {
                     }
                     ui.separator();
                     lucide_label(ui, LIcon::ZoomIn);
-                    ui.add(egui::Slider::new(&mut self.zoom, TL_ZOOM_MIN..=TL_ZOOM_MAX).show_value(false))
+                    ui.add(egui::Slider::new(&mut self.zoom, TL_ZOOM_MIN..=TL_ZOOM_MAX).logarithmic(true).show_value(false))
                         .on_hover_text("zoom da timeline");
                     if lucide_icon_button(ui, LIcon::Maximize2, false, true, "ajustar").on_hover_text("ajustar: mostrar tudo (Shift+4) · Alt+roda ou Ctrl+roda zoom no cursor").clicked() {
                         self.tl_fit_all();
@@ -8543,10 +8577,10 @@ impl App {
             painter.rect_filled(ruler, 0.0, panel());
             // régua: ou segundos ou compassos do BPM, nunca os dois
             // (grade ligada esconde a marcação de segundos)
-            let step = [0.5f64, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
+            let step = [0.5f64, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0]
                 .into_iter()
                 .find(|s| *s as f32 * self.zoom >= 56.0)
-                .unwrap_or(60.0);
+                .unwrap_or(3600.0);
             let mut tt = 0.0;
             while !self.grid_on && tt <= total + step {
                 let x = x_of(tt);
@@ -10663,6 +10697,161 @@ impl App {
         }
     }
 
+fn cd_window(&mut self, ctx: &egui::Context) {
+        if !self.cd_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("CD 3D — caixa de CD girando inclinada")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                ui.label("Escolhe a capa do CD; a caixa girando inclinada cai na timeline.");
+                ui.add_space(6.0);
+                for (label, slot) in [
+                    ("Capa (frente)", &mut self.cd_front),
+                    ("Verso (opcional)", &mut self.cd_back),
+                    ("Lombada (opcional)", &mut self.cd_spine),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(label).strong());
+                        let name = slot
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "nenhuma imagem".into());
+                        ui.label(egui::RichText::new(name).color(muted()));
+                        if ui.button("Escolher...").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Imagem", IMAGE_EXTS)
+                                .pick_file()
+                            {
+                                *slot = Some(path);
+                            }
+                        }
+                    });
+                }
+                ui.label(
+                    egui::RichText::new("sem verso, atrás vai a bandeja com o disco do CD")
+                        .small()
+                        .color(muted()),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Duração");
+                    ui.add(egui::Slider::new(&mut self.cd_duration, 2.0..=30.0).suffix("s"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Voltas");
+                    ui.add(
+                        egui::Slider::new(&mut self.cd_spins, 1.0..=20.0)
+                            .step_by(1.0)
+                            .fixed_decimals(0),
+                    );
+                });
+                ui.label(
+                    egui::RichText::new("loop perfeito: voltas inteiras, o fim emenda no início")
+                        .small()
+                        .color(muted()),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Tamanho da caixa");
+                    let mut pct = self.cd_frac * 100.0;
+                    if ui.add(egui::Slider::new(&mut pct, 30.0..=95.0).suffix("%")).changed() {
+                        self.cd_frac = pct / 100.0;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Inclinação");
+                    ui.add(egui::Slider::new(&mut self.cd_tilt, 0.0..=45.0).suffix("°"));
+                });
+                ui.label(
+                    egui::RichText::new("0° gira reto; mais inclinação tomba a caixa no giro")
+                        .small()
+                        .color(muted()),
+                );
+                ui.checkbox(&mut self.cd_transparent, "Fundo transparente (WebM com alpha)");
+                if !self.cd_transparent {
+                    ui.label(
+                        egui::RichText::new("fundo roxo/magenta com estrelas, igual à referência")
+                            .small()
+                            .color(muted()),
+                    );
+                }
+                ui.add_space(8.0);
+                if self.cd_rx.is_some() {
+                    let (done, total) = self.cd_progress;
+                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .fill(accent())
+                            .text(format!("gerando CD 3D... {done}/{total} frames")),
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(120));
+                } else {
+                    let ready = self.cd_front.is_some();
+                    let btn = egui::Button::new(
+                        egui::RichText::new("Gerar CD girando")
+                            .strong()
+                            .color(on_accent()),
+                    )
+                    .fill(accent())
+                    .min_size(egui::vec2(ui.available_width(), 36.0));
+                    if ui.add_enabled(ready, btn).clicked() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        media::spawn_cd3d(
+                            Cd3dOpts {
+                                front: self.cd_front.clone().unwrap(),
+                                back: self.cd_back.clone(),
+                                spine: self.cd_spine.clone(),
+                                duration: self.cd_duration,
+                                spins: self.cd_spins,
+                                cover_frac: self.cd_frac,
+                                tilt_deg: self.cd_tilt,
+                                transparent_bg: self.cd_transparent,
+                            },
+                            tx,
+                        );
+                        self.cd_rx = Some(rx);
+                        self.cd_progress = (0, 0);
+                    }
+                    if !ready {
+                        ui.label(egui::RichText::new("escolhe a capa pra gerar").small().color(muted()));
+                    }
+                }
+            });
+        self.cd_open = open;
+    }
+
+    fn poll_cd(&mut self) {
+        let Some(rx) = &self.cd_rx else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(CoverMsg::Progress(done, total)) => {
+                    self.cd_progress = (done, total);
+                }
+                Ok(CoverMsg::Done(result)) => {
+                    self.cd_rx = None;
+                    match result {
+                        Ok(path) => {
+                            self.cd_open = false;
+                            self.add_files(vec![path]);
+                            self.status = "CD 3D gerado e colocado na timeline".into();
+                        }
+                        Err(e) => {
+                            self.status = e;
+                        }
+                    }
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let t = window_anim(ctx, "settings", self.settings_open);
         if !self.settings_open {
@@ -12195,6 +12384,7 @@ impl eframe::App for App {
         self.timeline(ctx);
         self.center(ctx);
         self.poll_cover();
+        self.poll_cd();
         self.poll_gen();
         self.resize_handles(ctx);
         self.autosave_tick();
@@ -12230,6 +12420,7 @@ impl eframe::App for App {
         }
         self.export_window(ctx);
         self.cover_window(ctx);
+        self.cd_window(ctx);
         self.brat_window(ctx);
         self.settings_window(ctx);
         self.start_screen(ctx);
@@ -12372,6 +12563,38 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--cd3d") {
+        // --cd3d capa.png saida.mp4 [duracao] [voltas] [inclinacao]
+        let opts = Cd3dOpts {
+            front: PathBuf::from(&args[pos + 1]),
+            back: None,
+            spine: None,
+            duration: args.get(pos + 3).and_then(|v| v.parse().ok()).unwrap_or(10.0),
+            spins: args.get(pos + 4).and_then(|v| v.parse().ok()).unwrap_or(5.0),
+            cover_frac: 0.72,
+            tilt_deg: args.get(pos + 5).and_then(|v| v.parse().ok()).unwrap_or(18.0),
+            transparent_bg: false,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        media::spawn_cd3d(opts, tx);
+        let dest = PathBuf::from(&args[pos + 2]);
+        while let Ok(msg) = rx.recv() {
+            if let CoverMsg::Done(result) = msg {
+                match result {
+                    Ok(path) => {
+                        std::fs::copy(&path, &dest).unwrap();
+                        println!("CD 3D gerado em {}", dest.display());
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+                break;
+            }
+        }
+        return Ok(());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--render") {
         // --render projeto.json saida.mp4 [resolução:
         // 4k|1080p|720p|480p|360p|240p|144p|32bits] [qualidade:
@@ -12502,7 +12725,7 @@ mod prefs_tests {
     use super::{
         anim_effective, autosave_open_decision, clamp_ui_zoom, ease_out, fit_window_size,
         forced_theme_for_line, loop_wrap, on_accent_for, palette_for, slide_width,
-        collect_media_files, default_keybind, grid_step, keybind_conflict, sanitize_import_name, snap_blade_time, snap_blade_time_on, snap_to_grid, tl_clamp_offset, tl_pan_offset, tl_scale_track_heights, tl_wheel_action, tl_zoom_at_cursor, tl_zoom_selection, zoom_after, AutosaveOpen, KeyBind, Prefs, TimelineGeom, TlWheel, THEME_ACCENTS, THEME_NAMES,
+        collect_media_files, default_keybind, grid_step, keybind_conflict, sanitize_import_name, snap_blade_time, snap_blade_time_on, snap_to_grid, tl_clamp_offset, tl_fit_zoom, tl_pan_offset, tl_scale_track_heights, tl_wheel_action, tl_zoom_at_cursor, tl_zoom_selection, zoom_after, AutosaveOpen, KeyBind, Prefs, TimelineGeom, TlWheel, THEME_ACCENTS, THEME_NAMES,
     };
     use crate::model::{Clip, MediaKind, Project};
 
@@ -13017,6 +13240,14 @@ mod prefs_tests {
         assert!((ratio - 2.0).abs() < 0.001);
         let (heights, _) = tl_scale_track_heights([160.0; 6], 2.0);
         assert!(heights.iter().all(|h| *h == 160.0));
+        // ajustar enquadra projeto longo inteiro (10min, 1h, 4h)
+        for total in [600.0, 3600.0, 14400.0] {
+            let z = tl_fit_zoom(1000.0, 68.0, total);
+            assert!(68.0 + total as f32 * z <= 1000.0, "total {total} zoom {z} não coube");
+        }
+        // zoom out na roda também desce abaixo dos antigos 8 px/s
+        let (z, _) = tl_zoom_at_cursor(8.0, 0.01, 0.0, 500.0, 68.0);
+        assert!(z < 8.0);
     }
 
     #[test]

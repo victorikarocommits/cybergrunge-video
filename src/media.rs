@@ -1274,6 +1274,106 @@ fn generate_cover3d(opts: &Cover3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf
     Ok(out_path)
 }
 
+pub struct Cd3dOpts {
+    pub front: PathBuf,
+    pub back: Option<PathBuf>,
+    pub spine: Option<PathBuf>,
+    pub duration: f64,
+    pub spins: f64, // voltas completas no clipe (loop perfeito)
+    pub cover_frac: f32,
+    pub tilt_deg: f32, // inclinação do eixo do giro
+    pub transparent_bg: bool,
+}
+
+/// Gera o clipe do CD 3D (jewel case) girando inclinado como
+/// MP4 temporário (ou WebM com alpha, se fundo transparente);
+/// o app importa ele como clipe normal da timeline.
+pub fn spawn_cd3d(opts: Cd3dOpts, tx: Sender<CoverMsg>) {
+    std::thread::spawn(move || {
+        let result = generate_cd3d(&opts, &tx);
+        let _ = tx.send(CoverMsg::Done(result));
+    });
+}
+
+fn generate_cd3d(opts: &Cd3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let front = decode_image_square(&opts.front, 1024)?;
+    let back = match &opts.back {
+        Some(path) => Some(decode_image_square(path, 1024)?),
+        None => None,
+    };
+    let spine = match &opts.spine {
+        Some(path) => Some(decode_image_square(path, 1024)?),
+        None => None,
+    };
+    let size = 1080u32;
+    let fps = 30.0f64;
+    let total = (opts.duration * fps).round().max(1.0) as u64;
+    let ext = if opts.transparent_bg { "webm" } else { "mp4" };
+    let out_path = std::env::temp_dir().join(format!(
+        "cybergrunge-cd3d-{}.{ext}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let mut cmd = Command::new(tool_path("ffmpeg"));
+    cmd.args([
+        "-y", "-v", "error",
+        "-f", "rawvideo",
+        "-pix_fmt", "rgba",
+        "-s", &format!("{size}x{size}"),
+        "-r", "30",
+        "-i", "-",
+        "-an",
+    ]);
+    if opts.transparent_bg {
+        // VP9 com canal alpha (yuva420p)
+        cmd.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", "24", "-deadline", "good", "-cpu-used", "4"]);
+    } else {
+        cmd.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "fast"]);
+    }
+    cmd.arg(&out_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("não consegui abrir o FFmpeg: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("sem stdin do FFmpeg")?;
+    let tilt = opts.tilt_deg.to_radians();
+    for i in 0..total {
+        // t em [0,1): fim emenda no início (loop perfeito)
+        let t = i as f64 / total as f64;
+        let angle = (t * opts.spins * std::f64::consts::TAU) as f32;
+        let frame = crate::effects::render_cd3d(
+            &front,
+            back.as_ref(),
+            spine.as_ref(),
+            angle,
+            tilt,
+            size,
+            opts.cover_frac,
+            opts.transparent_bg,
+        );
+        stdin
+            .write_all(&frame.data)
+            .map_err(|e| format!("erro gerando o CD 3D: {e}"))?;
+        if i % 10 == 0 {
+            let _ = tx.send(CoverMsg::Progress(i, total));
+        }
+    }
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|e| format!("erro gerando o CD 3D: {e}"))?;
+    if !status.success() || !out_path.is_file() {
+        return Err("a geração do CD 3D falhou".into());
+    }
+    Ok(out_path)
+}
+
 // ------------------------------------------------- frame solto / tracking
 
 /// Extrai um frame do clipe no tempo local (pra compor sobreposição

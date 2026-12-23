@@ -390,6 +390,277 @@ pub fn render_cover3d(
     out
 }
 
+/// CD 3D (jewel case) girando INCLINADO: caixa de CD de verdade —
+/// moldura clara de plástico ao redor da capa, lombada preta à
+/// esquerda, brilho especular forte varrendo a capa conforme o
+/// ângulo (luz fixa, igual ao vídeo de referência), fundo escuro
+/// roxo/magenta com estrelas. `tilt` em radianos inclina o eixo
+/// do giro (topo pra trás/lado, perspectiva de cima); 0 = giro
+/// reto igual à Capa 3D. `transparent_bg` deixa o fundo com
+/// alpha 0 (pra gerar WebM com transparência). Verso `None`
+/// desenha a bandeja escura com o disco do CD.
+#[allow(clippy::too_many_arguments)]
+pub fn render_cd3d(
+    front: &Frame,
+    back: Option<&Frame>,
+    spine_tex: Option<&Frame>,
+    angle: f32,
+    tilt: f32,
+    size: u32,
+    cover_frac: f32,
+    transparent_bg: bool,
+) -> Frame {
+    let mut out = Frame::new(size, size);
+    // fundo: degradê roxo escuro -> magenta no horizonte + estrelas
+    if !transparent_bg {
+        let s = size as f32;
+        for y in 0..size {
+            let v = y as f32 / s;
+            for x in 0..size {
+                let u = x as f32 / s;
+                // brilho magenta atrás da caixa, mais forte no meio-baixo
+                let glow = (-(((u - 0.5) * 1.6).powi(2) + ((v - 0.62) * 1.9).powi(2))).exp();
+                let mut r = mix(16.0, 46.0, v) + glow * 105.0;
+                let mut g = mix(6.0, 10.0, v) + glow * 14.0;
+                let mut b = mix(34.0, 58.0, v) + glow * 78.0;
+                // vinheta
+                let vig = 1.0 - 0.45 * (((u - 0.5) * 2.0).powi(2) + ((v - 0.5) * 2.0).powi(2)).min(1.0);
+                r *= vig;
+                g *= vig;
+                b *= vig;
+                // estrelinhas determinísticas (não piscam: loop limpo)
+                let cell = 7i64;
+                let (cx, cy) = (x as i64 / cell, y as i64 / cell);
+                if hash01(cx, cy, 77) > 0.965 {
+                    let sx = (hash01(cx, cy, 78) * cell as f32) as i64;
+                    let sy = (hash01(cx, cy, 79) * cell as f32) as i64;
+                    if x as i64 % cell == sx && y as i64 % cell == sy {
+                        let tw = 120.0 + hash01(cx, cy, 80) * 135.0;
+                        r += tw;
+                        g += tw;
+                        b += tw;
+                    }
+                }
+                let i = ((y * size + x) * 4) as usize;
+                out.data[i] = clamp255(r);
+                out.data[i + 1] = clamp255(g);
+                out.data[i + 2] = clamp255(b);
+                out.data[i + 3] = 255;
+            }
+        }
+    }
+    let half = size as f32 * cover_frac / 2.0;
+    let depth = half * 0.13; // jewel case é mais grossa que a capa
+    let cx = size as f32 / 2.0;
+    let cy = size as f32 / 2.0;
+    let focal = size as f32 * 2.2;
+    let (sin, cos) = angle.sin_cos();
+    let (tsin, tcos) = tilt.sin_cos();
+    // inclinação também tomba de lado um pouco (eixo inclinado)
+    let roll = tilt * 0.45;
+    let (rsin, rcos) = roll.sin_cos();
+
+    // giro no eixo vertical -> inclina pra trás (X) -> tomba (Z)
+    let project = |x: f32, y: f32, z: f32| -> (f32, f32, f32) {
+        let xr = x * cos - z * sin;
+        let zr = x * sin + z * cos;
+        // topo pra trás: gira em X (y pra cima afasta)
+        let yr = y * tcos - zr * tsin;
+        let zr2 = y * tsin + zr * tcos;
+        let x2 = xr * rcos - yr * rsin;
+        let y2 = xr * rsin + yr * rcos;
+        let s = focal / (focal + zr2);
+        (cx + x2 * s, cy + y2 * s, zr2)
+    };
+
+    let mut zbuf = vec![f32::INFINITY; (size * size) as usize];
+
+    // kind: 0 frente, 1 verso, 2 lombada, 3 lateral plástica
+    struct Face<'a> {
+        corners: [(f32, f32, f32); 4],
+        tex: Option<&'a Frame>,
+        solid: [f32; 3],
+        shade: f32,
+        kind: u8,
+    }
+    let d = depth / 2.0;
+    let plastic = [215.0, 218.0, 225.0]; // plástico claro da caixa
+    let faces = [
+        Face {
+            corners: [(-half, -half, -d), (half, -half, -d), (half, half, -d), (-half, half, -d)],
+            tex: Some(front),
+            solid: [0.0; 3],
+            shade: 0.55 + 0.45 * cos.abs(),
+            kind: 0,
+        },
+        Face {
+            corners: [(half, -half, d), (-half, -half, d), (-half, half, d), (half, half, d)],
+            tex: back,
+            solid: [18.0, 16.0, 24.0], // bandeja escura (sem verso)
+            shade: 0.55 + 0.45 * cos.abs(),
+            kind: 1,
+        },
+        // lombada preta (x=-half), imagem do usuário se houver
+        Face {
+            corners: [(-half, -half, d), (-half, -half, -d), (-half, half, -d), (-half, half, d)],
+            tex: spine_tex,
+            solid: [8.0, 8.0, 10.0],
+            shade: 0.5 + 0.5 * sin.abs(),
+            kind: 2,
+        },
+        // lateral direita: plástico transparente claro
+        Face {
+            corners: [(half, -half, -d), (half, -half, d), (half, half, d), (half, half, -d)],
+            tex: None,
+            solid: plastic,
+            shade: 0.45 + 0.55 * sin.abs(),
+            kind: 3,
+        },
+        // topo: plástico claro (a inclinação mostra ele)
+        Face {
+            corners: [(-half, -half, d), (half, -half, d), (half, -half, -d), (-half, -half, -d)],
+            tex: None,
+            solid: plastic,
+            shade: 0.75,
+            kind: 3,
+        },
+        // base: plástico claro sombreado
+        Face {
+            corners: [(-half, half, -d), (half, half, -d), (half, half, d), (-half, half, d)],
+            tex: None,
+            solid: plastic,
+            shade: 0.45,
+            kind: 3,
+        },
+    ];
+
+    // brilho especular: luz fixa em cima; a faixa de brilho varre
+    // a capa conforme o ângulo (pico quando a face reflete a luz)
+    let facing = cos.abs();
+    let sweep = 0.5 + 0.85 * sin; // posição da faixa em u (sai da capa nas pontas)
+
+    for face in &faces {
+        let pts: Vec<(f32, f32, f32)> = face
+            .corners
+            .iter()
+            .map(|&(x, y, z)| project(x, y, z))
+            .collect();
+        let min_x = pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32;
+        let max_x = pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max).ceil().min(size as f32 - 1.0) as i32;
+        let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32;
+        let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max).ceil().min(size as f32 - 1.0) as i32;
+        if max_x < min_x || max_y < min_y {
+            continue;
+        }
+        let uvs = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        for tri in [[0usize, 1, 2], [0, 2, 3]] {
+            let (ax, ay, az) = pts[tri[0]];
+            let (bx, by, bz) = pts[tri[1]];
+            let (cx2, cy2, cz) = pts[tri[2]];
+            let area = (bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax);
+            if area.abs() < 0.001 {
+                continue;
+            }
+            for y in min_y..=max_y {
+                for x in min_x..=max_x {
+                    let px = x as f32 + 0.5;
+                    let py = y as f32 + 0.5;
+                    let w0 = ((bx - px) * (cy2 - py) - (by - py) * (cx2 - px)) / area;
+                    let w1 = ((cx2 - px) * (ay - py) - (cy2 - py) * (ax - px)) / area;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
+                        continue;
+                    }
+                    let iw = w0 / (focal + az) + w1 / (focal + bz) + w2 / (focal + cz);
+                    if iw <= 0.0 {
+                        continue;
+                    }
+                    let z = 1.0 / iw - focal;
+                    let idx = (y as u32 * size + x as u32) as usize;
+                    if z >= zbuf[idx] {
+                        continue;
+                    }
+                    let u = ((w0 * uvs[tri[0]].0 / (focal + az)
+                        + w1 * uvs[tri[1]].0 / (focal + bz)
+                        + w2 * uvs[tri[2]].0 / (focal + cz))
+                        / iw)
+                        .clamp(0.0, 1.0);
+                    let v = ((w0 * uvs[tri[0]].1 / (focal + az)
+                        + w1 * uvs[tri[1]].1 / (focal + bz)
+                        + w2 * uvs[tri[2]].1 / (focal + cz))
+                        / iw)
+                        .clamp(0.0, 1.0);
+                    let mut rgb = match face.kind {
+                        0 | 1 => {
+                            // jewel case: lombada preta à esquerda,
+                            // moldura clara ao redor, capa dentro
+                            if u < 0.055 {
+                                [10.0, 10.0, 12.0] // lombada preta
+                            } else if u < 0.075 || u > 0.975 || v < 0.025 || v > 0.975 {
+                                plastic // borda branca da caixa
+                            } else if face.kind == 1 && face.tex.is_none() {
+                                // bandeja com o disco do CD
+                                let du = u - 0.52;
+                                let dv = v - 0.5;
+                                let dist = (du * du + dv * dv).sqrt();
+                                if dist < 0.34 && dist > 0.055 {
+                                    let ang = dv.atan2(du);
+                                    let rainbow = 0.5 + 0.5 * (ang * 3.0 + dist * 22.0).sin();
+                                    [
+                                        150.0 + rainbow * 70.0,
+                                        155.0 + (1.0 - rainbow) * 55.0,
+                                        175.0 + rainbow * 45.0,
+                                    ]
+                                } else if dist <= 0.055 {
+                                    [30.0, 30.0, 36.0] // furo do meio
+                                } else {
+                                    face.solid
+                                }
+                            } else {
+                                let tu = (u - 0.075) / 0.90;
+                                let tv = (v - 0.025) / 0.95;
+                                match face.tex {
+                                    Some(tex) => sample_bilinear(tex, tu.clamp(0.0, 1.0), tv.clamp(0.0, 1.0)),
+                                    None => face.solid,
+                                }
+                            }
+                        }
+                        _ => match face.tex {
+                            Some(tex) => sample_bilinear(tex, u, v),
+                            None => face.solid,
+                        },
+                    };
+                    for c in 0..3 {
+                        rgb[c] *= face.shade;
+                    }
+                    // plástico: brilho especular varrendo + véu leve
+                    if (face.kind == 0 || face.kind == 1) && u > 0.075 {
+                        let band = (-((u * 0.85 + v * 0.30 - sweep) * 2.6).powi(2)).exp();
+                        let spec = band * facing.powf(1.5) * if face.kind == 0 { 235.0 } else { 80.0 };
+                        let veil = 14.0 * facing;
+                        for c in 0..3 {
+                            rgb[c] += spec + veil;
+                        }
+                    } else if face.kind == 3 {
+                        // filete de luz na lateral plástica
+                        let spec = (-((v - 0.25) * 3.0).powi(2)).exp() * 60.0 * sin.abs();
+                        for c in 0..3 {
+                            rgb[c] += spec;
+                        }
+                    }
+                    zbuf[idx] = z;
+                    let i = idx * 4;
+                    out.data[i] = clamp255(rgb[0]);
+                    out.data[i + 1] = clamp255(rgb[1]);
+                    out.data[i + 2] = clamp255(rgb[2]);
+                    out.data[i + 3] = 255;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Transformação livre (Ctrl+T): escala a mídia em torno do centro
 /// (deslocado por ox/oy, em fração do canvas) com amostragem
 /// bilinear; fora da mídia fica preto. Igual na prévia e na
@@ -3907,6 +4178,38 @@ pub fn draw_visualizer(
 mod tests {
     use super::*;
     use crate::model::EffectKind;
+
+#[test]
+    fn cd3d_jewel_case_tilt_and_specular() {
+        let mut front = Frame::new(64, 64);
+        for px in front.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[40, 80, 200, 255]);
+        }
+        let tilt = 18.0f32.to_radians();
+        let f0 = render_cd3d(&front, None, None, 0.0, tilt, 256, 0.72, false);
+        // fundo roxo/magenta no canto
+        assert!(f0.data[2] > f0.data[1], "canto azulado/roxo");
+        assert_eq!(f0.data[3], 255);
+        // centro é a capa (azul, com brilho por cima no máximo clareia)
+        let c = ((128 * 256 + 128) * 4) as usize;
+        assert!(f0.data[c + 2] > 120, "capa azul no centro: {:?}", &f0.data[c..c + 3]);
+        // lombada preta à esquerda da caixa (u pequeno, meio da altura)
+        let spine = ((128 * 256 + 40) * 4) as usize;
+        assert!(f0.data[spine] < 60 && f0.data[spine + 2] < 80, "lombada escura: {:?}", &f0.data[spine..spine + 3]);
+        // inclinação muda o desenho vs giro reto
+        let flat = render_cd3d(&front, None, None, 0.0, 0.0, 256, 0.72, false);
+        assert_ne!(f0.data, flat.data, "inclinado != reto");
+        // brilho especular varre: ângulo diferente, pixels diferentes na capa
+        let f1 = render_cd3d(&front, None, None, 0.7, tilt, 256, 0.72, false);
+        assert_ne!(f0.data, f1.data);
+        // fundo transparente: canto alpha 0, caixa opaca
+        let ft = render_cd3d(&front, None, None, 0.0, tilt, 256, 0.72, true);
+        assert_eq!(ft.data[3], 0);
+        assert_eq!(ft.data[c + 3], 255);
+        // verso sem imagem: bandeja com disco (centro claro/prateado)
+        let back = render_cd3d(&front, None, None, std::f32::consts::PI, tilt, 256, 0.72, false);
+        assert_ne!(back.data, f0.data);
+    }
 
     #[test]
     fn mask_and_chroma_alpha() {
