@@ -6,7 +6,15 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Cozygrade: 0.40.05 — atual
+## Cozygrade: 0.40.06 — atual
+
+[ GERAR ]
+
+- CD 3D sem fundo por padrão, inclinação horizontal e
+  vertical
+- Lista do GERAR em ordem alfabética, botões discretos
+
+### Cozygrade: 0.40.05
 
 [ GERAR ]
 

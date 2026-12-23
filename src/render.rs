@@ -368,6 +368,7 @@ pub fn same_track_overlap_fades(project: &Project, idx: usize) -> (f64, f64) {
 fn clip_fast_path(project: &Project, idx: usize, start: f64, dur: f64) -> bool {
     let c = &project.clips[idx];
     if c.kind != MediaKind::Video
+        || crate::media::clip_has_alpha(c)
         || c.effects.iter().any(|e| e.enabled && e.intensity > 0.5)
         || c.adjustments_active()
         || !c.text.trim().is_empty()

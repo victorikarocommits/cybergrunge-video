@@ -394,9 +394,10 @@ pub fn render_cover3d(
 /// moldura clara de plástico ao redor da capa, lombada preta à
 /// esquerda, brilho especular forte varrendo a capa conforme o
 /// ângulo (luz fixa, igual ao vídeo de referência), fundo escuro
-/// roxo/magenta com estrelas. `tilt` em radianos inclina o eixo
-/// do giro (topo pra trás/lado, perspectiva de cima); 0 = giro
-/// reto igual à Capa 3D. `transparent_bg` deixa o fundo com
+/// roxo/magenta com estrelas. Inclinação em radianos nos dois
+/// eixos: `tilt_v` vertical (topo pra trás, perspectiva de cima)
+/// e `tilt_h` horizontal (tomba de lado); 0/0 = giro reto igual
+/// à Capa 3D. `transparent_bg` deixa o fundo com
 /// alpha 0 (pra gerar WebM com transparência). Verso `None`
 /// desenha a bandeja escura com o disco do CD.
 #[allow(clippy::too_many_arguments)]
@@ -405,7 +406,8 @@ pub fn render_cd3d(
     back: Option<&Frame>,
     spine_tex: Option<&Frame>,
     angle: f32,
-    tilt: f32,
+    tilt_v: f32,
+    tilt_h: f32,
     size: u32,
     cover_frac: f32,
     transparent_bg: bool,
@@ -455,10 +457,9 @@ pub fn render_cd3d(
     let cy = size as f32 / 2.0;
     let focal = size as f32 * 2.2;
     let (sin, cos) = angle.sin_cos();
-    let (tsin, tcos) = tilt.sin_cos();
-    // inclinação também tomba de lado um pouco (eixo inclinado)
-    let roll = tilt * 0.45;
-    let (rsin, rcos) = roll.sin_cos();
+    let (tsin, tcos) = tilt_v.sin_cos();
+    // horizontal: tomba de lado (roll no eixo da tela)
+    let (rsin, rcos) = tilt_h.sin_cos();
 
     // giro no eixo vertical -> inclina pra trás (X) -> tomba (Z)
     let project = |x: f32, y: f32, z: f32| -> (f32, f32, f32) {
@@ -4186,7 +4187,8 @@ mod tests {
             px.copy_from_slice(&[40, 80, 200, 255]);
         }
         let tilt = 18.0f32.to_radians();
-        let f0 = render_cd3d(&front, None, None, 0.0, tilt, 256, 0.72, false);
+        let tilt_h = 8.0f32.to_radians();
+        let f0 = render_cd3d(&front, None, None, 0.0, tilt, tilt_h, 256, 0.72, false);
         // fundo roxo/magenta no canto
         assert!(f0.data[2] > f0.data[1], "canto azulado/roxo");
         assert_eq!(f0.data[3], 255);
@@ -4197,17 +4199,23 @@ mod tests {
         let spine = ((128 * 256 + 40) * 4) as usize;
         assert!(f0.data[spine] < 60 && f0.data[spine + 2] < 80, "lombada escura: {:?}", &f0.data[spine..spine + 3]);
         // inclinação muda o desenho vs giro reto
-        let flat = render_cd3d(&front, None, None, 0.0, 0.0, 256, 0.72, false);
+        let flat = render_cd3d(&front, None, None, 0.0, 0.0, 0.0, 256, 0.72, false);
         assert_ne!(f0.data, flat.data, "inclinado != reto");
+        // eixos separados: só vertical e só horizontal diferem
+        let only_v = render_cd3d(&front, None, None, 0.0, tilt, 0.0, 256, 0.72, false);
+        let only_h = render_cd3d(&front, None, None, 0.0, 0.0, tilt_h, 256, 0.72, false);
+        assert_ne!(only_v.data, flat.data);
+        assert_ne!(only_h.data, flat.data);
+        assert_ne!(only_v.data, only_h.data);
         // brilho especular varre: ângulo diferente, pixels diferentes na capa
-        let f1 = render_cd3d(&front, None, None, 0.7, tilt, 256, 0.72, false);
+        let f1 = render_cd3d(&front, None, None, 0.7, tilt, tilt_h, 256, 0.72, false);
         assert_ne!(f0.data, f1.data);
         // fundo transparente: canto alpha 0, caixa opaca
-        let ft = render_cd3d(&front, None, None, 0.0, tilt, 256, 0.72, true);
+        let ft = render_cd3d(&front, None, None, 0.0, tilt, tilt_h, 256, 0.72, true);
         assert_eq!(ft.data[3], 0);
         assert_eq!(ft.data[c + 3], 255);
         // verso sem imagem: bandeja com disco (centro claro/prateado)
-        let back = render_cd3d(&front, None, None, std::f32::consts::PI, tilt, 256, 0.72, false);
+        let back = render_cd3d(&front, None, None, std::f32::consts::PI, tilt, tilt_h, 256, 0.72, false);
         assert_ne!(back.data, f0.data);
     }
 

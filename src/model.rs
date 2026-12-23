@@ -990,6 +990,15 @@ pub struct Clip {
     pub source_w: u32,
     pub source_h: u32,
     pub has_audio: bool,
+    /// Mídia com canal alpha de verdade (WebM VP9 transparente,
+    /// PNG/GIF com transparência): a prévia/exportação precisam
+    /// decodificar o alpha e compor sobre a camada de baixo.
+    #[serde(default)]
+    pub has_alpha: bool,
+    /// Codec de vídeo da fonte ("vp9", "h264"...), do probe.
+    /// VP9 com alpha só entrega o alpha pelo decoder libvpx-vp9.
+    #[serde(default)]
+    pub video_codec: String,
     pub in_sec: f64,
     pub out_sec: f64,
     #[serde(default = "default_speed")]
@@ -1210,6 +1219,8 @@ impl Clip {
             source_w: w,
             source_h: h,
             has_audio,
+            has_alpha: false,
+            video_codec: String::new(),
             in_sec: 0.0,
             out_sec,
             speed: 1.0,

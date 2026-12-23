@@ -45,11 +45,10 @@ const RELEASE_NAME: &str = "Cozygrade";
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
         "GERAR",
-        &["Adicionado CD 3D: caixa de CD com a capa girando inclinada"],
-    ),
-    (
-        "TIMELINE",
-        &["Zoom out enquadra a timeline inteira, mesmo em projeto longo"],
+        &[
+            "CD 3D sem fundo por padrão, inclinação horizontal e vertical",
+            "Lista do GERAR em ordem alfabética, botões discretos",
+        ],
     ),
 ];
 /// Notas da atualização GRANDE da linha atual (Cozygrade 0.40),
@@ -1535,7 +1534,8 @@ struct App {
     cd_duration: f64,
     cd_spins: f64,
     cd_frac: f32,
-    cd_tilt: f32,
+    cd_tilt_v: f32,
+    cd_tilt_h: f32,
     cd_transparent: bool,
     cd_rx: Option<Receiver<CoverMsg>>,
     cd_progress: (u64, u64),
@@ -1880,8 +1880,9 @@ impl App {
             cd_duration: 10.0,
             cd_spins: 5.0,
             cd_frac: 0.72,
-            cd_tilt: 18.0,
-            cd_transparent: false,
+            cd_tilt_v: 18.0,
+            cd_tilt_h: 8.0,
+            cd_transparent: true,
             cd_rx: None,
             cd_progress: (0, 0),
             effect_search: String::new(),
@@ -2911,6 +2912,13 @@ impl App {
                         info.has_audio,
                     );
                     self.next_id += 1;
+                    clip.has_alpha = info.has_alpha;
+                    clip.video_codec = info.codec.clone();
+                    if info.has_alpha {
+                        // transparente não corta pra preencher:
+                        // ajusta inteiro, o resto é alpha
+                        clip.fit = FitMode::Fit;
+                    }
                     if self.project.clips.is_empty() && !self.demo_effects.is_empty() {
                         clip.effects = self.demo_effects.clone();
                     }
@@ -5559,26 +5567,47 @@ impl App {
                     section(ui, "GERAR");
                     ui.label(egui::RichText::new("cria mídia nova e coloca na timeline").small().color(muted()));
                     ui.add_space(6.0);
+                    // ordem alfabética, botões discretos (visual limpo)
                     for (kind, name, desc) in [
-                        (0u8, "Capa 3D", "frente, verso e lombada girando em 3D"),
-                        (1, "Fundo animado", "gradiente roxo que respira + grão, 5s"),
+                        (5u8, "Brat", "verde brat, palavra por palavra igual à trend"),
+                        (0, "Capa 3D", "frente, verso e lombada girando em 3D"),
+                        (6, "CD 3D", "caixa de CD com a capa girando inclinada, sem fundo"),
                         (2, "Contagem regressiva", "5, 4, 3, 2, 1 em roxo"),
+                        (1, "Fundo animado", "gradiente roxo que respira + grão, 5s"),
                         (3, "Texto animado", "texto subindo sobre fundo escuro, 4s"),
                         (4, "Visualizer da música", "estilo escolhido abaixo, do clipe de áudio selecionado"),
-                        (5, "Brat", "verde brat, palavra por palavra igual à trend"),
-                        (6, "CD 3D", "caixa de CD com a capa girando inclinada"),
                     ] {
-                        let (fill, fg) = if kind == 5 {
-                            (egui::Color32::from_rgb(138, 206, 0), egui::Color32::BLACK)
-                        } else {
-                            (panel2(), text())
-                        };
-                        let btn = egui::Button::new(
-                            egui::RichText::new(format!("{name}\n{desc}")).size(12.0).color(fg),
-                        )
-                        .fill(fill)
-                        .min_size(egui::vec2(ui.available_width(), 46.0));
-                        if ui.add_enabled(self.gen_rx.is_none(), btn).clicked() {
+                        let enabled = self.gen_rx.is_none();
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 40.0),
+                            if enabled { egui::Sense::click() } else { egui::Sense::hover() },
+                        );
+                        let hovered = enabled && resp.hovered();
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, 0.0, panel2());
+                        if hovered {
+                            painter.rect_stroke(
+                                rect,
+                                0.0,
+                                egui::Stroke::new(1.0, accent_light()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        painter.text(
+                            egui::pos2(rect.left() + 10.0, rect.top() + 5.0),
+                            egui::Align2::LEFT_TOP,
+                            name,
+                            egui::FontId::proportional(12.5),
+                            if hovered { accent_light() } else { text() },
+                        );
+                        painter.text(
+                            egui::pos2(rect.left() + 10.0, rect.top() + 22.0),
+                            egui::Align2::LEFT_TOP,
+                            desc,
+                            egui::FontId::proportional(11.0),
+                            muted(),
+                        );
+                        if enabled && resp.on_hover_text(format!("{name} — {desc}")).clicked() {
                             if kind == 0 {
                                 self.cover_open = true;
                             } else if kind == 6 {
@@ -10765,18 +10794,22 @@ fn cd_window(&mut self, ctx: &egui::Context) {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Inclinação");
-                    ui.add(egui::Slider::new(&mut self.cd_tilt, 0.0..=45.0).suffix("°"));
+                    ui.label("Inclinação vertical");
+                    ui.add(egui::Slider::new(&mut self.cd_tilt_v, -45.0..=45.0).suffix("°"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Inclinação horizontal");
+                    ui.add(egui::Slider::new(&mut self.cd_tilt_h, -45.0..=45.0).suffix("°"));
                 });
                 ui.label(
-                    egui::RichText::new("0° gira reto; mais inclinação tomba a caixa no giro")
+                    egui::RichText::new("vertical tomba pra trás, horizontal tomba de lado; 0°/0° gira reto")
                         .small()
                         .color(muted()),
                 );
-                ui.checkbox(&mut self.cd_transparent, "Fundo transparente (WebM com alpha)");
+                ui.checkbox(&mut self.cd_transparent, "Sem fundo (transparente, WebM com alpha)");
                 if !self.cd_transparent {
                     ui.label(
-                        egui::RichText::new("fundo roxo/magenta com estrelas, igual à referência")
+                        egui::RichText::new("com fundo roxo/magenta e estrelas (opcional)")
                             .small()
                             .color(muted()),
                     );
@@ -10810,7 +10843,8 @@ fn cd_window(&mut self, ctx: &egui::Context) {
                                 duration: self.cd_duration,
                                 spins: self.cd_spins,
                                 cover_frac: self.cd_frac,
-                                tilt_deg: self.cd_tilt,
+                                tilt_v_deg: self.cd_tilt_v,
+                                tilt_h_deg: self.cd_tilt_h,
                                 transparent_bg: self.cd_transparent,
                             },
                             tx,
@@ -12564,7 +12598,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--cd3d") {
-        // --cd3d capa.png saida.mp4 [duracao] [voltas] [inclinacao]
+        // --cd3d capa.png saida.webm [duracao] [voltas] [inclinacao_vertical] [inclinacao_horizontal]
         let opts = Cd3dOpts {
             front: PathBuf::from(&args[pos + 1]),
             back: None,
@@ -12572,8 +12606,9 @@ fn main() -> eframe::Result<()> {
             duration: args.get(pos + 3).and_then(|v| v.parse().ok()).unwrap_or(10.0),
             spins: args.get(pos + 4).and_then(|v| v.parse().ok()).unwrap_or(5.0),
             cover_frac: 0.72,
-            tilt_deg: args.get(pos + 5).and_then(|v| v.parse().ok()).unwrap_or(18.0),
-            transparent_bg: false,
+            tilt_v_deg: args.get(pos + 5).and_then(|v| v.parse().ok()).unwrap_or(18.0),
+            tilt_h_deg: args.get(pos + 6).and_then(|v| v.parse().ok()).unwrap_or(8.0),
+            transparent_bg: true,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         media::spawn_cd3d(opts, tx);

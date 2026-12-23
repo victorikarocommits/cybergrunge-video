@@ -67,6 +67,21 @@ pub struct MediaInfo {
     pub width: u32,
     pub height: u32,
     pub has_audio: bool,
+    pub has_alpha: bool,
+    pub codec: String,
+}
+
+/// Pixel format com canal alpha (yuva420p do VP9 transparente,
+/// rgba/bgra de PNG, pal8 de GIF...).
+pub fn pix_fmt_has_alpha(pix_fmt: &str) -> bool {
+    matches!(
+        pix_fmt,
+        "yuva420p" | "yuva422p" | "yuva444p" | "yuva420p10le" | "yuva422p10le"
+            | "yuva444p10le" | "yuva420p12le" | "yuva422p12le" | "yuva444p12le"
+            | "rgba" | "bgra" | "argb" | "abgr" | "rgbaf16le" | "rgbaf32le"
+            | "ya8" | "ya16le" | "ya16be" | "pal8" | "gbrap" | "gbrap10le"
+            | "gbrap12le" | "gbrapf32le"
+    )
 }
 
 /// Extensão normalizada (minúscula, sem ponto): "VIDEO.MP4" e
@@ -214,6 +229,7 @@ fn probe_once(path: &Path) -> Result<MediaInfo, String> {
     let mut has_audio = false;
     let mut has_video = false;
     let mut codec = String::new();
+    let mut has_alpha = false;
     let mut nb_frames: u64 = 0;
     let mut stream_duration = 0.0f64;
     let mut fps = 0.0f64;
@@ -245,6 +261,10 @@ fn probe_once(path: &Path) -> Result<MediaInfo, String> {
                             .or_else(|| st["coded_height"].as_u64())
                             .unwrap_or(0) as u32;
                         codec = st["codec_name"].as_str().unwrap_or("").to_string();
+                        // VP9 transparente: pix_fmt vem yuv420p e o
+                        // alpha mora na tag alpha_mode=1 do WebM
+                        has_alpha = pix_fmt_has_alpha(st["pix_fmt"].as_str().unwrap_or(""))
+                            || st["tags"]["alpha_mode"].as_str() == Some("1");
                         nb_frames = st["nb_frames"].as_str().and_then(|n| n.parse().ok()).unwrap_or(0);
                         if let Some(d) = st["duration"].as_str().and_then(|d| d.parse().ok()) {
                             stream_duration = stream_duration.max(d);
@@ -298,14 +318,18 @@ fn probe_once(path: &Path) -> Result<MediaInfo, String> {
             width: 1280,
             height: 720,
             has_audio: true,
+            has_alpha: false,
+            codec: String::new(),
         }),
-        MediaKind::Image => Ok(MediaInfo { kind, duration: 0.0, width, height, has_audio: false }),
+        MediaKind::Image => Ok(MediaInfo { kind, duration: 0.0, width, height, has_audio: false, has_alpha, codec }),
         MediaKind::Gif => Ok(MediaInfo {
             kind,
             duration: if duration > 0.05 { duration } else { 3.0 },
             width,
             height,
             has_audio: false,
+            has_alpha,
+            codec: codec.clone(),
         }),
         MediaKind::Video => {
             if width == 0 {
@@ -319,6 +343,8 @@ fn probe_once(path: &Path) -> Result<MediaInfo, String> {
                 width,
                 height,
                 has_audio,
+                has_alpha,
+                codec,
             })
         }
         // texto gerado não vem de arquivo; probe nunca cai aqui
@@ -328,6 +354,8 @@ fn probe_once(path: &Path) -> Result<MediaInfo, String> {
             width: 1920,
             height: 1080,
             has_audio: false,
+            has_alpha: false,
+            codec: String::new(),
         }),
     }
 }
@@ -370,12 +398,59 @@ fn fit_chain(clip: &Clip, w: u32, h: u32) -> String {
             "{pre}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}{zoom}"
         ),
         FitMode::Fit => format!(
-            "{pre}scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black{zoom}"
+            "{pre}scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:{}{zoom}",
+            // mídia transparente: barra transparente, não preta —
+            // senão o fundo some mas a barra fica
+            if clip_has_alpha(clip) { "black@0" } else { "black" }
         ),
         FitMode::BlurBg => format!(
             "split[a][b];[a]{pre}scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},gblur=sigma=24[bg];[b]{pre}scale={w}:{h}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2{zoom}"
         ),
     }
+}
+
+/// Decoder que entrega o alpha da fonte, se ela tiver alpha.
+/// Projeto antigo não tem has_alpha/codec salvos: pra .webm sem
+/// codec conhecido, confere uma vez no ffprobe (cache por caminho)
+/// se é VP9/VP8 com alpha_mode — é o caso do CD 3D gerado antes.
+fn alpha_decoder(clip: &Clip) -> Option<&'static str> {
+    if clip.has_alpha {
+        return match clip.video_codec.as_str() {
+            "vp9" => Some("libvpx-vp9"),
+            "vp8" => Some("libvpx"),
+            _ => None,
+        };
+    }
+    if !clip.video_codec.is_empty() || normalized_ext(&clip.path) != "webm" {
+        return None;
+    }
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<PathBuf, Option<&'static str>>>> = Mutex::new(None);
+    let mut guard = CACHE.lock().ok()?;
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if let Some(v) = cache.get(&clip.path) {
+        return *v;
+    }
+    let found = probe(&clip.path).ok().and_then(|info| {
+        if info.has_alpha {
+            match info.codec.as_str() {
+                "vp9" => Some("libvpx-vp9"),
+                "vp8" => Some("libvpx"),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    });
+    cache.insert(clip.path.clone(), found);
+    found
+}
+
+/// O clipe tem alpha utilizável (salvo no projeto ou detectado
+/// no arquivo, projeto antigo)?
+pub fn clip_has_alpha(clip: &Clip) -> bool {
+    clip.has_alpha || alpha_decoder(clip).is_some()
 }
 
 pub fn decode_command(spec: &DecodeSpec) -> Command {
@@ -423,7 +498,17 @@ pub fn decode_command_fmt(spec: &DecodeSpec, pix_fmt: &str) -> Command {
         }
         MediaKind::Video | MediaKind::Audio => {
             if clip.kind == MediaKind::Video {
-                cmd.args(["-hwaccel", "auto"]);
+                // VP9/VP8 com alpha: o decoder padrão (e o de
+                // hardware) IGNORA o canal alpha e o fundo
+                // transparente vira preto — só o libvpx entrega.
+                match alpha_decoder(clip) {
+                    Some(dec) => {
+                        cmd.args(["-c:v", dec]);
+                    }
+                    None => {
+                        cmd.args(["-hwaccel", "auto"]);
+                    }
+                }
             }
             cmd.args(["-ss", &format!("{:.3}", spec.source_start)]);
             if let Some(len) = spec.source_len {
@@ -1281,7 +1366,8 @@ pub struct Cd3dOpts {
     pub duration: f64,
     pub spins: f64, // voltas completas no clipe (loop perfeito)
     pub cover_frac: f32,
-    pub tilt_deg: f32, // inclinação do eixo do giro
+    pub tilt_v_deg: f32, // inclinação vertical (topo pra trás)
+    pub tilt_h_deg: f32, // inclinação horizontal (tomba de lado)
     pub transparent_bg: bool,
 }
 
@@ -1342,7 +1428,8 @@ fn generate_cd3d(opts: &Cd3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf, Stri
         .spawn()
         .map_err(|e| format!("não consegui abrir o FFmpeg: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("sem stdin do FFmpeg")?;
-    let tilt = opts.tilt_deg.to_radians();
+    let tilt_v = opts.tilt_v_deg.to_radians();
+    let tilt_h = opts.tilt_h_deg.to_radians();
     for i in 0..total {
         // t em [0,1): fim emenda no início (loop perfeito)
         let t = i as f64 / total as f64;
@@ -1352,7 +1439,8 @@ fn generate_cd3d(opts: &Cd3dOpts, tx: &Sender<CoverMsg>) -> Result<PathBuf, Stri
             back.as_ref(),
             spine.as_ref(),
             angle,
-            tilt,
+            tilt_v,
+            tilt_h,
             size,
             opts.cover_frac,
             opts.transparent_bg,
@@ -2559,6 +2647,24 @@ Error opening input file dummy.\n";
         assert!(stdout.contains("oi"), "{stdout}");
     }
 
+
+    #[test]
+    fn alpha_vp9_usa_libvpx_e_pad_transparente() {
+        assert!(pix_fmt_has_alpha("yuva420p"));
+        assert!(pix_fmt_has_alpha("rgba"));
+        assert!(!pix_fmt_has_alpha("yuv420p"));
+        let mut clip = Clip::new(1, PathBuf::from("cd.webm"), MediaKind::Video, 2.0, 1080, 1080, false);
+        clip.has_alpha = true;
+        clip.video_codec = "vp9".into();
+        clip.fit = FitMode::Fit;
+        assert_eq!(alpha_decoder(&clip), Some("libvpx-vp9"));
+        assert!(fit_chain(&clip, 1280, 720).contains("black@0"));
+        // sem alpha: decoder padrão (hwaccel), pad preto
+        clip.has_alpha = false;
+        clip.video_codec = "h264".into();
+        assert_eq!(alpha_decoder(&clip), None);
+        assert!(fit_chain(&clip, 1280, 720).contains(":black,") || fit_chain(&clip, 1280, 720).ends_with(":black"));
+    }
 
     #[test]
     fn silences_detect_long_pauses() {
