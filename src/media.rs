@@ -379,6 +379,13 @@ fn fit_chain(clip: &Clip, w: u32, h: u32) -> String {
 }
 
 pub fn decode_command(spec: &DecodeSpec) -> Command {
+    decode_command_fmt(spec, "rgba")
+}
+
+/// Igual ao decode_command, mas o frame cru sai no formato
+/// pedido ("rgba" pra processar, "yuv420p" pro caminho rápido
+/// da exportação sem processamento).
+pub fn decode_command_fmt(spec: &DecodeSpec, pix_fmt: &str) -> Command {
     let clip = spec.clip;
     let (w, h) = (spec.w, spec.h);
     let fps = spec.fps_src.max(0.1);
@@ -415,6 +422,9 @@ pub fn decode_command(spec: &DecodeSpec) -> Command {
             }
         }
         MediaKind::Video | MediaKind::Audio => {
+            if clip.kind == MediaKind::Video {
+                cmd.args(["-hwaccel", "auto"]);
+            }
             cmd.args(["-ss", &format!("{:.3}", spec.source_start)]);
             if let Some(len) = spec.source_len {
                 cmd.args(["-t", &format!("{len:.3}")]);
@@ -447,13 +457,13 @@ pub fn decode_command(spec: &DecodeSpec) -> Command {
         } else {
             String::new()
         };
-        let fc = format!("[0:a]{visual}{reverse}{zoom},format=rgba[v]");
+        let fc = format!("[0:a]{visual}{reverse}{zoom},format={pix_fmt}[v]");
         cmd.args(["-filter_complex", &fc, "-map", "[v]"]);
     } else {
         let chain = fit_chain(clip, w, h);
         if chain.contains(';') {
             // BlurBg usa filter_complex
-            let fc = format!("[0:v]{chain}{reverse},fps={fps:.4},format=rgba[v]");
+            let fc = format!("[0:v]{chain}{reverse},fps={fps:.4},format={pix_fmt}[v]");
             cmd.args(["-filter_complex", &fc, "-map", "[v]"]);
         } else {
             let vf = format!("{chain}{reverse},fps={fps:.4}");
@@ -463,7 +473,7 @@ pub fn decode_command(spec: &DecodeSpec) -> Command {
     if let Some(frames) = spec.frames {
         cmd.args(["-frames:v", &frames.to_string()]);
     }
-    cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+    cmd.args(["-f", "rawvideo", "-pix_fmt", pix_fmt, "pipe:1"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null());

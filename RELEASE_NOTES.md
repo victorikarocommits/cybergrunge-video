@@ -6,7 +6,15 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Cozygrade: 0.40.03 — atual
+## Cozygrade: 0.40.04 — atual
+
+[ EXPORTAÇÃO ]
+
+- Exportação muito mais rápida: pipeline, GPU e caminho
+  rápido
+- Efeitos VHS, Grain e RGB Split otimizados
+
+### Cozygrade: 0.40.03
 
 [ REPRODUÇÃO ]
 

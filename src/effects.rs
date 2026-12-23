@@ -36,7 +36,7 @@ fn hash01(a: i64, b: i64, c: i64) -> f32 {
     x ^= x >> 29;
     x = x.wrapping_mul(0xBF58476D1CE4E5B9);
     x ^= x >> 32;
-    (x % 100_000) as f32 / 100_000.0
+    (x >> 40) as f32 * (1.0 / 16_777_216.0)
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
@@ -148,15 +148,19 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
                 blend_frames(frame, &result, e.blend, opacity, (t * 24.0) as i64);
                 // blend_frames força alpha 255: restaura o alpha do
                 // resultado (chroma/máscara não vazam transparência)
-                for i in (3..frame.data.len()).step_by(4) {
-                    frame.data[i] = result.data[i];
-                }
+                frame.data.par_chunks_mut(1 << 16).zip(result.data.par_chunks(1 << 16)).for_each(|(dst, src)| {
+                    for i in (3..dst.len()).step_by(4) {
+                        dst[i] = src[i];
+                    }
+                });
             } else if mix_amt < 0.999 && e.kind != EffectKind::GrossBeatFx && e.kind != EffectKind::ChromaKey {
                 let before = frame.clone();
                 apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
-                for i in 0..frame.data.len() {
-                    frame.data[i] = mix(before.data[i] as f32, frame.data[i] as f32, mix_amt) as u8;
-                }
+                frame.data.par_chunks_mut(1 << 16).zip(before.data.par_chunks(1 << 16)).for_each(|(dst, src)| {
+                    for i in 0..dst.len() {
+                        dst[i] = mix(src[i] as f32, dst[i] as f32, mix_amt) as u8;
+                    }
+                });
             } else {
                 apply_one(frame, e.kind, (e.intensity / 100.0).clamp(0.0, 1.0), t * speed as f64, state);
             }
@@ -164,8 +168,11 @@ pub fn apply_effects(frame: &mut Frame, effects: &[EffectInstance], t: f64, stat
     }
     // guarda o resultado pros efeitos temporais do próximo frame
     if effects.iter().any(|e| e.enabled && e.kind.is_stateful()) {
-        state.prev = Some(frame.clone());
+        // um clone só: prev e history guardam o mesmo frame;
+        // quem usa history (slitscan) e quem usa prev (eco)
+        // leem o mesmo conteúdo
         state.history.push_back(frame.clone());
+        state.prev = state.history.back().cloned();
         let cap = if gross_extreme {
             300
         } else if effects.iter().any(|e| e.enabled && e.kind == EffectKind::GrossBeatFx) {
@@ -1384,9 +1391,12 @@ pub fn blend_frames(base: &mut Frame, over: &Frame, mode: BlendMode, opacity: f3
         .enumerate()
         .for_each(|(y, row)| {
             for x in 0..bw {
-                let u = x as f32 / bw as f32;
-                let v = y as f32 / bh as f32;
-                let o4 = sample_bilinear_rgba(over, u, v);
+                let o4: [f32; 4] = if over.w == bw && over.h == bh {
+                    let p = over.px(x as i32, y as i32);
+                    [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32]
+                } else {
+                    sample_bilinear_rgba(over, x as f32 / bw as f32, y as f32 / bh as f32)
+                };
                 let o = [o4[0], o4[1], o4[2]];
                 let over_alpha = (o4[3] / 255.0).clamp(0.0, 1.0);
                 let i = (x * 4) as usize;
@@ -2061,63 +2071,64 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
             let src = frame.clone();
             let dx = (amt * w * 0.035 * (0.7 + 0.3 * (tf * 7.0).sin())).round() as i32;
             let dy = (amt * 6.0 * (tf * 5.0).cos()).round() as i32;
+            let (fw, fh) = (frame.w as i32, frame.h as i32);
             frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
-                for x in 0..frame.w as i32 {
-                    let r = src.px(x - dx, y as i32 - dy)[0];
-                    let g = src.px(x, y as i32)[1];
-                    let b = src.px(x + dx, y as i32 + dy)[2];
+                let yr = (y as i32 - dy).clamp(0, fh - 1) as usize;
+                let yb = (y as i32 + dy).clamp(0, fh - 1) as usize;
+                let row_r = &src.data[yr * frame.w as usize * 4..(yr + 1) * frame.w as usize * 4];
+                let row_g = &src.data[y * frame.w as usize * 4..(y + 1) * frame.w as usize * 4];
+                let row_b = &src.data[yb * frame.w as usize * 4..(yb + 1) * frame.w as usize * 4];
+                for x in 0..fw {
                     let i = (x * 4) as usize;
-                    row[i] = r;
-                    row[i + 1] = g;
-                    row[i + 2] = b;
+                    row[i] = row_r[((x - dx).clamp(0, fw - 1) * 4) as usize];
+                    row[i + 1] = row_g[i + 1];
+                    row[i + 2] = row_b[(((x + dx).clamp(0, fw - 1) * 4) + 2) as usize];
                     row[i + 3] = 255;
                 }
             });
         }
         Vhs => {
-            let bar_y = ((t * 0.35) % 1.3 - 0.15) as f32 * h; // faixa de tracking descendo
-            let step = (t * 24.0).floor() as i64;
+            let bar_y = ((t * 0.35) % 1.3 - 0.15) as f32 * h;
+            let step = (t * 24.0).floor() as u64;
             let src = frame.clone();
+            let (fw, fh) = (frame.w as i32, frame.h as i32);
+            let shift = (amt * 4.0).round() as i32;
+            let desat = amt * 0.35;
             frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
                 let yf = y as f32;
                 let in_bar = (yf - bar_y).abs() < h * 0.045;
-                for x in 0..frame.w as i32 {
-                    let xf = x as f32;
-                    let mut sx = xf + (yf * 0.04 + tf * 9.0).sin() * amt * 3.0;
-                    if in_bar {
-                        sx += (hash01(y as i64, step, 1) - 0.5) * amt * w * 0.25;
-                    }
-                    let shift = (amt * 4.0).round() as i32;
-                    let r = src.px(sx.round() as i32 - shift, y as i32)[0] as f32;
-                    let g = src.px(sx.round() as i32, y as i32)[1] as f32;
-                    let b = src.px(sx.round() as i32 + shift, y as i32)[2] as f32;
+                // deslocamento da linha inteira (antes: sin por pixel)
+                let mut row_off = ((yf * 0.04 + tf * 9.0).sin() * amt * 3.0).round() as i32;
+                if in_bar {
+                    row_off += ((hash01(y as i64, step as i64, 1) - 0.5) * amt * w * 0.25).round() as i32;
+                }
+                let src_row = &src.data[(y * frame.w as usize * 4)..((y + 1) * frame.w as usize * 4)];
+                let scan = if y % 3 == 0 { 1.0 - amt * 0.35 } else { 1.0 };
+                let mut rng = 0x9E3779B97F4A7C15u64
+                    ^ (y as u64).wrapping_mul(0xC2B2AE3D27D4EB4F)
+                    ^ step.wrapping_mul(0x165667B19E3779F9);
+                for x in 0..fw {
+                    let sx = x + row_off;
+                    let r = src_row[((sx - shift).clamp(0, fw - 1) * 4) as usize] as f32;
+                    let g = src_row[((sx.clamp(0, fw - 1) * 4) + 1) as usize] as f32;
+                    let b = src_row[(((sx + shift).clamp(0, fw - 1) * 4) + 2) as usize] as f32;
                     let l = lum(r, g, b);
-                    let desat = amt * 0.35;
-                    let mut rgb = [
-                        mix(r, l, desat),
-                        mix(g, l, desat),
-                        mix(b, l, desat),
-                    ];
-                    if y % 3 == 0 {
-                        for v in &mut rgb {
-                            *v *= 1.0 - amt * 0.35;
-                        }
-                    }
-                    let noise = (hash01(x as i64, y as i64, step) - 0.5) * amt * 70.0;
-                    if in_bar {
-                        for v in &mut rgb {
-                            *v = *v * 0.5 + 90.0 + noise;
-                        }
-                    } else {
-                        for v in &mut rgb {
-                            *v += noise * 0.5;
-                        }
-                    }
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let noise = ((rng >> 40) as f32 * (1.0 / 16_777_216.0) - 0.5) * amt * 70.0;
                     let i = (x * 4) as usize;
-                    row[i] = clamp255(rgb[0]);
-                    row[i + 1] = clamp255(rgb[1]);
-                    row[i + 2] = clamp255(rgb[2]);
+                    if in_bar {
+                        row[i] = clamp255(mix(r, l, desat) * scan * 0.5 + 90.0 + noise);
+                        row[i + 1] = clamp255(mix(g, l, desat) * scan * 0.5 + 90.0 + noise);
+                        row[i + 2] = clamp255(mix(b, l, desat) * scan * 0.5 + 90.0 + noise);
+                    } else {
+                        row[i] = clamp255(mix(r, l, desat) * scan + noise * 0.5);
+                        row[i + 1] = clamp255(mix(g, l, desat) * scan + noise * 0.5);
+                        row[i + 2] = clamp255(mix(b, l, desat) * scan + noise * 0.5);
+                    }
                     row[i + 3] = 255;
+                    let _ = fh;
                 }
             });
         }
@@ -2341,10 +2352,23 @@ pub fn apply_one(frame: &mut Frame, kind: EffectKind, amt: f32, t: f64, state: &
             });
         }
         Grain => {
-            let step = (t * 24.0).floor() as i64;
-            color(frame, |x, y, rgb| {
-                let n = (hash01(x as i64, y as i64, step) - 0.5) * amt * 110.0;
-                rgb.map(|v| v + n)
+            let step = (t * 24.0).floor() as u64;
+            let amp = amt * 110.0;
+            frame.data.par_chunks_mut((frame.w * 4) as usize).enumerate().for_each(|(y, row)| {
+                // xorshift por linha: ruido deterministico barato
+                let mut rng = 0x9E3779B97F4A7C15u64
+                    ^ (y as u64).wrapping_mul(0xC2B2AE3D27D4EB4F)
+                    ^ step.wrapping_mul(0x165667B19E3779F9);
+                for px in row.chunks_exact_mut(4) {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let n = (((rng >> 56) as i32 - 128) * amp as i32) >> 7;
+                    px[0] = (px[0] as i32 + n).clamp(0, 255) as u8;
+                    px[1] = (px[1] as i32 + n).clamp(0, 255) as u8;
+                    px[2] = (px[2] as i32 + n).clamp(0, 255) as u8;
+                    px[3] = 255;
+                }
             });
         }
         Scanlines => color(frame, |x, y, rgb| {

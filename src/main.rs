@@ -44,8 +44,11 @@ const RELEASE_NAME: &str = "Cozygrade";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "REPRODUÇÃO",
-        &["Corrigido preview de áudio repetindo a primeira parte após cortes"],
+        "EXPORTAÇÃO",
+        &[
+            "Exportação muito mais rápida: pipeline, GPU e caminho rápido",
+            "Efeitos VHS, Grain e RGB Split otimizados",
+        ],
     ),
 ];
 /// Notas da atualização GRANDE da linha atual (Cozygrade 0.40),

@@ -5,7 +5,7 @@
 use crate::effects::{
     blend_frames, compose_join_transition, process_clip_frame_bg, Frame, FxState,
 };
-use crate::media::{decode_command, hide_console, speed_chain, tool_path, DecodeSpec};
+use crate::media::{decode_command, decode_command_fmt, hide_console, speed_chain, tool_path, DecodeSpec};
 use crate::model::{Clip, MediaKind, Project, Transition};
 use rayon::prelude::*;
 use std::io::{Read, Write};
@@ -360,6 +360,76 @@ pub fn same_track_overlap_fades(project: &Project, idx: usize) -> (f64, f64) {
     (fade_in.min(clip.duration()), fade_out.min(clip.duration()))
 }
 
+
+/// Clipe sem nenhum processamento de pixel: o decoder pode
+/// entregar yuv420p direto pro encoder (caminho rapido, sem
+/// RGBA, sem efeito, sem copia extra) — igual CapCut em
+/// trecho limpo.
+fn clip_fast_path(project: &Project, idx: usize, start: f64, dur: f64) -> bool {
+    let c = &project.clips[idx];
+    if c.kind != MediaKind::Video
+        || c.effects.iter().any(|e| e.enabled && e.intensity > 0.5)
+        || c.adjustments_active()
+        || !c.text.trim().is_empty()
+        || (c.transform_scale - 1.0).abs() > 0.001
+        || c.transform_x.abs() > 0.001
+        || c.transform_y.abs() > 0.001
+        || c.crop.iter().any(|v| *v > 0.001)
+        || !c.keyframes.is_empty()
+        || c.mask_shape != 0
+        || c.opacity < 0.999
+        || c.fade_in > 0.01
+        || c.fade_out > 0.01
+        || c.transition != Transition::None
+        || c.join_transition != Transition::None
+        || format!("{:?}", c.chroma_bg_mode) != "Transparent"
+    {
+        return false;
+    }
+    // overlay ativo em qualquer ponto do trecho exige compor
+    let end = start + dur;
+    !project.clips.iter().enumerate().any(|(j, o)| {
+        j != idx && o.track > 0 && o.track <= 2
+            && o.start_time < end && o.start_time + o.duration() > start
+    })
+}
+
+/// RGBA -> yuv420p (BT.601 limited, igual a conversao padrao
+/// do FFmpeg), linhas em paralelo. Saida: Y + U + V.
+fn rgba_to_yuv420(frame: &Frame, out: &mut Vec<u8>) {
+    let (w, h) = (frame.w as usize, frame.h as usize);
+    out.clear();
+    out.resize(w * h * 3 / 2, 0);
+    let (y_plane, uv) = out.split_at_mut(w * h);
+    let (u_plane, v_plane) = uv.split_at_mut(w * h / 4);
+    let src = &frame.data;
+    y_plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let base = y * w * 4;
+        for x in 0..w {
+            let i = base + x * 4;
+            let (r, g, b) = (src[i] as i32, src[i + 1] as i32, src[i + 2] as i32);
+            row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+        }
+    });
+    let cw = w / 2;
+    u_plane.par_chunks_mut(cw).zip(v_plane.par_chunks_mut(cw)).enumerate().for_each(|(cy, (urow, vrow))| {
+        for cx in 0..cw {
+            let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let i = ((cy * 2 + dy) * w + cx * 2 + dx) * 4;
+                    r += src[i] as i32;
+                    g += src[i + 1] as i32;
+                    b += src[i + 2] as i32;
+                }
+            }
+            let (r, g, b) = (r / 4, g / 4, b / 4);
+            urow[cx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            vrow[cx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+        }
+    });
+}
+
 pub fn export(
     project: &Project,
     opts: &ExportOpts,
@@ -394,9 +464,10 @@ pub fn export(
 
     // ---- encoder
     let mut cmd = Command::new(tool_path("ffmpeg"));
+    let pipe_fmt = if opts.format == ExportFormat::Gif { "rgba" } else { "yuv420p" };
     cmd.args([
         "-y", "-v", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgba",
+        "-f", "rawvideo", "-pix_fmt", pipe_fmt,
         "-s", &format!("{w}x{h}"),
         "-r", &fps.to_string(),
         "-i", "pipe:0",
@@ -416,55 +487,45 @@ pub fn export(
             cmd.args(["-filter_complex", &audio_filter(project, 1)])
                 .args(["-map", "0:v", "-map", "[aout]"]);
             if opts.format == ExportFormat::Mp4 {
-                if opts.quality >= 3 {
-                    // perfis novos e 2007: x264 forçado pra o
-                    // CRF/teto de bitrate sair exato (GPU não
-                    // degrada nem limita igual)
-                    cmd.args([
-                        "-c:v", "libx264", "-preset", profile.preset,
-                        "-crf", &profile.crf.to_string(),
-                    ]);
-                    if let Some(k) = profile.bitrate_kbps {
-                        cmd.args([
-                            "-b:v", &format!("{k}k"),
-                            "-maxrate", &format!("{k}k"),
-                            "-bufsize", &format!("{}k", k * 2),
-                        ]);
-                    }
-                    cmd.args([
-                        "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-b:a", &audio_k,
-                        "-movflags", "+faststart",
-                    ]);
-                } else {
-                    // GPU quando tiver (NVENC/AMF/QSV), senão x264
-                    match gpu_encoder() {
-                        Some(enc) => {
-                            cmd.args(["-c:v", enc]);
-                            if enc == "h264_nvenc" {
-                                cmd.args(["-preset", "p4", "-cq", &opts.crf.to_string()]);
-                            } else if enc == "h264_amf" {
-                                cmd.args(["-quality", "balanced", "-qp_i", &opts.crf.to_string(), "-qp_p", &opts.crf.to_string()]);
-                            } else {
-                                cmd.args(["-global_quality", &opts.crf.to_string()]);
-                            }
-                            cmd.args([
-                                "-pix_fmt", "yuv420p",
-                                "-c:a", "aac", "-b:a", &audio_k,
-                                "-movflags", "+faststart",
-                            ]);
+                // degradadas (2007/Super Low) forçam x264 pra
+                // degradar exato; o resto usa GPU quando tiver
+                // (NVENC/AMF/QSV preset rapido, igual CapCut),
+                // senao x264 preset rapido por qualidade
+                let degraded = matches!(opts.quality, 3 | 8);
+                let gpu = if degraded { None } else { gpu_encoder() };
+                match gpu {
+                    Some(enc) => {
+                        cmd.args(["-c:v", enc]);
+                        if enc == "h264_nvenc" {
+                            let preset = if opts.quality == 4 { "p3" } else { "p2" };
+                            cmd.args(["-preset", preset, "-cq", &profile.crf.to_string()]);
+                        } else if enc == "h264_amf" {
+                            cmd.args(["-quality", "speed", "-qp_i", &profile.crf.to_string(), "-qp_p", &profile.crf.to_string()]);
+                        } else {
+                            cmd.args(["-preset", "veryfast", "-global_quality", &profile.crf.to_string()]);
                         }
-                        None => {
-                            cmd.args([
-                                "-c:v", "libx264", "-preset", "veryfast",
-                                "-crf", &opts.crf.to_string(),
-                                "-pix_fmt", "yuv420p",
-                                "-c:a", "aac", "-b:a", &audio_k,
-                                "-movflags", "+faststart",
-                            ]);
+                        if let Some(k) = profile.bitrate_kbps {
+                            cmd.args(["-b:v", &format!("{k}k"), "-maxrate", &format!("{k}k"), "-bufsize", &format!("{}k", k * 2)]);
+                        }
+                    }
+                    None => {
+                        let preset = match opts.quality {
+                            4 => "faster",
+                            0 => "veryfast",
+                            3 | 8 => profile.preset,
+                            _ => "superfast",
+                        };
+                        cmd.args(["-c:v", "libx264", "-preset", preset, "-crf", &profile.crf.to_string()]);
+                        if let Some(k) = profile.bitrate_kbps {
+                            cmd.args(["-b:v", &format!("{k}k"), "-maxrate", &format!("{k}k"), "-bufsize", &format!("{}k", k * 2)]);
                         }
                     }
                 }
+                cmd.args([
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", &audio_k,
+                    "-movflags", "+faststart",
+                ]);
             } else {
                 // WebM: teto de bitrate do perfil (0 = só CRF),
                 // Opus no bitrate de áudio do perfil
@@ -507,6 +568,7 @@ pub fn export(
         h: u32,
         fps: u32,
         first: bool,
+        pix_fmt: &str,
     ) -> std::io::Result<std::process::Child> {
         let seg = clip
             .loop_segment_len()
@@ -530,16 +592,40 @@ pub fn export(
             frames: None,
             reverse: clip.reverse && !matches!(clip.kind, MediaKind::Image | MediaKind::Text),
         };
-        decode_command(&spec).spawn()
+        decode_command_fmt(&spec, pix_fmt).spawn()
     }
 
     let mut overlays = OverlayStreams::new(w, h, fps);
     let mut chroma_bgs = ChromaBgStreams::new(w, h, fps);
-    // ---- frames clipe a clipe
+    // ---- pipeline: decode adiantado (thread) -> processo ->
+    // escrita pro encoder (thread), tudo sobreposto com
+    // canais limitados (backpressure) e buffers reciclados.
+    // Antes era decode do lote, processo, escrita, em serie:
+    // decoder e encoder ficavam parados metade do tempo.
     let frame_bytes = (w * h * 4) as usize;
+    let yuv_bytes = (w * h * 3 / 2) as usize;
     let mut done: u64 = 0;
     let mut timeline_start = 0.0f64;
     let mut failure: Option<String> = None;
+
+    let (write_tx, write_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let failed = writer_failed.clone();
+        std::thread::spawn(move || {
+            let mut stdin = enc_stdin;
+            while let Ok(buf) = write_rx.recv() {
+                if stdin.write_all(&buf).is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let _ = recycle_tx.send(buf);
+            }
+            drop(stdin);
+        })
+    };
+    let mut pool: Vec<Vec<u8>> = Vec::new();
 
     let base_indices: Vec<usize> = project
         .clips
@@ -550,7 +636,6 @@ pub fn export(
         .collect();
     'clips: for (base_pos, &clip_idx) in base_indices.iter().enumerate() {
         let clip = &project.clips[clip_idx];
-        // transição de junção: stream do fim do clipe anterior
         let mut join_stream: Option<JoinStream> = None;
         if clip.join_transition != Transition::None && base_pos > 0 {
             let prev = &project.clips[base_indices[base_pos - 1]];
@@ -562,86 +647,157 @@ pub fn export(
                 fps,
             );
         }
-        // overlap: o clipe que sai só rende até o começo da
-        // região sobreposta; dali em diante quem rende é o que
-        // entra, misturando os dois (crossfade)
         let next_overlap = base_indices
             .get(base_pos + 1)
             .map(|&n| project.overlap_of(n))
             .unwrap_or(0.0);
         let render_dur = (clip.duration() - next_overlap).max(0.0);
         let expected = ((render_dur * fps as f64).round() as u64).max(1);
-        let mut decoder = match spawn_cycle(clip, w, h, fps, true) {
-            Ok(d) => d,
-            Err(e) => {
-                failure = Some(format!("não decodifiquei {}: {e}", clip.name));
-                break;
-            }
+        // caminho rapido: sem processamento e saida yuv, o
+        // decoder entrega yuv420p direto pro encoder
+        let fast = pipe_fmt == "yuv420p"
+            && clip_fast_path(project, clip_idx, timeline_start, render_dur);
+        let in_bytes = if fast { yuv_bytes } else { frame_bytes };
+        let in_fmt = if fast { "yuv420p" } else { "rgba" };
+
+        // thread de decode adiantado deste clipe
+        let (frame_tx, frame_rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(16);
+        let (back_tx, back_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let decoder_thread = {
+            let clip = clip.clone();
+            std::thread::spawn(move || {
+                let mut decoder = match spawn_cycle(&clip, w, h, fps, true, in_fmt) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = frame_tx.send(Err(format!(
+                            "não decodifiquei {}: {e}",
+                            clip.name
+                        )));
+                        return;
+                    }
+                };
+                let mut dec_out = decoder.stdout.take().unwrap();
+                let mut last: Option<Vec<u8>> = None;
+                let mut sent: u64 = 0;
+                while sent < expected {
+                    let mut buf = back_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| vec![0u8; in_bytes]);
+                    buf.resize(in_bytes, 0);
+                    let mut restarts = 0;
+                    loop {
+                        match dec_out.read_exact(&mut buf) {
+                            Ok(()) => break,
+                            Err(_) => {
+                                let repeats =
+                                    clip.loop_active() || clip.kind == MediaKind::Gif;
+                                if repeats && last.is_some() && restarts < 3 {
+                                    restarts += 1;
+                                    let _ = decoder.kill();
+                                    let _ = decoder.wait();
+                                    match spawn_cycle(&clip, w, h, fps, false, in_fmt) {
+                                        Ok(mut d) => {
+                                            dec_out = d.stdout.take().unwrap();
+                                            decoder = d;
+                                            continue;
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
+                                match &last {
+                                    Some(prev) => buf.copy_from_slice(prev),
+                                    None => {
+                                        let _ = frame_tx.send(Err(format!(
+                                            "não consegui ler frames de {} (arquivo existe?)",
+                                            clip.name
+                                        )));
+                                        let _ = decoder.kill();
+                                        return;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    // guarda copia so se pode precisar repetir
+                    // (loop/gif); no caminho comum, zero copia
+                    if clip.loop_active() || clip.kind == MediaKind::Gif {
+                        match &mut last {
+                            Some(l) => l.copy_from_slice(&buf),
+                            None => last = Some(buf.clone()),
+                        }
+                    }
+                    if frame_tx.send(Ok(buf)).is_err() {
+                        let _ = decoder.kill();
+                        return;
+                    }
+                    sent += 1;
+                }
+                let _ = decoder.kill();
+                let _ = decoder.wait();
+            })
         };
-        let mut dec_out = decoder.stdout.take().unwrap();
-        let mut last: Option<Vec<u8>> = None;
+
         let mut state = FxState::default();
-        // CPU em todos os núcleos: lote de frames processado em
-        // paralelo (efeitos temporais seguem sequenciais, pois
-        // dependem do frame anterior)
         let stateful = clip.effects.iter().any(|e| e.enabled && e.kind.is_stateful());
-        let batch_size = if stateful { 1 } else { 16 };
+        let batch_size = if stateful || fast { 1 } else { 4 };
         let mut k: u64 = 0;
         while k < expected {
             if cancel.load(Ordering::Relaxed) {
-                let _ = decoder.kill();
                 failure = Some("exportação cancelada".into());
-                break 'clips;
+                break;
+            }
+            if writer_failed.load(Ordering::Relaxed) {
+                failure = Some("encoder fechou no meio da exportação".into());
+                break;
+            }
+            // devolve buffers reciclados pro decoder reusar
+            while let Ok(b) = recycle_rx.try_recv() {
+                pool.push(b);
+            }
+            while let Some(b) = pool.pop() {
+                if back_tx.send(b).is_err() {
+                    break;
+                }
             }
             let n = batch_size.min((expected - k) as usize);
             let mut frames: Vec<Frame> = Vec::with_capacity(n);
             for _ in 0..n {
-                let mut buf = vec![0u8; frame_bytes];
-                // fim do trecho com loop: reabre o decoder no in
-                // e o vídeo repete (esticado além da fonte)
-                let mut restarts = 0;
-                loop {
-                    match dec_out.read_exact(&mut buf) {
-                        Ok(()) => {
-                            last = Some(buf.clone());
-                            break;
-                        }
-                        Err(_) => {
-                            let repeats =
-                                clip.loop_active() || clip.kind == MediaKind::Gif;
-                            if repeats && last.is_some() && restarts < 3 {
-                                restarts += 1;
-                                let _ = decoder.kill();
-                                let _ = decoder.wait();
-                                match spawn_cycle(clip, w, h, fps, false) {
-                                    Ok(mut d) => {
-                                        dec_out = d.stdout.take().unwrap();
-                                        decoder = d;
-                                        continue;
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            match &last {
-                                Some(prev) => buf = prev.clone(),
-                                None => {
-                                    failure = Some(format!(
-                                        "não consegui ler frames de {} (arquivo existe?)",
-                                        clip.name
-                                    ));
-                                }
-                            }
-                            break;
-                        }
+                match frame_rx.recv() {
+                    Ok(Ok(buf)) => frames.push(Frame { w, h, data: buf }),
+                    Ok(Err(e)) => {
+                        failure = Some(e);
+                        break;
+                    }
+                    Err(_) => {
+                        failure = Some(format!(
+                            "não consegui ler frames de {} (arquivo existe?)",
+                            clip.name
+                        ));
+                        break;
                     }
                 }
-                if failure.is_some() {
-                    break 'clips;
-                }
-                frames.push(Frame { w, h, data: buf });
             }
-            // fundos do chroma do lote, em sequência (stream);
-            // o processamento dos frames segue em paralelo
+            if failure.is_some() {
+                break;
+            }
+            if fast {
+                // yuv direto pro encoder, sem tocar no frame
+                for frame in frames {
+                    if write_tx.send(frame.data).is_err() {
+                        failure = Some("encoder fechou no meio da exportação".into());
+                        break;
+                    }
+                    done += 1;
+                }
+                if failure.is_some() {
+                    break;
+                }
+                k += n as u64;
+                let _ = tx.send(ExportMsg::Progress { done, total: total_frames });
+                continue;
+            }
             let bg_frames: Vec<Option<Frame>> = (0..frames.len())
                 .map(|j| chroma_bgs.frame_for(clip, (k + j as u64) as f64 / fps as f64))
                 .collect();
@@ -692,18 +848,34 @@ pub fn export(
                     }
                 }
                 overlays.composite(project, frame, timeline_start + local_t);
-                if enc_stdin.write_all(&frame.data).is_err() {
+            }
+            for frame in frames {
+                let buf = if pipe_fmt == "yuv420p" {
+                    let mut out = pool.pop().unwrap_or_default();
+                    rgba_to_yuv420(&frame, &mut out);
+                    let _ = back_tx.send(frame.data);
+                    out
+                } else {
+                    frame.data
+                };
+                if write_tx.send(buf).is_err() {
                     failure = Some("encoder fechou no meio da exportação".into());
-                    let _ = decoder.kill();
-                    break 'clips;
+                    break;
                 }
                 done += 1;
+            }
+            if failure.is_some() {
+                break;
             }
             k += n as u64;
             let _ = tx.send(ExportMsg::Progress { done, total: total_frames });
         }
-        let _ = decoder.kill();
-        let _ = decoder.wait();
+        drop(frame_rx);
+        drop(back_tx);
+        let _ = decoder_thread.join();
+        if failure.is_some() {
+            break 'clips;
+        }
         timeline_start = project
             .clips
             .iter()
@@ -725,14 +897,22 @@ pub fn export(
                 frame.data[i] = 255;
             }
             overlays.composite(project, &mut frame, t);
-            if enc_stdin.write_all(&frame.data).is_err() {
+            let buf = if pipe_fmt == "yuv420p" {
+                let mut out = Vec::new();
+                rgba_to_yuv420(&frame, &mut out);
+                out
+            } else {
+                frame.data
+            };
+            if write_tx.send(buf).is_err() {
                 break;
             }
             done += 1;
             k += 1;
         }
     }
-    drop(enc_stdin);
+    drop(write_tx);
+    let _ = writer.join();
     let status = encoder.wait().map_err(|e| e.to_string())?;
     let stderr = stderr_thread.join().unwrap_or_default();
 
@@ -1130,9 +1310,26 @@ fn export_mp3(project: &Project, opts: &ExportOpts, tx: &Sender<ExportMsg>) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_filter, export_dimensions, potato_size, quality_profile, quality_size, resolution_size, same_track_overlap_fades};
+    use super::{audio_filter, rgba_to_yuv420, Frame, export_dimensions, potato_size, quality_profile, quality_size, resolution_size, same_track_overlap_fades};
     use crate::model::{Clip, MediaKind, Project};
     use std::path::PathBuf;
+
+#[test]
+    fn rgba_para_yuv420_cores_conhecidas() {
+        // vermelho puro BT.601 limited: Y=82 U=90 V=240
+        let mut f = Frame::new(4, 4);
+        for px in f.data.chunks_exact_mut(4) { px.copy_from_slice(&[255, 0, 0, 255]); }
+        let mut out = Vec::new();
+        rgba_to_yuv420(&f, &mut out);
+        assert_eq!(out.len(), 4 * 4 * 3 / 2);
+        assert!((out[0] as i32 - 82).abs() <= 1, "Y={}", out[0]);
+        assert!((out[16] as i32 - 90).abs() <= 1, "U={}", out[16]);
+        assert!((out[20] as i32 - 240).abs() <= 1, "V={}", out[20]);
+        // preto: Y=16, U=V=128
+        let f = Frame::new(4, 4);
+        rgba_to_yuv420(&f, &mut out);
+        assert_eq!((out[0], out[16], out[20]), (16, 128, 128));
+    }
 
     #[test]
     fn tamanho_2007_mantem_proporcao_e_cabe_na_caixa() {
