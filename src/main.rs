@@ -45,19 +45,12 @@ const RELEASE_NAME: &str = "Cozygrade";
 /// "[ CATEGORIA ]" + itens no passado. Atualizar a cada versão.
 const RELEASE_NOTES: &[(&str, &[&str])] = &[
     (
-        "GERAL",
-        &["Notificação do Windows estilo Hydra, checagem automática de atualização"],
-    ),
-    (
         "GERAR",
-        &[
-            "Adicionado Disco na capa: vinil ou CD girando atrás da capa",
-            "CD 3D e Capa 3D com opção Ir e voltar, sem dar volta",
-        ],
+        &["Disco na capa com brilho realista e capa 3D"],
     ),
     (
-        "EFEITOS",
-        &["Efeito sobre clipe transparente não vira mais fundo preto"],
+        "TIMELINE",
+        &["Adicionadas trilhas até V5 e A5"],
     ),
 ];
 /// Notas da atualização GRANDE da linha atual (Cozygrade 0.40),
@@ -578,7 +571,7 @@ fn tl_fit_zoom(viewport_w: f32, pad: f32, total: f64) -> f32 {
 /// Escala a altura de todas as trilhas (zoom vertical FL),
 /// cada uma presa em 16..=160. Devolve as alturas e a razão da
 /// altura total (pra manter o ponto sob o cursor no lugar).
-fn tl_scale_track_heights(heights: [f32; 6], factor: f32) -> ([f32; 6], f32) {
+fn tl_scale_track_heights(heights: [f32; 10], factor: f32) -> ([f32; 10], f32) {
     let old_total: f32 = heights.iter().sum();
     let mut out = heights;
     for h in &mut out {
@@ -1323,7 +1316,18 @@ fn chroma_bg_frame(
 }
 
 fn track_name(track: u8) -> &'static str {
-    ["V1", "V2", "V3", "A2", "A3"].get(track as usize).copied().unwrap_or("V1")
+    match track {
+        0 => "V1",
+        1 => "V2",
+        2 => "V3",
+        3 => "A2",
+        4 => "A3",
+        5 => "V4",
+        6 => "V5",
+        7 => "A4",
+        8 => "A5",
+        _ => "V1",
+    }
 }
 
 /// Clipe sob o mouse pra lâmina (S): qualquer trilha; na faixa A1
@@ -1667,7 +1671,7 @@ struct App {
     /// Com um clipe de texto selecionado, o mesmo toggle edita ele.
     text_transparent_next: bool,
     /// Alturas das faixas V3/V2/V1/A1/A2/A3 (arrastáveis na borda).
-    track_heights: [f32; 6],
+    track_heights: [f32; 10],
     /// Preset na batida: clipe da música escolhido e alvo do pulso.
     beat_music_clip: Option<usize>,
     beat_pulse_target: Option<usize>,
@@ -2016,7 +2020,7 @@ impl App {
             text_preset_preview: None,
             last_text_create: None,
             text_transparent_next: true,
-            track_heights: [24.0, 24.0, 62.0, 30.0, 24.0, 24.0],
+            track_heights: [24.0, 24.0, 24.0, 24.0, 62.0, 30.0, 24.0, 24.0, 24.0, 24.0],
             beat_music_clip: None,
             beat_pulse_target: None,
             join_cache: None,
@@ -2706,7 +2710,7 @@ impl App {
         // alvo: vídeo selecionado (V1/V2/V3), senão o primeiro da V1
         let target = self
             .selected
-            .filter(|&i| i < self.project.clips.len() && self.project.clips[i].track <= 2)
+            .filter(|&i| i < self.project.clips.len() && (self.project.clips[i].track == 0 || model::is_overlay_video_track(self.project.clips[i].track)))
             .or_else(|| self.project.clips.iter().position(|c| c.track == 0));
         let Some(target) = target else {
             self.status = "nenhum clipe de vídeo pra pulsar".into();
@@ -3053,7 +3057,7 @@ impl App {
                     // na V1 naquele tempo (na A2 ele sumiria);
                     // áudio em faixa V vira visualizer, como sempre
                     let at = match at {
-                        Some((t, track)) if track >= 3 && info.kind != MediaKind::Audio => {
+                        Some((t, track)) if model::is_extra_audio_track(track) && info.kind != MediaKind::Audio => {
                             Some((t, 0))
                         }
                         other => other,
@@ -4663,7 +4667,7 @@ impl App {
                             ui.close();
                         }
                         ui.separator();
-                        for (track, label) in [(0u8, "Mover clipe pra V1 base"), (1, "Mover clipe pra V2"), (2, "Mover clipe pra V3"), (3, "Mover clipe pra A2 áudio"), (4, "Mover clipe pra A3 áudio")] {
+                        for (track, label) in [(0u8, "Mover clipe pra V1 base"), (1, "Mover clipe pra V2"), (2, "Mover clipe pra V3"), (5, "Mover clipe pra V4"), (6, "Mover clipe pra V5"), (3, "Mover clipe pra A2 áudio"), (4, "Mover clipe pra A3 áudio"), (7, "Mover clipe pra A4 áudio"), (8, "Mover clipe pra A5 áudio")] {
                             if ui.button(label).clicked() {
                                 if let Some(sel) = self.selected.filter(|&i| i < self.project.clips.len()) {
                                     self.snapshot();
@@ -5359,7 +5363,7 @@ impl App {
                     }
                     ui.add_space(8.0);
                     section(ui, "GERADORES DE TEXTO");
-                    ui.label(egui::RichText::new("estilo Movie Maker — passa o mouse pra preview (não cria nada), clica uma vez pra criar o clipe no playhead, na V2/V3 livre").small().color(muted()));
+                    ui.label(egui::RichText::new("estilo Movie Maker — passa o mouse pra preview (não cria nada), clica uma vez pra criar o clipe no playhead, na V2–V5 livre").small().color(muted()));
                     ui.add_space(4.0);
                     // toggle do fundo: decide o nascimento do próximo
                     // gerador e edita o clipe de texto selecionado
@@ -6532,7 +6536,7 @@ impl App {
                         // ---------- TRILHA / CAMADA
                         section(ui, "TRILHA / CAMADA");
                         ui.horizontal_wrapped(|ui| {
-                            for (track, label) in [(0u8, "V1 base"), (1, "V2"), (2, "V3"), (3, "A2 áudio"), (4, "A3 áudio")] {
+                            for (track, label) in [(0u8, "V1 base"), (1, "V2"), (2, "V3"), (5, "V4"), (6, "V5"), (3, "A2 áudio"), (4, "A3 áudio"), (7, "A4 áudio"), (8, "A5 áudio")] {
                                 let active = self.project.clips[sel].track == track;
                                 if ui.selectable_label(active, label).clicked() {
                                     self.snapshot();
@@ -6643,7 +6647,7 @@ impl App {
                                         clip.mask_feather = pct / 100.0;
                                     }
                                 });
-                                ui.label(egui::RichText::new("fora da máscara a camada de baixo aparece (V2/V3)").small().color(muted()));
+                                ui.label(egui::RichText::new("fora da máscara a camada de baixo aparece (V2–V5)").small().color(muted()));
                             }
                         }
                         ui.separator();
@@ -7150,7 +7154,7 @@ impl App {
                                     }
                                     match clip.chroma_bg_mode {
                                         ChromaBgMode::Transparent => {
-                                            ui.label(egui::RichText::new("mostra a camada de baixo (V1 atrás da V2/V3)").small().color(muted()));
+                                            ui.label(egui::RichText::new("mostra a camada de baixo (V1 atrás das camadas)").small().color(muted()));
                                         }
                                         ChromaBgMode::Media => {
                                             if clip.chroma_bg_path.as_os_str().is_empty() {
@@ -8225,8 +8229,8 @@ impl App {
             let at = self.mic_at;
             match rec.stop() {
                 Ok(path) => {
-                    // A2 livre no trecho, senão A3
-                    let track = if self.project.free_overlay_track(at, 1.0).is_some() { 3 } else { 4 };
+                    // primeira trilha de áudio livre no trecho (A2..A5)
+                    let track = self.project.free_audio_track(at, 1.0);
                     self.add_files_at(vec![path], Some((at, track)));
                     self.status = "gravação do microfone na timeline".into();
                 }
@@ -8557,7 +8561,7 @@ impl App {
         let total = self.project.total_duration();
         let pad = 68.0f32; // coluna dos cabeçalhos de trilha
         // faixas V3/V2/V1/A1/A2/A3 com altura ajustável (borda inferior)
-        let lane_labels = ["V3", "V2", "V1", "A1", "A2", "A3"];
+        let lane_labels = ["V5", "V4", "V3", "V2", "V1", "A1", "A2", "A3", "A4", "A5"];
         let mut lanes: Vec<(&str, f32, f32)> = Vec::new(); // nome, y rel, altura
         let mut ly = 26.0f32;
         for (n, label) in lane_labels.iter().enumerate() {
@@ -8694,18 +8698,22 @@ impl App {
         }
         let lane_of_track = |track: u8| -> (f32, f32) {
             let n = match track {
-                2 => 0,
-                1 => 1,
-                3 => 4,
-                4 => 5,
-                _ => 2,
+                6 => 0,
+                5 => 1,
+                2 => 2,
+                1 => 3,
+                3 => 6,
+                4 => 7,
+                7 => 8,
+                8 => 9,
+                _ => 4,
             };
             (lanes[n].1, lanes[n].2)
         };
         let track_at_y = |rel_y: f32| -> u8 {
             for (n, (_, y, h)) in lanes.iter().enumerate() {
                 if rel_y < y + h + 1.0 {
-                    return [2u8, 1, 0, 3, 3, 4][n];
+                    return [6u8, 5, 2, 1, 0, 3, 3, 4, 7, 8][n];
                 }
             }
             4
@@ -8732,7 +8740,7 @@ impl App {
                 lanes: lanes
                     .iter()
                     .enumerate()
-                    .map(|(n, (_, y, h))| (*y, *h, [2u8, 1, 0, 3, 3, 4][n]))
+                    .map(|(n, (_, y, h))| (*y, *h, [6u8, 5, 2, 1, 0, 3, 3, 4, 7, 8][n]))
                     .collect(),
             });
             let painter = ui.painter_at(rect);
@@ -9040,7 +9048,7 @@ impl App {
                 for &lane_track in lanes_to_draw {
                     // A1 é a faixa 3 das lanes (áudio da base)
                     let (lane_rel, lane_h) = if lane_track == 3 && track == 0 {
-                        (lanes[3].1, lanes[3].2)
+                        (lanes[5].1, lanes[5].2)
                     } else {
                         lane_of_track(lane_track)
                     };
@@ -9101,7 +9109,7 @@ impl App {
             // o nome da transição entre os dois clipes, clicável
             let mut join_marker_rects: Vec<(usize, egui::Rect)> = Vec::new();
             {
-                let (v1_y, v1_h) = (origin.y + lanes[2].1, lanes[2].2);
+                let (v1_y, v1_h) = (origin.y + lanes[4].1, lanes[4].2);
                 let mut seen_base = false;
                 for (i, clip) in self.project.clips.iter().enumerate() {
                     if clip.track != 0 {
@@ -9159,12 +9167,12 @@ impl App {
                     if clip.has_audio {
                         let x0 = x_of(start);
                         let x1 = x_of(start + clip.duration());
-                        let cy = origin.y + lanes[3].1 + lanes[3].2 / 2.0;
+                        let cy = origin.y + lanes[5].1 + lanes[5].2 / 2.0;
                         let mut x = x0 + 2.0;
                         let mut k = clip.id as f32 * 7.0;
                         while x < x1 - 2.0 {
                             k += 1.0;
-                            let amp = (2.0 + (lanes[3].2 / 2.0 - 3.0).max(2.0) * (k * 0.37).sin().abs() * (k * 0.11).cos().abs())
+                            let amp = (2.0 + (lanes[5].2 / 2.0 - 3.0).max(2.0) * (k * 0.37).sin().abs() * (k * 0.11).cos().abs())
                                 * if clip.muted { 0.25 } else { 1.0 };
                             painter.line_segment(
                                 [egui::pos2(x, cy - amp), egui::pos2(x, cy + amp)],
@@ -9210,8 +9218,8 @@ impl App {
             // lâmina (C): cursor do sistema some, guia no ponto de
             // corte e ícone da lâmina seguindo o mouse
             let a1_rect = egui::Rect::from_min_size(
-                egui::pos2(origin.x + pad, origin.y + lanes[3].1),
-                egui::vec2(content_w, lanes[3].2),
+                egui::pos2(origin.x + pad, origin.y + lanes[5].1),
+                egui::vec2(content_w, lanes[5].2),
             );
             if matches!(self.tool, 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13) {
                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
@@ -9285,7 +9293,7 @@ impl App {
                             self.project.nearest_transition_target(t_of(pos.x))
                         {
                             let jx = x_of(self.project.clip_start(idx));
-                            let (v1_y, v1_h) = (origin.y + lanes[2].1, lanes[2].2);
+                            let (v1_y, v1_h) = (origin.y + lanes[4].1, lanes[4].2);
                             painter.line_segment(
                                 [
                                     egui::pos2(jx, origin.y + 24.0),
@@ -10174,7 +10182,7 @@ impl App {
                         }
                     }
                     ui.separator();
-                    for (track, label) in [(0u8, "Mover pra V1"), (1, "Mover pra V2"), (2, "Mover pra V3"), (3, "Mover pra A2"), (4, "Mover pra A3")] {
+                    for (track, label) in [(0u8, "Mover pra V1"), (1, "Mover pra V2"), (2, "Mover pra V3"), (5, "Mover pra V4"), (6, "Mover pra V5"), (3, "Mover pra A2"), (4, "Mover pra A3"), (7, "Mover pra A4"), (8, "Mover pra A5")] {
                         if ui.button(label).clicked() {
                             self.snapshot();
                             let start = self.project.clip_start(i);
@@ -13658,10 +13666,10 @@ mod prefs_tests {
         assert!((zoom - 100.0).abs() < 0.001);
         assert!((offset - 1000.0).abs() < 0.001);
         // zoom vertical escala trilhas com clamp
-        let (heights, ratio) = tl_scale_track_heights([24.0, 24.0, 62.0, 30.0, 24.0, 24.0], 2.0);
-        assert_eq!(heights[2], 124.0);
+        let (heights, ratio) = tl_scale_track_heights([24.0, 24.0, 24.0, 24.0, 62.0, 30.0, 24.0, 24.0, 24.0, 24.0], 2.0);
+        assert_eq!(heights[4], 124.0);
         assert!((ratio - 2.0).abs() < 0.001);
-        let (heights, _) = tl_scale_track_heights([160.0; 6], 2.0);
+        let (heights, _) = tl_scale_track_heights([160.0; 10], 2.0);
         assert!(heights.iter().all(|h| *h == 160.0));
         // ajustar enquadra projeto longo inteiro (10min, 1h, 4h)
         for total in [600.0, 3600.0, 14400.0] {

@@ -6,7 +6,17 @@ pelo tema; correção na mesma linha mantém o nome e sobe o fim
 (0.37.01, 0.37.02...). Ao abrir depois de atualizar, o app mostra
 essas novidades uma vez.
 
-## Cozygrade: 0.40.07 — atual
+## Cozygrade: 0.40.08 — atual
+
+[ GERAR ]
+
+- Disco na capa com brilho realista e capa 3D
+
+[ TIMELINE ]
+
+- Adicionadas trilhas até V5 e A5
+
+### Cozygrade: 0.40.07
 
 [ GERAL ]
 

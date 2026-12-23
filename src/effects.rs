@@ -700,27 +700,121 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Paleta espectral (arco-íris suave) pra difração do CD.
-fn spectral(t: f32) -> [f32; 3] {
-    let tau = std::f32::consts::TAU;
-    [
-        0.5 + 0.5 * (tau * (t + 0.00)).cos(),
-        0.5 + 0.5 * (tau * (t + 0.33)).cos(),
-        0.5 + 0.5 * (tau * (t + 0.67)).cos(),
-    ]
+type V3 = [f32; 3];
+
+fn v_dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn v_add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn v_sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn v_scale(a: V3, s: f32) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn v_norm(a: V3) -> V3 {
+    let l = v_dot(a, a).sqrt().max(1e-6);
+    v_scale(a, 1.0 / l)
+}
+fn v_reflect(d: V3, n: V3) -> V3 {
+    v_sub(d, v_scale(n, 2.0 * v_dot(d, n)))
 }
 
-/// Gerador "Disco na capa" (igual ao short de referência): capa
-/// quadrada com o disco saindo pela lateral direita — metade do
-/// disco escondida atrás da capa — girando no sentido horário
-/// (`angle` crescente = horário na tela). Fundo transparente
-/// (alpha 0) ou chroma verde. O disco tem shader de luz de
-/// verdade: vinil preto brilhante com sulcos concêntricos e
-/// reflexo anisotrópico (Kajiya-Kay ao longo dos sulcos +
-/// Blinn-Phong com normal perturbada pelo sulco, duas luzes);
-/// CD prateado com difração arco-íris que varre conforme o
-/// ângulo em relação à luz. Rótulo central gira junto: imagem
-/// da capa ou cor sólida. Com voltas inteiras o loop é perfeito.
+/// Cor espectral aproximada de um comprimento de onda (nm),
+/// 0..1 por canal. Fora do visível volta preto.
+fn wavelength_rgb(lambda: f32) -> [f32; 3] {
+    if !(380.0..=720.0).contains(&lambda) {
+        return [0.0; 3];
+    }
+    // mistura de gaussianas centradas no violeta/azul/verde/
+    // amarelo/vermelho — espectro suave, sem degrau de paleta
+    let g = |c: f32, w: f32| (-((lambda - c) / w).powi(2)).exp();
+    let r = g(650.0, 62.0) + 0.55 * g(590.0, 34.0) + 0.28 * g(410.0, 26.0);
+    let gg = g(535.0, 52.0) + 0.45 * g(585.0, 36.0);
+    let b = g(455.0, 44.0) + 0.65 * g(405.0, 30.0);
+    let m = r.max(gg).max(b).max(1e-4);
+    [r / m, gg / m, b / m]
+}
+
+/// Ambiente de estúdio procedural refletido nas superfícies:
+/// sala escura azulada, softbox grande em cima-esquerda atrás da
+/// câmera, faixa de luz à direita e rebatimento quente do chão.
+/// É isso que dá o brilho "de verdade" no disco e no plástico —
+/// reflexo de ambiente, não gradiente pintado.
+fn studio_env(dir: V3) -> [f32; 3] {
+    let t = (0.5 - dir[1] * 0.55).clamp(0.0, 1.0);
+    let mut col = [
+        mix(16.0, 74.0, t),
+        mix(18.0, 80.0, t),
+        mix(26.0, 96.0, t),
+    ];
+    let softbox = v_norm([-0.42, -0.52, -0.74]);
+    let d = v_dot(dir, softbox).max(0.0);
+    let glow = d.powi(14) * 120.0 + d.powi(70) * 230.0;
+    let strip = v_norm([0.68, -0.08, -0.73]);
+    let d2 = v_dot(dir, strip).max(0.0);
+    let glow2 = d2.powi(26) * 95.0 + d2.powi(120) * 130.0;
+    // janela baixa atrás (horizonte claro refletido na parte de baixo)
+    let horizon = (-((dir[1] - 0.34) * 4.2).powi(2)).exp()
+        * smoothstep(0.1, -0.5, dir[2])
+        * 42.0;
+    for c in 0..3 {
+        col[c] += glow + glow2 + horizon;
+    }
+    col[0] += smoothstep(0.25, 0.9, dir[1]) * 14.0; // chão quente
+    col
+}
+
+/// Distância com sinal até um polígono convexo (negativo dentro).
+fn polygon_signed_distance(p: (f32, f32), poly: &[(f32, f32)]) -> f32 {
+    let mut d2_min = f32::INFINITY;
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let ab = (b.0 - a.0, b.1 - a.1);
+        let ap = (p.0 - a.0, p.1 - a.1);
+        let t = ((ap.0 * ab.0 + ap.1 * ab.1) / (ab.0 * ab.0 + ab.1 * ab.1).max(1e-6))
+            .clamp(0.0, 1.0);
+        let dx = ap.0 - ab.0 * t;
+        let dy = ap.1 - ab.1 * t;
+        d2_min = d2_min.min(dx * dx + dy * dy);
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let x_int = a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0);
+            if p.0 < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    let d = d2_min.sqrt();
+    if inside { -d } else { d }
+}
+
+/// Gerador "Disco na capa": caixa de CD (jewel case) MEIO 3D —
+/// profundidade, lombada, moldura de plástico com brilho,
+/// leve perspectiva/inclinação igual ao CD 3D — com o disco
+/// saindo por trás dela pela direita, girando no sentido
+/// horário (`angle` crescente = horário na tela) e sombra de
+/// contato da caixa caindo no disco. Fundo transparente
+/// (alpha 0) ou chroma verde.
+///
+/// Brilho do disco é shader de luz, não gradiente:
+/// - CD: prata metálica refletindo o ambiente + difração de
+///   verdade nos sulcos (rede de difração radial: a cor sai do
+///   comprimento de onda que a geometria luz/olho/sulco manda,
+///   ordens 2 e 3, várias luzes) + especular anisotrópico,
+///   miolo transparente, anel de empilhamento e borda de
+///   policarbonato com chanfro.
+/// - Vinil: preto brilhante com sulcos concêntricos,
+///   separadores de faixa, reflexo anisotrópico ao longo dos
+///   sulcos (Kajiya-Kay) + ambiente refletido com a normal
+///   perturbada pelo sulco, rótulo fosco.
+/// Rótulo central gira junto: imagem da capa ou cor sólida.
+/// Com voltas inteiras o loop é perfeito. Renderiza em 2x e
+/// reduz (anti-alias nas bordas da caixa e do disco).
 #[allow(clippy::too_many_arguments)]
 pub fn render_disc_overlay(
     cover: &Frame,
@@ -732,225 +826,711 @@ pub fn render_disc_overlay(
     label_color: [u8; 3],
     chroma_green: bool,
 ) -> Frame {
-    let s = size as f32;
-    let side = s * cover_frac.clamp(0.2, 0.68);
-    let radius = side * 0.485;
-    // composição (capa + metade do disco) centrada no quadro
-    let left = (s - (side + radius)) / 2.0;
-    let top = (s - side) / 2.0;
-    let right = left + side;
-    let disc_cx = right; // centro do disco na borda da capa: metade escondida
-    let disc_cy = s / 2.0;
-    let (sin_a, cos_a) = angle.sin_cos();
-    // luzes fixas no espaço da tela (o disco gira embaixo delas)
-    let norm3 = |v: [f32; 3]| {
-        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-        [v[0] / l, v[1] / l, v[2] / l]
+    // ---------- geometria da cena (unidades de objeto) ----------
+    // capa centrada em x=-0.16, disco com centro na borda direita
+    // da capa (x=+0.16), metade escondida atrás da caixa
+    let half = 0.32f32; // metade do lado da capa
+    let cover_cx = -0.16f32;
+    let disc_cx = cover_cx + half;
+    let disc_r = half * 1.0;
+    let depth = 0.072f32; // espessura da jewel case
+    let disc_z = depth / 2.0 + 0.020; // disco atrás da caixa
+    let focal = 3.1f32;
+    // inclinação meio 3D igual ao CD 3D: yaw + pitch + tombinho
+    let yaw = -15.0f32.to_radians();
+    let pitch = 9.0f32.to_radians();
+    let roll = -1.6f32.to_radians();
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let (sr, cr) = roll.sin_cos();
+    // objeto -> câmera (yaw Y, pitch X, roll Z)
+    let rotate = |p: V3| -> V3 {
+        let x1 = p[0] * cy + p[2] * sy;
+        let z1 = -p[0] * sy + p[2] * cy;
+        let y2 = p[1] * cp - z1 * sp;
+        let z2 = p[1] * sp + z1 * cp;
+        [x1 * cr - y2 * sr, x1 * sr + y2 * cr, z2]
     };
-    let light1 = norm3([-0.55, -0.65, 0.75]); // principal, cima-esquerda
-    let light2 = norm3([0.75, 0.25, 0.55]); // preenchimento, direita
-    let half1 = norm3([light1[0], light1[1], light1[2] + 1.0]);
-    let half2 = norm3([light2[0], light2[1], light2[2] + 1.0]);
+    // câmera -> objeto (inversa)
+    let unrotate = |p: V3| -> V3 {
+        let x1 = p[0] * cr + p[1] * sr;
+        let y2 = -p[0] * sr + p[1] * cr;
+        let y1 = y2 * cp + p[2] * sp;
+        let z1 = -y2 * sp + p[2] * cp;
+        [x1 * cy - z1 * sy, y1, x1 * sy + z1 * cy]
+    };
 
-    let mut out = Frame::new(size, size);
-    let row_bytes = size as usize * 4;
-    out.data
+    // supersampling 4/3: anti-alias nas bordas sem custar 4x
+    let s2 = (size * 4 / 3).max(size);
+    let ss_ratio = s2 as f32 / size as f32;
+    let side = size as f32 * cover_frac.clamp(0.2, 0.68);
+    let unit = side * ss_ratio / (2.0 * half); // px internos por unidade
+    let center = s2 as f32 / 2.0;
+    let project = |p: V3| -> (f32, f32, f32) {
+        let c = rotate(p);
+        let k = unit * focal / (focal + c[2]);
+        (center + c[0] * k, center + c[1] * k, c[2])
+    };
+
+    // cantos da caixa projetados + silhueta (pra sombra no disco)
+    let mut corners2d: Vec<(f32, f32)> = Vec::new();
+    for &x in &[cover_cx - half, cover_cx + half] {
+        for &y in &[-half, half] {
+            for &z in &[-depth / 2.0, depth / 2.0] {
+                let (px, py, _) = project([x, y, z]);
+                corners2d.push((px, py));
+            }
+        }
+    }
+    // convex hull (monotone chain)
+    let silhouette: Vec<(f32, f32)> = {
+        let mut pts = corners2d.clone();
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.partial_cmp(&b.1).unwrap()));
+        pts.dedup();
+        let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| {
+            (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+        };
+        let mut lower: Vec<(f32, f32)> = Vec::new();
+        for &p in &pts {
+            while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+                lower.pop();
+            }
+            lower.push(p);
+        }
+        let mut upper: Vec<(f32, f32)> = Vec::new();
+        for &p in pts.iter().rev() {
+            while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+                upper.pop();
+            }
+            upper.push(p);
+        }
+        lower.pop();
+        upper.pop();
+        lower.extend(upper);
+        lower
+    };
+
+    // luzes pontuais fixas no espaço da câmera (o disco gira embaixo)
+    let cam_pos: V3 = [0.0, 0.0, -focal];
+    let key_pos: V3 = [-1.15, -1.35, -1.7];
+    let strip_pos: V3 = [1.45, -0.35, -1.15];
+    let fill_pos: V3 = [0.25, 1.25, -1.5];
+    // luzes virtuais do ambiente pra difração (softbox tem área:
+    // amostrar os cantos espalha o arco-íris igual na vida real)
+    let diff_lights: [V3; 4] = [
+        key_pos,
+        [-0.55, -1.15, -1.9],
+        [-1.5, -0.75, -1.5],
+        strip_pos,
+    ];
+    let (sin_a, cos_a) = angle.sin_cos();
+    // base da rotação e direções de luz/olho constantes (a partir
+    // do centro do disco): variação por pixel é mínima e custa caro
+    let basis_x = rotate([1.0, 0.0, 0.0]);
+    let basis_y = rotate([0.0, 1.0, 0.0]);
+    let n_flat_c = rotate([0.0, 0.0, -1.0]);
+    let disc_center_cam = rotate([disc_cx, 0.0, disc_z]);
+    let view_c = v_norm(v_sub(cam_pos, disc_center_cam));
+    let l_key_c = v_norm(v_sub(key_pos, disc_center_cam));
+    let l_strip_c = v_norm(v_sub(strip_pos, disc_center_cam));
+    let l_fill_c = v_norm(v_sub(fill_pos, disc_center_cam));
+    let h_key_c = v_norm(v_add(l_key_c, view_c));
+    let h_strip_c = v_norm(v_add(l_strip_c, view_c));
+    let diff_dirs: [V3; 4] = diff_lights.map(|lp| v_norm(v_sub(lp, disc_center_cam)));
+    // caixa envolvente da silhueta (pula SDF longe da caixa)
+    let sil_max_x = silhouette.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+    let sil_min_y = silhouette.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+    let sil_max_y = silhouette.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+    // LUT do espectro (380..720nm de 2 em 2) — difração sem exp por pixel
+    let lambda_lut: Vec<[f32; 3]> = (0..=170)
+        .map(|i| wavelength_rgb(380.0 + i as f32 * 2.0))
+        .collect();
+    let disc_center_px = project([disc_cx, 0.0, disc_z]);
+    let disc_radius_px = unit * disc_r * 1.06;
+
+    let mut out2 = Frame::new(s2, s2);
+    let row_bytes = s2 as usize * 4;
+    out2.data
         .par_chunks_mut(row_bytes)
         .enumerate()
         .for_each(|(y, row)| {
             let py = y as f32 + 0.5;
-            for x in 0..size {
+            for x in 0..s2 {
                 let px = x as f32 + 0.5;
-                // fundo: transparente ou chroma verde
                 let mut dst: [f32; 4] = if chroma_green {
                     [0.0, 255.0, 0.0, 255.0]
                 } else {
                     [0.0, 0.0, 0.0, 0.0]
                 };
-                let mut over = |dst: &mut [f32; 4], rgb: [f32; 3], alpha: f32| {
-                    let a = alpha.clamp(0.0, 1.0);
-                    if a <= 0.0 {
-                        return;
-                    }
-                    let da = dst[3] / 255.0;
-                    let oa = a + da * (1.0 - a);
-                    if oa > 0.0 {
-                        for c in 0..3 {
-                            dst[c] = (rgb[c] * a + dst[c] * da * (1.0 - a)) / oa;
-                        }
-                    }
-                    dst[3] = oa * 255.0;
-                };
-
-                // ---------------- disco (atrás da capa) ----------------
-                let dx = (px - disc_cx) / radius;
-                let dy = (py - disc_cy) / radius;
-                let r2 = dx * dx + dy * dy;
-                if r2 < 1.04 {
-                    let r = r2.sqrt();
-                    let aa = 1.5 / radius; // largura do anti-alias da borda
-                    let mut alpha = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r);
-                    // furo central
-                    alpha *= smoothstep(0.045 - aa, 0.045 + aa, r);
-                    if alpha > 0.0 {
-                        let theta = dy.atan2(dx);
-                        let (rad_x, rad_y) = if r > 1e-4 { (dx / r, dy / r) } else { (1.0, 0.0) };
-                        // coordenadas do material (giram com o disco,
-                        // sentido horário): rótulo e imperfeições
-                        let mx = dx * cos_a + dy * sin_a;
-                        let my = -dx * sin_a + dy * cos_a;
-                        let label_r = 0.34;
-                        let mut rgb: [f32; 3];
-                        if r < label_r {
-                            // ----- rótulo central -----
-                            let base = if label_use_cover {
-                                sample_bilinear(
-                                    cover,
-                                    (mx / label_r * 0.5 + 0.5).clamp(0.0, 1.0),
-                                    (my / label_r * 0.5 + 0.5).clamp(0.0, 1.0),
-                                )
+                // fora do alcance do disco: só fundo (a caixa é
+                // desenhada depois, por cima)
+                let ddx = px - disc_center_px.0;
+                let ddy = py - disc_center_px.1;
+                if ddx * ddx + ddy * ddy < disc_radius_px * disc_radius_px {
+                    // raio da câmera até o plano do disco
+                    let qx = (px - center) / (unit * focal);
+                    let qy = (py - center) / (unit * focal);
+                    let origin_obj = unrotate(cam_pos);
+                    let dir_obj = unrotate([qx, qy, 1.0]);
+                    if dir_obj[2].abs() > 1e-6 {
+                        let t = (disc_z - origin_obj[2]) / dir_obj[2];
+                        let hit = v_add(origin_obj, v_scale(dir_obj, t));
+                        let dx = (hit[0] - disc_cx) / disc_r;
+                        let dy = hit[1] / disc_r;
+                        let r2 = dx * dx + dy * dy;
+                        if r2 < 1.03 {
+                            let r = r2.sqrt();
+                            let aa = 1.2 / (unit * disc_r);
+                            let mut alpha = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r);
+                            // furo central (com parede interna sombreada)
+                            alpha *= smoothstep(0.042 - aa, 0.042 + aa, r);
+                            // atrás da caixa não precisa sombrear:
+                            // a caixa cobre por cima depois
+                            let near_box = px < sil_max_x + 0.14 * unit
+                                && py > sil_min_y - 0.14 * unit
+                                && py < sil_max_y + 0.14 * unit;
+                            let d_edge = if near_box {
+                                polygon_signed_distance((px, py), &silhouette)
                             } else {
-                                [label_color[0] as f32, label_color[1] as f32, label_color[2] as f32]
+                                1.0e6
                             };
-                            // papel fosco: luz suave + anel impresso +
-                            // pontinho girando (mostra o giro na cor sólida)
-                            let shade = 0.82 + 0.18 * (-rad_x * 0.5 - rad_y * 0.6).clamp(-1.0, 1.0);
-                            let ring = smoothstep(0.012, 0.0, (r - label_r * 0.86).abs()) * 0.25;
-                            let dot_d = ((mx - 0.20).powi(2) + my.powi(2)).sqrt();
-                            let dot = smoothstep(0.035, 0.02, dot_d) * if label_use_cover { 0.0 } else { 0.5 };
-                            rgb = [
-                                base[0] * shade * (1.0 - ring) + 255.0 * dot,
-                                base[1] * shade * (1.0 - ring) + 255.0 * dot,
-                                base[2] * shade * (1.0 - ring) + 255.0 * dot,
-                            ];
-                            if kind == DiscKind::Cd && r < 0.16 {
-                                // miolo espelhado do CD por cima do rótulo
-                                let mirror = 150.0 + 80.0 * (-rad_y).clamp(-1.0, 1.0);
-                                rgb = [mirror, mirror, mirror + 6.0];
+                            if alpha > 0.0 && d_edge > -1.0 {
+                                let (rad_x, rad_y) = if r > 1e-4 {
+                                    (dx / r, dy / r)
+                                } else {
+                                    (1.0, 0.0)
+                                };
+                                // material gira com o disco (horário)
+                                let mx = dx * cos_a + dy * sin_a;
+                                let my = -dx * sin_a + dy * cos_a;
+                                // vetores no espaço da câmera
+                                let n_flat = n_flat_c;
+                                let radial_cam = v_add(
+                                    v_scale(basis_x, rad_x),
+                                    v_scale(basis_y, rad_y),
+                                );
+                                let tangent_cam = v_add(
+                                    v_scale(basis_x, -rad_y),
+                                    v_scale(basis_y, rad_x),
+                                );
+                                let view = view_c;
+                                let l_key = l_key_c;
+                                let _l_strip = l_strip_c;
+                                let l_fill = l_fill_c;
+                                let h_key = h_key_c;
+                                let h_strip = h_strip_c;
+                                let fresnel = (1.0 - v_dot(n_flat, view).abs())
+                                    .clamp(0.0, 1.0)
+                                    .powi(3);
+
+                                let label_r = if kind == DiscKind::Cd { 0.52 } else { 0.34 };
+                                let mut rgb: [f32; 3];
+                                if kind == DiscKind::Vinyl && r < label_r {
+                                    // ----- rótulo de papel fosco -----
+                                    let base = if label_use_cover {
+                                        sample_bilinear(
+                                            cover,
+                                            (mx / label_r * 0.5 + 0.5).clamp(0.0, 1.0),
+                                            (my / label_r * 0.5 + 0.5).clamp(0.0, 1.0),
+                                        )
+                                    } else {
+                                        [
+                                            label_color[0] as f32,
+                                            label_color[1] as f32,
+                                            label_color[2] as f32,
+                                        ]
+                                    };
+                                    let diffuse = 0.68
+                                        + 0.32 * v_dot(n_flat, l_key).max(0.0)
+                                        + 0.10 * v_dot(n_flat, l_fill).max(0.0);
+                                    // anel impresso + textura de papel girando
+                                    let ring = smoothstep(0.014, 0.0, (r - label_r * 0.88).abs())
+                                        * 0.28;
+                                    let paper = (hash01(
+                                        (mx * 220.0) as i64,
+                                        (my * 220.0) as i64,
+                                        41,
+                                    ) - 0.5)
+                                        * 0.05;
+                                    let dot_d = ((mx - 0.21).powi(2) + my.powi(2)).sqrt();
+                                    let dot = smoothstep(0.04, 0.022, dot_d)
+                                        * if label_use_cover { 0.0 } else { 0.55 };
+                                    // sulco de saída (lead-out) brilhando na borda do rótulo
+                                    let leadout = smoothstep(0.02, 0.0, (r - label_r).abs()) * 26.0;
+                                    rgb = [
+                                        base[0] * diffuse * (1.0 - ring + paper) + 255.0 * dot + leadout,
+                                        base[1] * diffuse * (1.0 - ring + paper) + 255.0 * dot + leadout,
+                                        base[2] * diffuse * (1.0 - ring + paper) + 255.0 * dot + leadout,
+                                    ];
+                                } else if kind == DiscKind::Vinyl {
+                                    // ----- vinil: sulcos + anisotropia -----
+                                    let mut groove_amp = 1.0f32;
+                                    let mut separator = 0.0f32;
+                                    for sep in [0.45f32, 0.58, 0.70, 0.81, 0.905] {
+                                        separator = separator
+                                            .max(smoothstep(0.018, 0.005, (r - sep).abs()));
+                                    }
+                                    groove_amp *= 1.0 - 0.88 * separator;
+                                    groove_amp *= smoothstep(0.99, 0.962, r); // lead-in liso
+                                    groove_amp *= smoothstep(label_r + 0.004, label_r + 0.045, r);
+                                    // parede do sulco perturba a normal
+                                    // (frequência filtrada pra não moirar)
+                                    let groove_phase = r * 620.0;
+                                    let slope = groove_phase.cos() * 0.30 * groove_amp;
+                                    let n = v_norm(v_add(n_flat, v_scale(radial_cam, slope)));
+                                    // ambiente refletido (arcos de luz nos sulcos)
+                                    let env = studio_env(v_reflect(v_scale(view, -1.0), n));
+                                    // anisotropia Kajiya-Kay ao longo do sulco
+                                    let aniso = |h: V3| {
+                                        let th = v_dot(tangent_cam, h);
+                                        (1.0 - th * th).max(0.0).sqrt()
+                                    };
+                                    let sheen = aniso(h_key).powi(26) * 0.15
+                                        + aniso(h_key).powi(150) * 0.72
+                                        + aniso(h_strip).powi(40) * 0.10
+                                        + aniso(h_strip).powi(200) * 0.45;
+                                    // especular direto nas paredes do sulco
+                                    let spec = v_dot(n, h_key).max(0.0).powi(90) * 0.55
+                                        + v_dot(n, h_strip).max(0.0).powi(70) * 0.30;
+                                    // micro-riscos girando com o material
+                                    let streak = (0.5
+                                        + 0.5 * ((mx * 64.0 + my * 23.0) + r * 34.0).sin())
+                                    .powi(60)
+                                        * 14.0
+                                        * groove_amp;
+                                    let base = 9.0
+                                        + 10.0 * v_dot(n_flat, l_key).max(0.0)
+                                        + separator * 6.0;
+                                    let shine = (0.30 + 0.70 * groove_amp.max(separator * 0.8))
+                                        * (sheen + spec);
+                                    rgb = [
+                                        base + env[0] * 0.055 + shine * 235.0 + streak + fresnel * 26.0,
+                                        base + env[1] * 0.055 + shine * 240.0 + streak + fresnel * 27.0,
+                                        base * 1.15 + env[2] * 0.07 + shine * 255.0 + streak + fresnel * 34.0,
+                                    ];
+                                } else {
+                                    // ----- CD: prata + difração de verdade -----
+                                    // máscaras das zonas do CD
+                                    let hub = smoothstep(0.185, 0.165, r); // miolo transparente
+                                    let stack_ring = smoothstep(0.012, 0.0, (r - 0.145).abs());
+                                    let printed = smoothstep(0.175, 0.20, r)
+                                        * smoothstep(label_r + 0.02, label_r - 0.02, r);
+                                    let data_zone = smoothstep(label_r - 0.01, label_r + 0.03, r)
+                                        * smoothstep(0.985, 0.955, r);
+                                    let rim = smoothstep(0.955, 0.995, r);
+                                    // sulcos finíssimos: só modulam o reflexo
+                                    let groove_phase = r * 900.0;
+                                    let slope = groove_phase.cos() * 0.16 * data_zone;
+                                    let n = v_norm(v_add(n_flat, v_scale(radial_cam, slope)));
+                                    let env = studio_env(v_reflect(v_scale(view, -1.0), n));
+                                    // prata metálica: ambiente + difuso leve
+                                    let silver = 46.0
+                                        + 34.0 * v_dot(n_flat, l_key).max(0.0)
+                                        + 16.0 * v_dot(n_flat, l_fill).max(0.0);
+                                    let mut col = [
+                                        silver + env[0] * 0.44,
+                                        silver + env[1] * 0.45,
+                                        silver + 4.0 + env[2] * 0.50,
+                                    ];
+                                    // arte impressa no CD (metalizada)
+                                    if printed > 0.0 {
+                                        let art = if label_use_cover {
+                                            sample_bilinear(
+                                                cover,
+                                                (mx / label_r * 0.5 + 0.5).clamp(0.0, 1.0),
+                                                (my / label_r * 0.5 + 0.5).clamp(0.0, 1.0),
+                                            )
+                                        } else {
+                                            [
+                                                label_color[0] as f32,
+                                                label_color[1] as f32,
+                                                label_color[2] as f32,
+                                            ]
+                                        };
+                                        let ink = 0.82 * printed;
+                                        for c in 0..3 {
+                                            col[c] = mix(col[c], art[c] * 0.92 + env[c] * 0.22, ink);
+                                        }
+                                    }
+                                    // difração: rede radial de passo 1,6 µm.
+                                    // λ = passo * |componente radial de (L+V)| / ordem
+                                    let mut diff = [0.0f32; 3];
+                                    let mut diff_w = 0.0f32;
+                                    if data_zone + printed > 0.01 {
+                                    for l in diff_dirs {
+                                        let q = v_dot(radial_cam, v_add(l, view)).abs();
+                                        for (order, weight) in [(2.0f32, 1.0f32), (3.0, 0.55), (4.0, 0.3)] {
+                                            let lambda = 1600.0 * q / order;
+                                            if (390.0..=690.0).contains(&lambda) {
+                                                let env_l = smoothstep(390.0, 440.0, lambda)
+                                                    * smoothstep(690.0, 630.0, lambda);
+                                                let w = weight * env_l;
+                                                let spec_rgb = lambda_lut[(((lambda - 380.0) / 2.0) as usize).min(170)];
+                                                for c in 0..3 {
+                                                    diff[c] += spec_rgb[c] * w;
+                                                }
+                                                diff_w += w;
+                                            }
+                                        }
+                                    }
+                                    }
+                                    if diff_w > 0.0 {
+                                        // normaliza e aplica com força conforme
+                                        // a zona (dados difrata forte, impresso fraco)
+                                        let strength = (diff_w * 0.85).clamp(0.0, 1.0)
+                                            * (data_zone * 0.88 + printed * 0.30)
+                                            * (0.45 + 0.55 * fresnel.max(0.35));
+                                        for c in 0..3 {
+                                            let target = diff[c] / diff_w * 248.0;
+                                            col[c] = mix(col[c], target, strength * 0.82)
+                                                + diff[c] * 26.0 * data_zone;
+                                        }
+                                    }
+                                    // especular anisotrópico (faixas radiais de luz)
+                                    let aniso = |h: V3| {
+                                        let th = v_dot(tangent_cam, h);
+                                        (1.0 - th * th).max(0.0).sqrt()
+                                    };
+                                    let sheen = aniso(h_key).powi(30) * 0.30
+                                        + aniso(h_key).powi(180) * 0.90
+                                        + aniso(h_strip).powi(46) * 0.22
+                                        + aniso(h_strip).powi(220) * 0.55;
+                                    let spec = v_dot(n, h_key).max(0.0).powi(110) * 0.7
+                                        + v_dot(n, h_strip).max(0.0).powi(90) * 0.4;
+                                    // miolo transparente: plástico claro com
+                                    // anel de empilhamento e parede do furo
+                                    let hub_col = 150.0
+                                        + 60.0 * v_dot(n_flat, l_key).max(0.0)
+                                        + stack_ring * 70.0
+                                        + smoothstep(0.02, 0.0, (r - 0.052).abs()) * -55.0;
+                                    for c in 0..3 {
+                                        col[c] = mix(col[c], hub_col, hub * 0.92);
+                                        col[c] += (sheen + spec) * 225.0
+                                            * (data_zone + printed * 0.5 + hub * 0.6);
+                                        // borda de policarbonato: chanfro claro
+                                        // do lado da luz, escuro do outro
+                                        let bevel = rim
+                                            * (0.5 + 0.5 * v_dot(radial_cam, l_key))
+                                            * 90.0;
+                                        col[c] = mix(col[c], 196.0 + bevel, rim * 0.55);
+                                        col[c] += fresnel * 30.0;
+                                    }
+                                    rgb = col;
+                                }
+
+                                // ----- sombra da caixa caindo no disco -----
+                                // luz em cima-esquerda: sombra deslocada
+                                // pra baixo-direita, penumbra suave +
+                                // oclusão de contato junto da borda
+                                let shadow_off = (0.020 * unit, 0.030 * unit);
+                                let penumbra = 0.055 * unit;
+                                let shadow = if d_edge < penumbra * 2.2 {
+                                    let d_shadow = polygon_signed_distance(
+                                        (px - shadow_off.0, py - shadow_off.1),
+                                        &silhouette,
+                                    );
+                                    (1.0 - smoothstep(-penumbra, penumbra * 1.6, d_shadow))
+                                        * 0.38
+                                } else {
+                                    0.0
+                                };
+                                let ao = (-d_edge.max(0.0) / (0.018 * unit)).exp() * 0.18;
+                                let dark = (1.0 - shadow) * (1.0 - ao);
+                                for c in 0..3 {
+                                    rgb[c] *= dark;
+                                    if rgb[c] > 205.0 {
+                                        rgb[c] = 205.0
+                                            + 50.0 * (1.0 - (-(rgb[c] - 205.0) / 50.0).exp());
+                                    }
+                                }
+
+                                // compõe sobre o fundo
+                                let a = alpha.clamp(0.0, 1.0);
+                                let da = dst[3] / 255.0;
+                                let oa = a + da * (1.0 - a);
+                                if oa > 0.0 {
+                                    for c in 0..3 {
+                                        dst[c] = (rgb[c] * a + dst[c] * da * (1.0 - a)) / oa;
+                                    }
+                                }
+                                dst[3] = oa * 255.0;
                             }
-                        } else if kind == DiscKind::Vinyl {
-                            // ----- vinil: sulcos + anisotropia -----
-                            // separadores de faixa: sulco some e a
-                            // superfície fica lisa e mais brilhante
-                            let mut groove_amp = 1.0f32;
-                            let mut separator = 0.0f32;
-                            for sep in [0.44f32, 0.57, 0.69, 0.80, 0.90] {
-                                let d = (r - sep).abs();
-                                separator = separator.max(smoothstep(0.016, 0.004, d));
-                            }
-                            groove_amp *= 1.0 - 0.85 * separator;
-                            // lead-in (borda) e deadwax (perto do rótulo) lisos
-                            groove_amp *= smoothstep(0.985, 0.965, r);
-                            groove_amp *= smoothstep(label_r + 0.005, label_r + 0.05, r);
-                            let groove_phase = r * 880.0;
-                            let groove = groove_phase.sin();
-                            // normal perturbada pela parede do sulco
-                            let slope = groove_phase.cos() * 0.22 * groove_amp;
-                            let n = norm3([-slope * rad_x, -slope * rad_y, 1.0]);
-                            // Blinn-Phong nas duas luzes
-                            let ndh1 = (n[0] * half1[0] + n[1] * half1[1] + n[2] * half1[2]).max(0.0);
-                            let ndh2 = (n[0] * half2[0] + n[1] * half2[1] + n[2] * half2[2]).max(0.0);
-                            let spec = ndh1.powf(160.0) * 0.9 + ndh2.powf(110.0) * 0.35;
-                            // anisotropia dos sulcos (Kajiya-Kay):
-                            // reflexo alongado ao longo do sulco
-                            let (tx, ty) = (-rad_y, rad_x); // tangente do sulco
-                            let th1 = tx * half1[0] + ty * half1[1];
-                            let th2 = tx * half2[0] + ty * half2[1];
-                            let aniso1 = (1.0 - th1 * th1).max(0.0).sqrt();
-                            let aniso2 = (1.0 - th2 * th2).max(0.0).sqrt();
-                            let sheen = aniso1.powf(42.0) * 0.20
-                                + aniso1.powf(190.0) * 0.55
-                                + aniso2.powf(60.0) * 0.10;
-                            // ambiente com direção + fresnel na borda
-                            let ambient = 7.0
-                                + 9.0 * (-rad_x * 0.45 - rad_y * 0.55).clamp(-1.0, 1.0).max(0.0)
-                                + separator * 7.0;
-                            let fresnel = r.powf(14.0) * 20.0;
-                            // micro-riscos/poeira girando com o material
-                            let streak = (0.5
-                                + 0.5 * (my.atan2(mx) * 70.0 + r * 26.0).sin())
-                            .powf(40.0)
-                                * 9.0
-                                * groove_amp;
-                            let v = ambient
-                                + groove * 2.0 * groove_amp
-                                + (spec + sheen) * 255.0 * (0.35 + 0.65 * groove_amp.max(separator))
-                                + fresnel
-                                + streak;
-                            // preto levemente frio; luz 2 esquenta o reflexo
-                            rgb = [v * 0.96, v * 0.97, v * 1.05];
-                        } else {
-                            // ----- CD: prata + difração arco-íris -----
-                            let groove = (r * 1100.0).sin() * 0.035;
-                            // componente tangencial em relação à luz:
-                            // é ela que espalha o espectro nos sulcos
-                            let g = -rad_x * light1[1] + rad_y * light1[0];
-                            let phase = g * 1.35 + r * 0.85;
-                            let rainbow = spectral(phase);
-                            let rainbow2 = spectral(phase * 2.0 + 0.4);
-                            let diff_strength = (0.25 + 0.75 * g.abs().powf(1.4))
-                                * smoothstep(0.36, 0.5, r)
-                                * (0.55 + 0.45 * r);
-                            let silver = 168.0
-                                + 52.0 * (-rad_x * 0.4 - rad_y * 0.6).clamp(-1.0, 1.0)
-                                + groove * 255.0;
-                            let mut col = [silver, silver, silver + 5.0];
-                            for c in 0..3 {
-                                col[c] = mix(col[c], rainbow[c] * 255.0, diff_strength * 0.52);
-                                col[c] = mix(col[c], rainbow2[c] * 255.0, diff_strength * 0.18);
-                            }
-                            // reflexo especular branco (duas luzes)
-                            let slope = (r * 1100.0).cos() * 0.10;
-                            let n = norm3([-slope * rad_x, -slope * rad_y, 1.0]);
-                            let ndh1 = (n[0] * half1[0] + n[1] * half1[1] + n[2] * half1[2]).max(0.0);
-                            let ndh2 = (n[0] * half2[0] + n[1] * half2[1] + n[2] * half2[2]).max(0.0);
-                            let spec = ndh1.powf(120.0) * 0.9 + ndh2.powf(80.0) * 0.4;
-                            // anel externo transparente e borda
-                            let rim = smoothstep(0.965, 0.995, r);
-                            for c in 0..3 {
-                                col[c] = mix(col[c], 205.0, rim * 0.6) + spec * 255.0;
-                            }
-                            let _ = theta;
-                            rgb = col;
                         }
-                        // sombra da capa caindo no disco, junto da borda
-                        if px > right && (py - disc_cy).abs() < side / 2.0 {
-                            let sh = (-(px - right) / (0.028 * s)).exp() * 0.38;
-                            for c in 0..3 {
-                                rgb[c] *= 1.0 - sh;
-                            }
-                        }
-                        over(&mut dst, rgb, alpha);
                     }
                 }
-
-                // ---------------- capa quadrada (na frente) ----------------
-                let edge_d = (px - left)
-                    .min(right - px)
-                    .min(py - top)
-                    .min(top + side - py);
-                if edge_d > -1.5 {
-                    let alpha = smoothstep(-0.75, 0.75, edge_d);
-                    let u = ((px - left) / side).clamp(0.0, 1.0);
-                    let v = ((py - top) / side).clamp(0.0, 1.0);
-                    let base = sample_bilinear(cover, u, v);
-                    // luz suave de cima + bevel fino nas bordas
-                    let mut shade = 1.03 - 0.09 * v;
-                    if edge_d < 2.0 {
-                        shade *= if px - left < 2.0 || py - top < 2.0 { 1.10 } else { 0.82 };
-                    }
-                    over(
-                        &mut dst,
-                        [base[0] * shade, base[1] * shade, base[2] * shade],
-                        alpha,
-                    );
-                }
-
                 let i = x as usize * 4;
                 row[i] = clamp255(dst[0]);
                 row[i + 1] = clamp255(dst[1]);
                 row[i + 2] = clamp255(dst[2]);
                 row[i + 3] = clamp255(dst[3]);
+            }
+        });
+
+    // ---------- caixa jewel case 3D por cima do disco ----------
+    // faces: 0 frente, 1 lombada (esquerda), 2 direita,
+    // 3 topo, 4 base. Só as viradas pra câmera.
+    struct Face {
+        corners: [V3; 4], // (0,0) (1,0) (1,1) (0,1)
+        kind: u8,
+    }
+    let (x0, x1) = (cover_cx - half, cover_cx + half);
+    let (y0, y1) = (-half, half);
+    let (zf, zb) = (-depth / 2.0, depth / 2.0);
+    let faces = [
+        Face { corners: [[x0, y0, zf], [x1, y0, zf], [x1, y1, zf], [x0, y1, zf]], kind: 0 },
+        Face { corners: [[x0, y0, zb], [x0, y0, zf], [x0, y1, zf], [x0, y1, zb]], kind: 1 },
+        Face { corners: [[x1, y0, zf], [x1, y0, zb], [x1, y1, zb], [x1, y1, zf]], kind: 2 },
+        Face { corners: [[x0, y0, zb], [x1, y0, zb], [x1, y0, zf], [x0, y0, zf]], kind: 3 },
+        Face { corners: [[x0, y1, zf], [x1, y1, zf], [x1, y1, zb], [x0, y1, zb]], kind: 4 },
+    ];
+    // normal de cada face no espaço da câmera (pra luz do plástico)
+    let face_normal = |kind: u8| -> V3 {
+        let n = match kind {
+            0 => [0.0, 0.0, -1.0],
+            1 => [-1.0, 0.0, 0.0],
+            2 => [1.0, 0.0, 0.0],
+            3 => [0.0, -1.0, 0.0],
+            _ => [0.0, 1.0, 0.0],
+        };
+        rotate(n)
+    };
+    let mut draw_order: Vec<&Face> = faces
+        .iter()
+        .filter(|f| f.kind == 0 || face_normal(f.kind)[2] < 0.02)
+        .collect();
+    // trás pra frente (frente por último)
+    draw_order.sort_by(|a, b| {
+        let za: f32 = a.corners.iter().map(|c| rotate(*c)[2]).sum();
+        let zb2: f32 = b.corners.iter().map(|c| rotate(*c)[2]).sum();
+        zb2.partial_cmp(&za).unwrap()
+    });
+
+    // prepara faces (projeção, normal, ambiente constante por face)
+    struct Prepared {
+        kind: u8,
+        corners: [V3; 4],
+        pts: Vec<(f32, f32, f32)>,
+        n_cam: V3,
+        env: [f32; 3],
+        diffuse: f32,
+        spec: f32,
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+    }
+    let prepared: Vec<Prepared> = draw_order
+        .iter()
+        .map(|face| {
+            let pts: Vec<(f32, f32, f32)> = face.corners.iter().map(|c| project(*c)).collect();
+            let n_cam = face_normal(face.kind);
+            let center_obj = [
+                face.corners.iter().map(|c| c[0]).sum::<f32>() / 4.0,
+                face.corners.iter().map(|c| c[1]).sum::<f32>() / 4.0,
+                face.corners.iter().map(|c| c[2]).sum::<f32>() / 4.0,
+            ];
+            let p_cam = rotate(center_obj);
+            let view = v_norm(v_sub(cam_pos, p_cam));
+            let env = studio_env(v_reflect(v_scale(view, -1.0), n_cam));
+            let l_key = v_norm(v_sub(key_pos, p_cam));
+            let h_key = v_norm(v_add(l_key, view));
+            let diffuse = v_dot(n_cam, l_key).max(0.0);
+            let spec = v_dot(n_cam, h_key).max(0.0).powi(70);
+            Prepared {
+                kind: face.kind,
+                corners: face.corners,
+                min_x: pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32,
+                max_x: pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max).ceil().min(s2 as f32 - 1.0) as i32,
+                min_y: pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min).floor().max(0.0) as i32,
+                max_y: pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max).ceil().min(s2 as f32 - 1.0) as i32,
+                pts,
+                n_cam,
+                env,
+                diffuse,
+                spec,
+            }
+        })
+        .collect();
+
+    // rasteriza a caixa em paralelo por linha (trás pra frente)
+    out2.data
+        .par_chunks_mut(row_bytes)
+        .enumerate()
+        .for_each(|(yy_usize, row)| {
+            let yy = yy_usize as i32;
+            let py = yy as f32 + 0.5;
+            for face in &prepared {
+                if yy < face.min_y || yy > face.max_y {
+                    continue;
+                }
+                let pts = &face.pts;
+                let env = face.env;
+                let uvs = [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+                for tri in [[0usize, 1, 2], [0, 2, 3]] {
+                    let (ax, ay, az) = pts[tri[0]];
+                    let (bx, by, bz) = pts[tri[1]];
+                    let (cx2, cy2, cz) = pts[tri[2]];
+                    let area = (bx - ax) * (cy2 - ay) - (by - ay) * (cx2 - ax);
+                    if area.abs() < 0.001 {
+                        continue;
+                    }
+                    for xx in face.min_x..=face.max_x {
+                        let px = xx as f32 + 0.5;
+                        let w0 = ((bx - px) * (cy2 - py) - (by - py) * (cx2 - px)) / area;
+                        let w1 = ((cx2 - px) * (ay - py) - (cy2 - py) * (ax - px)) / area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < -0.001 || w1 < -0.001 || w2 < -0.001 {
+                            continue;
+                        }
+                        let iw = w0 / (focal + az) + w1 / (focal + bz) + w2 / (focal + cz);
+                        if iw <= 0.0 {
+                            continue;
+                        }
+                        let u = ((w0 * uvs[tri[0]].0 / (focal + az)
+                            + w1 * uvs[tri[1]].0 / (focal + bz)
+                            + w2 * uvs[tri[2]].0 / (focal + cz))
+                            / iw)
+                            .clamp(0.0, 1.0);
+                        let v = ((w0 * uvs[tri[0]].1 / (focal + az)
+                            + w1 * uvs[tri[1]].1 / (focal + bz)
+                            + w2 * uvs[tri[2]].1 / (focal + cz))
+                            / iw)
+                            .clamp(0.0, 1.0);
+                        // luz do plástico constante por face
+                        // (difuso/especular/ambiente do centro)
+                        let diffuse = face.diffuse;
+                        let spec = face.spec;
+
+                        let mut rgb: [f32; 3] = match face.kind {
+                            0 => {
+                                // frente: lombada preta à esquerda, moldura
+                                // de plástico, arte recuada dentro
+                                if u < 0.052 {
+                                    // lombada/dobradiça preta com filetes
+                                    let ridge = smoothstep(0.006, 0.0, (u - 0.012).abs()) * 46.0
+                                        + smoothstep(0.006, 0.0, (u - 0.044).abs()) * 34.0;
+                                    // presilhas da dobradiça (topo/base)
+                                    let hinge = if (0.06..0.16).contains(&v) || (0.84..0.94).contains(&v) {
+                                        16.0
+                                    } else {
+                                        0.0
+                                    };
+                                    let base = 13.0 + diffuse * 16.0 + ridge + hinge;
+                                    [base, base, base + 3.0]
+                                } else if u < 0.078 || u > 0.972 || v < 0.028 || v > 0.972 {
+                                    // moldura de plástico transparente
+                                    let edge = u.min(1.0 - u).min(v).min(1.0 - v);
+                                    let bevel = smoothstep(0.012, 0.0, (edge - 0.006).abs()) * 52.0
+                                        - smoothstep(0.010, 0.0, (edge - 0.026).abs()) * 30.0;
+                                    let base = 148.0 + diffuse * 48.0 + bevel;
+                                    [
+                                        base + env[0] * 0.16 + spec * 120.0,
+                                        base + env[1] * 0.16 + spec * 122.0,
+                                        base + 6.0 + env[2] * 0.18 + spec * 128.0,
+                                    ]
+                                } else {
+                                    // arte dentro da caixa, com sombra do
+                                    // rebaixo e brilho do plástico por cima
+                                    let tu = (u - 0.078) / 0.894;
+                                    let tv = (v - 0.028) / 0.944;
+                                    let art = sample_bilinear(
+                                        cover,
+                                        tu.clamp(0.0, 1.0),
+                                        tv.clamp(0.0, 1.0),
+                                    );
+                                    let inset = tu.min(1.0 - tu).min(tv).min(1.0 - tv);
+                                    let recess = 0.80 + 0.20 * smoothstep(0.0, 0.035, inset);
+                                    // faixa do softbox refletida no plástico
+                                    let band = (-((u * 0.72 + v * 0.48 - 0.52) * 2.9).powi(2)).exp();
+                                    let gloss = band * 30.0 + spec * 90.0;
+                                    let shade = (0.90 + diffuse * 0.16) * recess;
+                                    [
+                                        art[0] * shade + gloss + env[0] * 0.045,
+                                        art[1] * shade + gloss + env[1] * 0.045,
+                                        art[2] * shade + gloss + env[2] * 0.055,
+                                    ]
+                                }
+                            }
+                            1 => {
+                                // lateral da lombada: plástico escuro com nervuras
+                                let ridge = (0.5 + 0.5 * (u * 46.0).sin()) * 12.0;
+                                let base = 22.0 + diffuse * 30.0 + ridge + spec * 70.0;
+                                [base, base, base + 4.0]
+                            }
+                            2 => {
+                                // lateral direita: borda transparente da tampa
+                                let base = 120.0 + diffuse * 70.0 + spec * 130.0;
+                                [
+                                    base + env[0] * 0.20,
+                                    base + env[1] * 0.20,
+                                    base + 8.0 + env[2] * 0.22,
+                                ]
+                            }
+                            3 => {
+                                // topo: plástico claro pegando a luz
+                                let base = 150.0 + diffuse * 66.0 + spec * 150.0;
+                                [
+                                    base + env[0] * 0.18,
+                                    base + env[1] * 0.18,
+                                    base + 6.0 + env[2] * 0.20,
+                                ]
+                            }
+                            _ => {
+                                // base: plástico sombreado
+                                let base = 74.0 + diffuse * 40.0 + spec * 60.0;
+                                [base, base, base + 5.0]
+                            }
+                        };
+                        for c in 0..3 {
+                            rgb[c] = rgb[c].clamp(0.0, 255.0);
+                        }
+                        let i = xx as usize * 4;
+                        row[i] = clamp255(rgb[0]);
+                        row[i + 1] = clamp255(rgb[1]);
+                        row[i + 2] = clamp255(rgb[2]);
+                        row[i + 3] = 255;
+                    }
+                }
+            }
+        });
+
+    // ---------- reduz do supersample (premultiplicado) ----------
+    let mut out = Frame::new(size, size);
+    out.data
+        .par_chunks_mut(size as usize * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let fy = ((y as f32 + 0.5) * ss_ratio - 0.5).clamp(0.0, s2 as f32 - 1.0);
+            let y0 = fy.floor() as u32;
+            let y1 = (y0 + 1).min(s2 - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..size {
+                let fx = ((x as f32 + 0.5) * ss_ratio - 0.5).clamp(0.0, s2 as f32 - 1.0);
+                let x0 = fx.floor() as u32;
+                let x1 = (x0 + 1).min(s2 - 1);
+                let tx = fx - x0 as f32;
+                let mut acc = [0.0f32; 4];
+                for (yy, wy) in [(y0, 1.0 - ty), (y1, ty)] {
+                    for (xx, wx) in [(x0, 1.0 - tx), (x1, tx)] {
+                        let w = wx * wy;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        let i = ((yy * s2 + xx) * 4) as usize;
+                        let a = out2.data[i + 3] as f32 / 255.0;
+                        acc[0] += out2.data[i] as f32 * a * w;
+                        acc[1] += out2.data[i + 1] as f32 * a * w;
+                        acc[2] += out2.data[i + 2] as f32 * a * w;
+                        acc[3] += a * w;
+                    }
+                }
+                let i = (x * 4) as usize;
+                if acc[3] > 0.001 {
+                    row[i] = clamp255(acc[0] / acc[3]);
+                    row[i + 1] = clamp255(acc[1] / acc[3]);
+                    row[i + 2] = clamp255(acc[2] / acc[3]);
+                }
+                row[i + 3] = clamp255(acc[3] * 255.0);
             }
         });
     out
@@ -4498,7 +5078,7 @@ mod tests {
         let c = px(&v0, 80, 128);
         assert!(c[0] > 150 && c[2] < 90, "capa vermelha: {c:?}");
         // disco visível à direita da capa: vinil escuro e opaco
-        let d = px(&v0, 225, 128);
+        let d = px(&v0, 215, 128);
         assert_eq!(d[3], 255);
         assert!(d[0] < 110 && d[1] < 110 && d[2] < 130, "vinil escuro: {d:?}");
         // metade escondida: à esquerda do centro do disco, quem
@@ -4507,7 +5087,7 @@ mod tests {
         assert!(hidden[2] > 120, "capa cobre o disco: {hidden:?}");
         // rótulo gira: ponto do rótulo à direita do centro muda
         // de azul (ângulo 0) pra vermelho (meia volta)
-        let label0 = px(&v0, 185, 128);
+        let label0 = px(&v0, 178, 128);
         let v_half = render_disc_overlay(
             &cover,
             std::f32::consts::PI,
@@ -4518,7 +5098,7 @@ mod tests {
             [0; 3],
             false,
         );
-        let label_half = px(&v_half, 185, 128);
+        let label_half = px(&v_half, 178, 128);
         assert!(label0[2] > label0[0], "rótulo azul no início: {label0:?}");
         assert!(label_half[0] > label_half[2], "rótulo vermelho na meia volta: {label_half:?}");
         // loop perfeito: volta inteira = frame inicial
@@ -4542,13 +5122,28 @@ mod tests {
         assert!(max_diff <= 2, "loop não emendou: diff {max_diff}");
         // CD: prata/difração bem mais claro que o vinil no mesmo ponto
         let cd = render_disc_overlay(&cover, 0.0, size, 0.60, DiscKind::Cd, true, [0; 3], false);
-        let cd_d = px(&cd, 225, 128);
+        let cd_d = px(&cd, 215, 128);
         assert_eq!(cd_d[3], 255);
         assert!(
             cd_d[0] as u32 + cd_d[1] as u32 + cd_d[2] as u32
                 > d[0] as u32 + d[1] as u32 + d[2] as u32 + 120,
             "CD claro vs vinil: {cd_d:?} vs {d:?}"
         );
+        // capa meio 3D: lateral da lombada aparece à esquerda
+        // da frente (profundidade da caixa, não é só o quadrado)
+        let spine_side = px(&v0, 16, 128);
+        assert_eq!(spine_side[3], 255, "lateral da caixa opaca: {spine_side:?}");
+        assert!(spine_side[0] < 90, "lombada escura: {spine_side:?}");
+        // CD tem difração colorida de verdade em algum ponto do disco
+        let mut max_sat = 0i32;
+        for yy in 60..196 {
+            for xx in 170..240 {
+                let p = px(&cd, xx, yy);
+                let sat = p[0].max(p[1]).max(p[2]) as i32 - p[0].min(p[1]).min(p[2]) as i32;
+                max_sat = max_sat.max(sat);
+            }
+        }
+        assert!(max_sat > 70, "difração do CD sem cor: sat {max_sat}");
         // chroma verde: canto verde opaco
         let chroma = render_disc_overlay(&cover, 0.0, size, 0.60, DiscKind::Vinyl, true, [0; 3], true);
         assert_eq!(px(&chroma, 2, 2), [0, 255, 0, 255]);

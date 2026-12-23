@@ -1119,8 +1119,11 @@ pub struct Clip {
     pub opacity: f32, // 0..1 (inspector)
     #[serde(default)]
     pub blend: BlendMode,
-    /// Trilha: 0=V1 (base), 1=V2, 2=V3 (sobrepostas),
-    /// 3=A2 e 4=A3 (áudio extra)
+    /// Trilha: 0=V1 (base), 1=V2, 2=V3, 5=V4, 6=V5
+    /// (sobrepostas), 3=A2, 4=A3, 7=A4, 8=A5 (áudio extra).
+    /// Valores antigos mantidos: projeto salvo antes das
+    /// trilhas novas abre igual (A1 é a faixa do áudio da base,
+    /// sem clipe próprio).
     #[serde(default)]
     pub track: u8,
     /// Início absoluto na timeline p/ trilhas sobrepostas (segundos)
@@ -1188,6 +1191,28 @@ pub struct Clip {
     pub chroma_bg_duration: f64,
     #[serde(default = "default_chroma_bg_color")]
     pub chroma_bg_color: [u8; 3],
+}
+
+/// Trilhas de vídeo sobrepostas, de baixo pra cima (V2..V5).
+pub const OVERLAY_VIDEO_TRACKS: [u8; 4] = [1, 2, 5, 6];
+/// Trilhas de áudio extra (A2..A5; A1 é o áudio da base V1).
+pub const EXTRA_AUDIO_TRACKS: [u8; 4] = [3, 4, 7, 8];
+
+pub fn is_overlay_video_track(track: u8) -> bool {
+    OVERLAY_VIDEO_TRACKS.contains(&track)
+}
+pub fn is_extra_audio_track(track: u8) -> bool {
+    EXTRA_AUDIO_TRACKS.contains(&track)
+}
+/// Ordem de empilhamento das camadas de vídeo (V2 embaixo, V5 no topo).
+pub fn track_stack_order(track: u8) -> u8 {
+    match track {
+        1 => 1,
+        2 => 2,
+        5 => 3,
+        6 => 4,
+        _ => 0,
+    }
 }
 
 impl Clip {
@@ -1311,7 +1336,7 @@ impl Clip {
         // texto gerado NUNCA nasce na V1: V2 livre, senão V3
         // (quem chama escolhe via free_overlay_track; aqui é a
         // trava final) e sem vínculo/grupo com a base
-        clip.track = track.clamp(1, 2);
+        clip.track = if is_overlay_video_track(track) { track } else { 1 };
         clip.link_id = 0;
         clip.group = 0;
         clip.start_time = start_time.max(0.0);
@@ -1765,7 +1790,7 @@ impl Project {
                 }
             }
         }
-        for track in 1..=4u8 {
+        for track in OVERLAY_VIDEO_TRACKS.into_iter().chain(EXTRA_AUDIO_TRACKS) {
             let mut lane: Vec<(f64, f64)> = self
                 .clips
                 .iter()
@@ -1925,7 +1950,7 @@ impl Project {
     /// V2 (1) se nenhum clipe dela sobrepõe o trecho, senão V3
     /// (2), senão None — é onde o clipe de texto gerado nasce.
     pub fn free_overlay_track(&self, start: f64, dur: f64) -> Option<u8> {
-        [1u8, 2].into_iter().find(|&track| {
+        OVERLAY_VIDEO_TRACKS.into_iter().find(|&track| {
             !self.clips.iter().any(|c| {
                 c.track == track
                     && start < c.start_time + c.duration()
@@ -1966,13 +1991,13 @@ impl Project {
             .iter()
             .enumerate()
             .filter(|(_, c)| {
-                (c.track == 1 || c.track == 2)
+                is_overlay_video_track(c.track)
                     && t >= c.start_time
                     && t < c.start_time + c.duration()
             })
             .map(|(i, _)| i)
             .collect();
-        v.sort_by_key(|&i| self.clips[i].track);
+        v.sort_by_key(|&i| track_stack_order(self.clips[i].track));
         v
     }
     /// Clipes de áudio fora da base ativos no tempo t (V2/V3 com
@@ -1994,10 +2019,16 @@ impl Project {
     }
     /// Trilha de áudio livre no trecho: A2 se couber, senão A3.
     pub fn free_audio_track(&self, start: f64, dur: f64) -> u8 {
-        let busy = self.clips.iter().any(|c| {
-            c.track == 3 && start < c.start_time + c.duration() && c.start_time < start + dur
-        });
-        if busy { 4 } else { 3 }
+        EXTRA_AUDIO_TRACKS
+            .into_iter()
+            .find(|&track| {
+                !self.clips.iter().any(|c| {
+                    c.track == track
+                        && start < c.start_time + c.duration()
+                        && c.start_time < start + dur
+                })
+            })
+            .unwrap_or(8) // todas ocupadas: A5 (sobrepõe, com crossfade)
     }
     /// Duplica o clipe idx logo depois dele. Vinculado: original e
     /// cópia ganham o mesmo link_id (novo, se o original ainda não
@@ -2606,7 +2637,14 @@ mod tests {
         let mut later = clip(5, 5.0);
         later.track = 3;
         later.start_time = 20.0;
-        p.clips = vec![vid, v2, a2, a3, later];
+        let mut v5 = clip(6, 20.0);
+        v5.path = PathBuf::from("topo.mp4");
+        v5.track = 6; // V5
+        let mut a5 = clip(7, 2.0);
+        a5.kind = MediaKind::Audio;
+        a5.track = 8; // A5, inteiro dentro da pausa
+        a5.start_time = 7.0;
+        p.clips = vec![vid, v2, a2, a3, later, v5, a5];
         let mut next_id = 100;
         assert_eq!(p.remove_ranges_timeline(0, &[(6.0, 10.0)], &mut next_id), 1);
         // base: 2 pedaços, áudio embutido nos dois, in/out exatos
@@ -2633,6 +2671,11 @@ mod tests {
         assert!((a2p[1].in_sec - 6.0).abs() < 1e-9); // fonte 4+2.. pula a pausa
         assert!((a2p[1].start_time - 6.0).abs() < 1e-9);
         assert!((a2p[1].duration() - 6.0).abs() < 1e-9);
+        // V5 cortou nos mesmos pontos; A5 inteiro na pausa saiu
+        let v5p: Vec<&Clip> = p.clips.iter().filter(|c| c.track == 6).collect();
+        assert_eq!(v5p.len(), 2);
+        assert!((v5p[1].start_time - 6.0).abs() < 1e-9);
+        assert!(p.clips.iter().all(|c| c.id != 7));
         // A3 inteiro na pausa saiu; depois compactou 20 -> 16
         assert!(p.clips.iter().all(|c| c.id != 4));
         assert!((p.clips.iter().find(|c| c.id == 5).unwrap().start_time - 16.0).abs() < 1e-9);
@@ -2829,7 +2872,8 @@ mod tests {
         muted.muted = true;
         p.clips = vec![clip(1, 10.0), a2, a3, muted];
         assert_eq!(p.extra_audio_at(2.0), vec![1, 2]);
-        assert_eq!(p.free_audio_track(0.0, 5.0), 4);
+        // A2/A3 ocupadas no trecho: vai pra A4
+        assert_eq!(p.free_audio_track(0.0, 5.0), 7);
         assert_eq!(p.free_audio_track(6.0, 2.0), 3);
         assert!((p.total_duration() - 10.0).abs() < 1e-9);
     }
@@ -3116,7 +3160,7 @@ mod tests {
     }
 
     #[test]
-    fn free_overlay_track_v2_then_v3_then_none() {
+    fn free_overlay_track_v2_ate_v5_then_none() {
         let mut p = Project::default();
         p.clips = vec![clip(1, 10.0)];
         assert_eq!(p.free_overlay_track(2.0, 4.0), Some(1));
@@ -3128,12 +3172,29 @@ mod tests {
         assert_eq!(p.free_overlay_track(2.0, 4.0), Some(2));
         // V2 ocupada mas fora do trecho: V2 livre
         assert_eq!(p.free_overlay_track(6.0, 4.0), Some(1));
-        // as duas ocupadas no trecho: nenhuma
+        // V2/V3 ocupadas: vai pra V4, depois V5, depois nenhuma
         let mut v3 = clip(3, 4.0);
         v3.track = 2;
         v3.start_time = 3.0;
         p.clips.push(v3);
+        assert_eq!(p.free_overlay_track(2.0, 4.0), Some(5));
+        let mut v4 = clip(4, 4.0);
+        v4.track = 5;
+        v4.start_time = 3.0;
+        p.clips.push(v4);
+        assert_eq!(p.free_overlay_track(2.0, 4.0), Some(6));
+        let mut v5 = clip(5, 4.0);
+        v5.track = 6;
+        v5.start_time = 3.0;
+        p.clips.push(v5);
         assert_eq!(p.free_overlay_track(2.0, 4.0), None);
+        // empilhamento: V2 embaixo ... V5 no topo
+        let order: Vec<u8> = p
+            .overlays_at(3.5)
+            .iter()
+            .map(|&i| p.clips[i].track)
+            .collect();
+        assert_eq!(order, vec![1, 2, 5, 6]);
         // encostando na borda não sobrepõe
         assert_eq!(p.free_overlay_track(5.0, 2.0), Some(1));
     }

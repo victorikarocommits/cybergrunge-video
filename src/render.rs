@@ -390,7 +390,7 @@ fn clip_fast_path(project: &Project, idx: usize, start: f64, dur: f64) -> bool {
     // overlay ativo em qualquer ponto do trecho exige compor
     let end = start + dur;
     !project.clips.iter().enumerate().any(|(j, o)| {
-        j != idx && o.track > 0 && o.track <= 2
+        j != idx && crate::model::is_overlay_video_track(o.track)
             && o.start_time < end && o.start_time + o.duration() > start
     })
 }
